@@ -64,6 +64,12 @@ pub struct BinanceAdapter {
     // 监督任务记录的最近一次建立失败原因：connect 超时时带进错误信息。
     // tracing 无 subscriber 时（pyo3 .so 嵌入场景）warn 日志全部静默，没有它排查盲。
     user_stream_last_error: Arc<PkMutex<Option<String>>>,
+    // 行情流监督任务句柄（connect 重入 / disconnect 时 abort，防双任务竞写同一条流）
+    market_stream_handle: Mutex<Option<JoinHandle<()>>>,
+    // 行情流是否已建立（connect 等它就绪才算成功，防假活）
+    market_stream_ready: watch::Sender<bool>,
+    // 行情流监督任务最近一次连接失败原因：connect 等待超时时带进错误信息
+    market_stream_last_error: Arc<PkMutex<Option<String>>>,
     // 本机时钟相对交易所的偏移（毫秒，= serverTime - local）。签名时间戳用
     // 本机时间 + 偏移：本机漂移超出 recvWindow（默认 5s）会被 -1021 间歇拒单。
     // connect 时校准一次，失败保持原值只告警，不阻断连接。
@@ -97,6 +103,9 @@ impl BinanceAdapter {
             user_stream_handle: Mutex::new(None),
             user_stream_ready: watch::Sender::new(false),
             user_stream_last_error: Arc::new(PkMutex::new(None)),
+            market_stream_handle: Mutex::new(None),
+            market_stream_ready: watch::Sender::new(false),
+            market_stream_last_error: Arc::new(PkMutex::new(None)),
             time_offset_ms: AtomicI64::new(0),
             kline_interval: "1m".to_string(),
         }
@@ -272,6 +281,7 @@ impl BinanceAdapter {
     /// 启动 WebSocket 连接并管理重连循环
     async fn start_ws(&self) -> Result<(), ExchangeError> {
         let url = self.config.ws_url.clone();
+        let proxy_url = self.config.proxy.clone();
         let reconnect_cfg = self.config.reconnect.clone();
         let tx = self.market_tx.clone();
         let depth_cache = self.depth_cache.clone();
@@ -282,9 +292,12 @@ impl BinanceAdapter {
         let shutdown = self.shutdown.clone();
         // kline 订阅周期在监督任务里要用于重连后的重订阅，提前 clone 进闭包
         let kline_interval = self.kline_interval.clone();
+        // 行情流就绪信号与失败原因：connect 据此等待真正建立（fail-fast 防假活）
+        let ready = self.market_stream_ready.clone();
+        let last_error = self.market_stream_last_error.clone();
 
         // 重连监督任务：负责建立连接、启动读写任务、断线后指数退避重连
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut backoff = reconnect_cfg.initial_backoff;
             let mut attempt: u32 = 0;
             loop {
@@ -296,10 +309,12 @@ impl BinanceAdapter {
                     }
                 }
 
-                match Self::open_ws(&url).await {
+                match Self::open_ws(&url, proxy_url.as_deref()).await {
                     Ok((ws_write, ws_read)) => {
                         attempt = 0;
                         backoff = reconnect_cfg.initial_backoff;
+                        *last_error.lock() = None;
+                        ready.send_replace(true);
                         let writer = Arc::new(Mutex::new(ws_write));
                         *ws_writer_slot.lock().await = Some(writer.clone());
 
@@ -328,39 +343,52 @@ impl BinanceAdapter {
                         )
                         .await;
 
-                        // 清理：清空共享 writer
+                        // 清理：清空共享writer、就绪信号复位（下游据此观测行情流终止）
                         *ws_writer_slot.lock().await = None;
+                        ready.send_replace(false);
                         ping_handle.abort();
                         tracing::warn!("Binance WebSocket read loop exited, will reconnect");
                         disconnect_notify.notify_waiters();
                     }
                     Err(e) => {
                         attempt += 1;
+                        *last_error.lock() = Some(e.to_string());
+                        // 重连耗尽不再退出：live 交易里行情流死了 = worker 假活
+                        // （引擎永不到 bar、永不动单但状态仍 running）。监督任务
+                        // 存在的意义就是无限期把它拉回来；退避已封顶，断网场景
+                        // 只是最多每 max_backoff 一次的廉价 TCP 尝试。
+                        // ponytail: 升级路径是把 max_retries 语义改成「告警阈值」配置透出
                         if attempt > reconnect_cfg.max_retries {
-                            tracing::error!(
-                                "Binance WebSocket reconnect failed after {} attempts: {}",
-                                reconnect_cfg.max_retries,
+                            if attempt.is_multiple_of(10) {
+                                tracing::error!(
+                                    attempt,
+                                    error = %e,
+                                    "Binance 行情 WS 持续重连失败（不放弃）"
+                                );
+                            }
+                        } else {
+                            tracing::warn!(
+                                "Binance WebSocket connect failed (attempt {}): {}",
+                                attempt,
                                 e
                             );
-                            break;
                         }
-                        tracing::warn!(
-                            "Binance WebSocket connect failed (attempt {}): {}",
-                            attempt,
-                            e
-                        );
                         backoff = next_backoff(backoff, &reconnect_cfg);
                     }
                 }
             }
         });
+        *self.market_stream_handle.lock().await = Some(handle);
 
         Ok(())
     }
 
     /// 建立 WebSocket 连接并拆分读写
-    async fn open_ws(url: &str) -> Result<(WsSink, WsRead), ExchangeError> {
-        let (ws_stream, _) = super::connect_wss(url)
+    async fn open_ws(
+        url: &str,
+        proxy_url: Option<&str>,
+    ) -> Result<(WsSink, WsRead), ExchangeError> {
+        let (ws_stream, _) = super::connect_wss(url, proxy_url)
             .await
             .map_err(|e| ExchangeError::WebSocket(e.to_string()))?;
         Ok(ws_stream.split())
@@ -921,7 +949,9 @@ async fn run_user_stream(
         };
 
         let url = format!("{}/{}", user_stream_ws_base(&config), key);
-        let (mut write, mut read) = match BinanceAdapter::open_ws(&url).await {
+        let (mut write, mut read) = match BinanceAdapter::open_ws(&url, config.proxy.as_deref())
+            .await
+        {
             Ok(pair) => pair,
             Err(err) => {
                 attempt += 1;
@@ -1332,8 +1362,48 @@ impl ExchangeAdapter for BinanceAdapter {
         self.calibrate_time_offset().await;
 
         // 启动 WebSocket（重连逻辑在内部 tokio 任务中循环）
+        // 重入保护：重连场景先停掉上一轮行情监督任务，避免两个任务同抢一条流
+        //（与 start_user_stream 的防双任务模式一致）。
+        self.market_stream_ready.send_replace(false);
+        if let Some(handle) = self.market_stream_handle.lock().await.take() {
+            handle.abort();
+        }
+        // 先订阅再启动：watch 的当前值会被立刻读到，不会丢通知。
+        let mut market_ready = self.market_stream_ready.subscribe();
         self.start_ws().await?;
         *self.connected.lock().await = true;
+
+        // 行情流真正建立 connect 才算成功：监督任务连不上时必须 fail-fast，
+        // 否则交易循环拿不到任何 bar，worker 状态 running 却永不动单（假活）。
+        let market_established = tokio::time::timeout(super::MARKET_STREAM_READY_TIMEOUT, async {
+            market_ready.wait_for(|value| *value).await.map(|_| ())
+        })
+        .await;
+        let market_failure = match market_established {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(format!("market data stream 任务提前退出: {err}")),
+            Err(_) => {
+                // 超时原因从监督任务里带出来：黑洞场景只在监督任务里有线索
+                let detail = self
+                    .market_stream_last_error
+                    .lock()
+                    .clone()
+                    .map(|e| format!("（最后失败: {e}）"))
+                    .unwrap_or_default();
+                Some(format!(
+                    "market data stream {}s 内未建立{detail}",
+                    super::MARKET_STREAM_READY_TIMEOUT.as_secs()
+                ))
+            }
+        };
+        if let Some(reason) = market_failure {
+            *self.connected.lock().await = false;
+            self.shutdown.notify_waiters();
+            if let Some(handle) = self.market_stream_handle.lock().await.take() {
+                handle.abort();
+            }
+            return Err(ExchangeError::ConnectionFailed(reason));
+        }
 
         // 合约额外接 user data stream：ORDER_TRADE_UPDATE 是成交 / 撤单回报的唯一来源。
         // 现货不接（见 start_user_stream 注释），行情路径保持不变。
@@ -1372,6 +1442,11 @@ impl ExchangeAdapter for BinanceAdapter {
             if let Some(reason) = failure {
                 *self.connected.lock().await = false;
                 self.shutdown.notify_waiters();
+                // 行情监督任务一并停掉：connect 失败后 Python 侧会重试 connect，
+                // 重入保护虽然会 abort 旧任务，但失败间隔期内不应留孤儿任务重连
+                if let Some(handle) = self.market_stream_handle.lock().await.take() {
+                    handle.abort();
+                }
                 if let Some(handle) = self.user_stream_handle.lock().await.take() {
                     handle.abort();
                 }
@@ -1390,6 +1465,11 @@ impl ExchangeAdapter for BinanceAdapter {
         *self.connected.lock().await = false;
         // 通知重连监督任务退出
         self.shutdown.notify_waiters();
+        // 停掉行情监督任务（shutdown 只在退避等待时被监听，abort 是确定性收尾）
+        self.market_stream_ready.send_replace(false);
+        if let Some(handle) = self.market_stream_handle.lock().await.take() {
+            handle.abort();
+        }
         // 停掉 user data stream 监督任务，避免它在 DELETE 之后又续期旧 key
         self.user_stream_ready.send_replace(false);
         if let Some(handle) = self.user_stream_handle.lock().await.take() {
