@@ -21,9 +21,9 @@ dependencies = [
 
 [[package]]
 name = "ahash"
-version = "0.8.14"
+version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
+checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "const-random",
@@ -60,9 +60,9 @@ dependencies = [
 
 [[package]]
 name = "allocator-api2"
-version = "0.2.21"
+version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "alloy"
@@ -987,9 +987,9 @@ dependencies = [
 
 [[package]]
 name = "arrayvec"
-version = "0.7.8"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "arrow"
@@ -1311,7 +1311,7 @@ dependencies = [
 
 [[package]]
 name = "axon-backtest"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1335,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "axon-cli"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "axon-backtest",
  "axon-core",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "axon-compliance"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "axon-core",
  "chrono",
@@ -1362,7 +1362,7 @@ dependencies = [
 
 [[package]]
 name = "axon-core"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "bincode",
  "chrono",
@@ -1381,7 +1381,7 @@ dependencies = [
 
 [[package]]
 name = "axon-data"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "arrow",
  "async-trait",
@@ -1412,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "axon-defi"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "axon-distributed"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "pretty_assertions",
  "proptest",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "axon-ensemble"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "axon-core",
  "chrono",
@@ -1463,7 +1463,7 @@ dependencies = [
 
 [[package]]
 name = "axon-exchange"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "async-trait",
  "axon-core",
@@ -1495,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "axon-explain"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "axon-core",
  "chrono",
@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "axon-harness"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "axon-core",
  "blake3",
@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "axon-hpo"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "pretty_assertions",
  "proptest",
@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "axon-inference"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "axon-core",
  "candle-core",
@@ -1563,7 +1563,7 @@ dependencies = [
 
 [[package]]
 name = "axon-integration-tests"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "async-trait",
  "axon-backtest",
@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "axon-kernel"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "axon-backtest",
  "axon-core",
@@ -1610,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "axon-llm"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "axon-monitor"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "axon-oms"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "axon-core",
  "chrono",
@@ -1682,7 +1682,7 @@ dependencies = [
 
 [[package]]
 name = "axon-python"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "axon-backtest",
  "axon-compliance",
@@ -1711,7 +1711,7 @@ dependencies = [
 
 [[package]]
 name = "axon-registry"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1731,7 +1731,7 @@ dependencies = [
 
 [[package]]
 name = "axon-risk"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "axon-core",
  "axon-monitor",
@@ -1750,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "axon-rl"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "axon-backtest",
  "axon-core",
@@ -1766,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "axon-strategy"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "async-trait",
  "axon-core",
@@ -1781,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "axon-tracker"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "axon-walk-forward"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "pretty_assertions",
  "proptest",
@@ -1814,7 +1814,7 @@ dependencies = [
 
 [[package]]
 name = "axon-worker"
-version = "0.26.0"
+version = "0.26.1"
 dependencies = [
  "async-trait",
  "axon-backtest",
@@ -1959,14 +1959,14 @@ dependencies = [
 
 [[package]]
 name = "blake3"
-version = "1.8.7"
+version = "1.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
+checksum = "64c0e36294adc8db531500e3f2b8ec75c4af9177271e9c6d33f93609d56e57cd"
 dependencies = [
  "arrayvec",
  "cc",
  "cfg-if",
- "constant_time_eq 0.4.2",
+ "constant_time_eq 0.6.2",
  "cpufeatures 0.3.1",
 ]
 
@@ -2193,9 +2193,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.11.3"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02f0e023adb368345ce0ca6cdfc0f24a06554468d0e8503e14a0841de79bfa69"
+checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -2358,12 +2358,12 @@ dependencies = [
 
 [[package]]
 name = "const-hex"
-version = "1.19.3"
+version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e59eef12462b0f9b0a3620219be5d639afd79fe39dff0a42c3997061f9298b4"
+checksum = "dec64a10a1f3012c9950a1759c99e09444a61087441a9b1ced0039c21365f859"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.2.17",
+ "cpufeatures 0.3.1",
  "proptest",
  "serde_core",
 ]
@@ -2422,9 +2422,12 @@ checksum = "245097e9a4535ee1e3e3931fcfcd55a796a44c643e8596ff6566d68f09b87bbc"
 
 [[package]]
 name = "constant_time_eq"
-version = "0.4.2"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "convert_case"
@@ -3100,9 +3103,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.15"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "fixed-cache"
@@ -3961,9 +3964,9 @@ checksum = "8bb03732005da905c88227371639bf1ad885cc712789c011c31c5fb3ab3ccf02"
 
 [[package]]
 name = "ipnet"
-version = "2.12.2"
+version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "is-terminal"
@@ -7618,18 +7621,18 @@ dependencies = [
 
 [[package]]
 name = "zerocopy"
-version = "0.8.65"
+version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32bc8a75f879cd6fe53a6bedf3c28f0e1b914c77424fc2be9e2ec85d7d25aff5"
+checksum = "cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a"
 dependencies = [
  "zerocopy-derive",
 ]
 
 [[package]]
 name = "zerocopy-derive"
-version = "0.8.65"
+version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8bfd2644ea1681f60cf95029ff18aa8ad1cc3f7b8fe37286f8e473bb29f816b"
+checksum = "f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94"
 dependencies = [
  "proc-macro2",
  "quote",
