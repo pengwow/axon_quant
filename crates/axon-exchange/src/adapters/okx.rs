@@ -7,10 +7,12 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
+use parking_lot::Mutex as PkMutex;
 use reqwest::Client;
 use rust_decimal::Decimal;
 use sha2::Sha256;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::{Duration, interval};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -47,6 +49,12 @@ pub struct OkxAdapter {
     ws_writer: Arc<Mutex<Option<Arc<Mutex<WsSink>>>>>,
     /// 优雅关闭通知
     shutdown: Arc<Notify>,
+    /// 行情流监督任务句柄（connect 重入 / disconnect 时 abort，防双任务竞写）
+    market_stream_handle: Mutex<Option<JoinHandle<()>>>,
+    /// 行情流是否已建立（connect 等它就绪才算成功，防假活）
+    market_stream_ready: watch::Sender<bool>,
+    /// 行情流监督任务最近一次连接失败原因：connect 等待超时时带进错误信息
+    market_stream_last_error: Arc<PkMutex<Option<String>>>,
 }
 
 impl OkxAdapter {
@@ -65,6 +73,9 @@ impl OkxAdapter {
             subscribed_symbols: Arc::new(Mutex::new(Vec::new())),
             ws_writer: Arc::new(Mutex::new(None)),
             shutdown: Arc::new(Notify::new()),
+            market_stream_handle: Mutex::new(None),
+            market_stream_ready: watch::Sender::new(false),
+            market_stream_last_error: Arc::new(PkMutex::new(None)),
         }
     }
 
@@ -171,6 +182,7 @@ impl OkxAdapter {
             "wss://ws.okx.com:8443/ws/v5/public"
         };
 
+        let proxy_url = self.config.proxy.clone();
         let reconnect_cfg = self.config.reconnect.clone();
         let tx = self.market_tx.clone();
         let depth_cache = self.depth_cache.clone();
@@ -179,8 +191,11 @@ impl OkxAdapter {
         let ws_writer_slot = self.ws_writer.clone();
         let shutdown = self.shutdown.clone();
         let url = ws_url.to_string();
+        // 行情流就绪信号与失败原因：connect 据此等待真正建立（fail-fast 防假活）
+        let ready = self.market_stream_ready.clone();
+        let last_error = self.market_stream_last_error.clone();
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut backoff = reconnect_cfg.initial_backoff;
             let mut attempt: u32 = 0;
             loop {
@@ -191,10 +206,12 @@ impl OkxAdapter {
                     }
                 }
 
-                match super::connect_wss(&url).await {
+                match super::connect_wss(&url, proxy_url.as_deref()).await {
                     Ok((ws_stream, _)) => {
                         attempt = 0;
                         backoff = reconnect_cfg.initial_backoff;
+                        *last_error.lock() = None;
+                        ready.send_replace(true);
                         let (ws_write, ws_read) = ws_stream.split();
                         let writer = Arc::new(Mutex::new(ws_write));
                         *ws_writer_slot.lock().await = Some(writer.clone());
@@ -233,25 +250,38 @@ impl OkxAdapter {
 
                         // 清理
                         *ws_writer_slot.lock().await = None;
+                        ready.send_replace(false);
                         ping_handle.abort();
                         tracing::warn!("OKX WebSocket read loop exited, will reconnect");
                     }
                     Err(e) => {
                         attempt += 1;
+                        *last_error.lock() = Some(e.to_string());
+                        // 重连耗尽不再退出：live 交易里行情流死了 = worker 假活
+                        // （引擎永不到 bar、永不动单但状态仍 running）。退避已
+                        // 封顶，断网场景只是最多每 max_backoff 一次的廉价 TCP 尝试。
+                        // ponytail: 升级路径是把 max_retries 语义改成「告警阈值」配置透出
                         if attempt > reconnect_cfg.max_retries {
-                            tracing::error!(
-                                "OKX WebSocket reconnect failed after {} attempts: {}",
-                                reconnect_cfg.max_retries,
+                            if attempt.is_multiple_of(10) {
+                                tracing::error!(
+                                    attempt,
+                                    error = %e,
+                                    "OKX 行情 WS 持续重连失败（不放弃）"
+                                );
+                            }
+                        } else {
+                            tracing::warn!(
+                                "OKX WebSocket connect failed (attempt {}): {}",
+                                attempt,
                                 e
                             );
-                            break;
                         }
-                        tracing::warn!("OKX WebSocket connect failed (attempt {}): {}", attempt, e);
                         backoff = Self::next_backoff(backoff, &reconnect_cfg);
                     }
                 }
             }
         });
+        *self.market_stream_handle.lock().await = Some(handle);
 
         Ok(())
     }
@@ -680,9 +710,46 @@ impl ExchangeAdapter for OkxAdapter {
             ));
         }
 
-        // 启动 WebSocket
+        // 启动 WebSocket（重连逻辑在内部 tokio 任务中循环）
+        // 重入保护：重连场景先停掉上一轮行情监督任务，避免双任务竞写。
+        self.market_stream_ready.send_replace(false);
+        if let Some(handle) = self.market_stream_handle.lock().await.take() {
+            handle.abort();
+        }
+        // 先订阅再启动：watch 的当前值会被立刻读到，不会丢通知。
+        let mut market_ready = self.market_stream_ready.subscribe();
         self.start_ws().await?;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // 行情流真正建立 connect 才算成功：监督任务连不上时必须 fail-fast，
+        // 否则交易循环拿不到任何 bar，worker 状态 running 却永不动单（假活）。
+        let market_failure = match tokio::time::timeout(super::MARKET_STREAM_READY_TIMEOUT, async {
+            market_ready.wait_for(|value| *value).await.map(|_| ())
+        })
+        .await
+        {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(format!("market data stream 任务提前退出: {err}")),
+            Err(_) => {
+                let detail = self
+                    .market_stream_last_error
+                    .lock()
+                    .clone()
+                    .map(|e| format!("（最后失败: {e}）"))
+                    .unwrap_or_default();
+                Some(format!(
+                    "market data stream {}s 内未建立{detail}",
+                    super::MARKET_STREAM_READY_TIMEOUT.as_secs()
+                ))
+            }
+        };
+        if let Some(reason) = market_failure {
+            *self.connected.lock().await = false;
+            self.shutdown.notify_waiters();
+            if let Some(handle) = self.market_stream_handle.lock().await.take() {
+                handle.abort();
+            }
+            return Err(ExchangeError::ConnectionFailed(reason));
+        }
 
         *self.connected.lock().await = true;
         tracing::info!("OKX adapter connected");
@@ -691,6 +758,11 @@ impl ExchangeAdapter for OkxAdapter {
 
     async fn disconnect(&mut self) -> Result<(), ExchangeError> {
         *self.connected.lock().await = false;
+        // 停掉行情监督任务：abort 是确定性收尾
+        self.market_stream_ready.send_replace(false);
+        if let Some(handle) = self.market_stream_handle.lock().await.take() {
+            handle.abort();
+        }
         tracing::info!("OKX adapter disconnected");
         Ok(())
     }
