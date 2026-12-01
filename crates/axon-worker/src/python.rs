@@ -540,6 +540,7 @@ impl PyBacktestRunner {
     #[pyo3(signature = (bars_by_symbol, states_by_symbol=None, funding_by_symbol=None, capital_budget=None))]
     fn run(
         &self,
+        py: Python<'_>,
         bars_by_symbol: &Bound<'_, PyDict>,
         states_by_symbol: Option<Bound<'_, PyDict>>,
         funding_by_symbol: Option<Bound<'_, PyDict>>,
@@ -560,13 +561,19 @@ impl PyBacktestRunner {
         // 3) funding_by_symbol → BTreeMap<String, BTreeMap<i64, (f64, f64)>>
         let funding = parse_funding(funding_by_symbol.as_ref())?;
 
-        // 4) block_on 执行 async 回测
-        let runner = self.inner.lock().map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("BacktestRunner lock 失败: {e}"))
+        // 4) block_on 执行 async 回测主循环 —— detach 释放 GIL：
+        // 临界区只触碰已物化的 Rust 数据（bars_map/states/funding），多线程可真并行；
+        // 解析段（1~3）触碰 Python dict 必须持 GIL，故留在闭包外。
+        // 并发语义：同一实例的 Mutex 锁在临界区内创建，多线程复用同一 runner 实例
+        // 仍会被串行化，真并行须每线程独立实例。
+        let result = py.detach(|| -> PyResult<_> {
+            let runner = self.inner.lock().map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!("BacktestRunner lock 失败: {e}"))
+            })?;
+            Ok(self
+                .runtime
+                .block_on(runner.run(&bars_map, &states, &funding, capital_budget)))
         })?;
-        let result =
-            self.runtime
-                .block_on(runner.run(&bars_map, &states, &funding, capital_budget));
 
         Ok((&result).into())
     }
