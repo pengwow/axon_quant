@@ -537,9 +537,13 @@ impl PyBacktestEngine {
     /// 完整运行:消费事件队列至耗尽,返回 [`PyRunResult`]
     ///
     /// 幂等:多次调用不会重复消费事件(Rust 端 `finished` 标志保证)。
-    fn run(&mut self) -> PyRunResult {
-        let result = self.inner.run();
-        PyRunResult { inner: result }
+    fn run(&mut self, py: Python<'_>) -> PyRunResult {
+        // 纯 Rust 撮合主循环（事件消费 + L1 匹配 + 盯市），释放 GIL
+        // 让多线程各自引擎实例真并行；PyRunResult 为纯 Rust 聚合结构，
+        // 临界区内构造 / 返回后 pyo3 才见到 —— 无 Python 对象跨界。
+        py.detach(|| PyRunResult {
+            inner: self.inner.run(),
+        })
     }
 
     /// 单步处理一个事件,返回处理后的事件统计(可选,主要用于测试)
@@ -1586,7 +1590,7 @@ mod tests {
     #[test]
     fn run_empty_queue_yields_zero_result() {
         let mut e = PyBacktestEngine::new(100_000.0).unwrap();
-        let r = e.run();
+        let r = Python::attach(|py| e.run(py));
         assert_eq!(r.events_processed(), 0);
         assert_eq!(r.fills(), 0);
         assert_eq!(r.orders_accepted(), 0);
@@ -1604,7 +1608,7 @@ mod tests {
             e.push_event(&make_order_submitted(py, 2_000, 2, "buy", 100.0, 1.0).unwrap())
                 .unwrap();
 
-            let r = e.run();
+            let r = e.run(py);
             assert_eq!(r.events_processed(), 2);
             assert_eq!(r.orders_accepted(), 2);
             assert_eq!(r.fills(), 1);
@@ -1622,7 +1626,7 @@ mod tests {
             let mut e = PyBacktestEngine::new(100_000.0).unwrap();
             e.push_event(&make_fill(py, 1_000, 100.0, 1.0, 1, 2).unwrap())
                 .unwrap();
-            let r = e.run();
+            let r = e.run(py);
             assert_eq!(r.fills(), 1);
             assert_eq!(r.total_pnl(), 0.0);
         });
@@ -1641,7 +1645,7 @@ mod tests {
             d.set_item("order_id", 2_u64).unwrap();
             d.set_item("new_quantity", 5.0_f64).unwrap();
             e.push_event(&d).unwrap();
-            let r = e.run();
+            let r = e.run(py);
             assert_eq!(r.orders_cancelled(), 1);
             assert_eq!(r.orders_modified(), 1);
         });
@@ -1654,7 +1658,7 @@ mod tests {
             let mut e = PyBacktestEngine::new(100_000.0).unwrap();
             e.push_event(&make_cancelled(py, 1_000, 1).unwrap())
                 .unwrap();
-            e.run();
+            e.run(py);
             assert_eq!(e.pending_events(), 0);
         });
     }
@@ -1666,8 +1670,8 @@ mod tests {
             let mut e = PyBacktestEngine::new(100_000.0).unwrap();
             e.push_event(&make_cancelled(py, 1_000, 1).unwrap())
                 .unwrap();
-            let r1 = e.run();
-            let r2 = e.run();
+            let r1 = e.run(py);
+            let r2 = e.run(py);
             assert_eq!(r1.events_processed(), r2.events_processed());
             assert_eq!(r1.orders_cancelled(), r2.orders_cancelled());
             assert_eq!(r1.total_pnl(), r2.total_pnl());
@@ -1706,7 +1710,7 @@ mod tests {
     #[test]
     fn run_result_to_dict_contains_all_fields() {
         let mut e = PyBacktestEngine::new(100_000.0).unwrap();
-        let r = e.run();
+        let r = Python::attach(|py| e.run(py));
         Python::attach(|py| {
             let d = r.to_dict(py).unwrap();
             assert!(d.get_item("events_processed").unwrap().is_some());
