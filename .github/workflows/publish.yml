@@ -164,9 +164,12 @@ jobs:
           name: freethreaded-${{ matrix.os }}
           path: dist/
 
-      # 只装本地构建产物，不触网拉包 —— 验证 wheel 自身元数据与 ABI 标签正确
+      # 只装本地构建产物验证 wheel 自身元数据与 ABI 标签正确。
+      # --no-deps 必须保留：--no-index 禁网时 dist 里只有自产 wheel，
+      # pip 解析 Requires-Dist（numpy/pandas/pyarrow）必然报
+      # "from versions: none"；运行时依赖由下一步在线安装兜底
       - name: Install wheel
-        run: python -m pip install --no-index --find-links dist axon-quant
+        run: python -m pip install --no-index --find-links dist --no-deps axon-quant
 
       - name: Install test deps
         # pyarrow 可能尚未发布 cp315t wheel：best-effort，冒烟子集不依赖它
