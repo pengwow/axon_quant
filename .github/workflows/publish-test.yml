@@ -68,9 +68,12 @@ jobs:
           path: dist/*
 
   # ==================== 汇总 Artifacts ====================
+  # needs 必须含两个构建 job：download-artifact 不带 name 只收集「已上传完成」
+  # 的 artifact，cp315t 首次构建无 rust-cache、通常慢于 GIL 版，缺少本依赖
+  # 会导致 dist 漏收 cp315t wheel 而发布静默缺失
   collect-artifacts:
     name: Collect artifacts
-    needs: build-wheels
+    needs: [build-wheels, build-wheels-freethreaded]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -148,8 +151,13 @@ jobs:
           python -m pip install numpy pandas
           python -m pip install pyarrow || echo "WARN: pyarrow 无 cp315t wheel，冒烟覆盖不含 data 序列化路径"
 
-      - name: Smoke import
+      - name: Smoke import (no-GIL 双保险)
+        # 两重防静默降级：① setup-python 的 '3.15t' 若回落成 GIL 版，
+        # _is_gil_enabled() 为 True 当场红；② maturin 若产出 cp315（非 t）
+        # 标签 wheel，文件名断言当场红
         run: |
+          python -c "import sys; assert not sys._is_gil_enabled(), '运行时 GIL 未关闭：setup-python 未解析为 free-threaded 构建'; print('runtime: no-GIL OK')"
+          python -c "import glob; whls = [f for f in glob.glob('dist/*.whl') if 'cp315t' in f]; assert whls, f'wheel 缺 cp315t ABI 标签: {glob.glob(\"dist/*.whl\")}'; print('wheel tag OK:', whls)"
           python -c "import axon_quant; assert axon_quant.__version__; from axon_quant import BacktestEngine, DataService, DefaultRiskEngine; print('cp315t smoke OK', axon_quant.__version__)"
 
       - name: Core test subset
