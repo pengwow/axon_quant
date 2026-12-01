@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 authors.workspace = true
 description = "AXON 模型集成引擎：硬投票/软投票/加权/堆叠/动态加权（Phase 3 P0 阶段填充）"

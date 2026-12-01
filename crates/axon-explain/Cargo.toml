@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 authors.workspace = true
 description = "AXON 可解释性引擎：SHAP 特征归因 + 反事实解释 + 决策报告（Phase 3 P0 阶段填充）"

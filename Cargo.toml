@@ -38,7 +38,6 @@ edition = "2024"
 rust-version = "1.100.0"
 license = "Apache-2.0"
 repository = "https://github.com/pengwow/axon_quant"
-homepage = "https://github.com/pengwow/axon_quant"
 documentation = "https://github.com/pengwow/axon_quant"
 
 # 统一作者信息
@@ -78,7 +77,6 @@ axon-kernel = { path = "crates/axon-kernel" }
 
 # 错误处理
 thiserror = "1.0"
-anyhow = "1.0"
 
 # 序列化
 serde = { version = "1.0", features = ["derive"] }
@@ -91,12 +89,10 @@ serde_json = "1.0"
 pyo3 = { version = "0.28", features = ["extension-module"] }
 
 # 日志 / 追踪
-log = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # 并发原语
-crossbeam-channel = "0.5"
 dashmap = "6"
 parking_lot = "0.12"
 

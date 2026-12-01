@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 authors.workspace = true
 description = "AXON 分布式训练：Ray 集成 + RLLib 训练封装 + Parameter Server + Checkpoint 容错（Phase 2 P2 阶段填充）"
