@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `publish.yml` / `publish-test.yml` / `release.yml` / `validation.yml` 的 Python 版本由 3.14 全部切换为 3.15；导出面兼容语义不变：`_native` 公开导出面 ⊆ 顶层可达集合（守护测试 `test_native_export_surface_covered`）
 
+### Fixed
+
+- **smoke-cp315t 门禁安装顺序**：自产 wheel 安装改用 `--no-deps` —— `--no-index` 禁网下 dist 仅有自产 wheel，pip 解析 Requires-Dist（numpy/pandas/pyarrow）必然报 `from versions: none` 导致发布门禁全平台失败；运行时依赖由后续 Install test deps 在线安装兜底
+- **CI manifest 警告清零**：移除 workspace 声明后无 crate 引用的依赖（`anyhow` / `log` / `crossbeam-channel`）；删除 `homepage`（与 `repository` 同值，cargo 判定 redundant，19 个继承 crate 一并移除）；`axon-walk-forward` 删除 lib 未使用的 `toml` / `tracing`（测试用的 `toml` 保留在 `[dev-dependencies]`）
+- **Actions Node 20 弃用警告**：全部 workflow 的 actions 升级至 target Node.js 24 的最新主版本（`checkout@v7` / `setup-python@v7` / `upload-artifact@v7` / `download-artifact@v8` / `cache@v6` / `configure-pages@v6` / `deploy-pages@v5` / `upload-pages-artifact@v5` / `action-gh-release@v3`），消除每个构建 job 的 `Node.js 20 is deprecated` 页面警告
+
 ## [0.26.0] - 2026-11-25
 
 ### Added
