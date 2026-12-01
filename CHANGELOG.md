@@ -6,6 +6,20 @@ All notable changes to AXON will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.27.0] - 2026-12-01
+
+### Added
+
+- **Python 3.15 wheels**：`requires-python` 收窄为 `>=3.15,<3.16`（Python 3.14 由 0.26.x 维护线承接，不再发布）；CI 三平台 wheel、sdist 与全量测试均切换至 CPython 3.15
+- **cp315t free-threaded wheels**：`publish.yml` 新增 `build-wheels-freethreaded`（三平台 `cp315t` 标签 wheel）与 `smoke-cp315t` 门禁 —— 冒烟（import + 核心测试子集）不过则阻塞 PyPI 发布，供多线程并发回测使用
+- **PEP 810 懒加载**：包顶层改用 `lazy from ._native import ...` 字面语法（13 个 lazy 绑定），`import axon_quant` 不再加载 `_native` 扩展，首次属性访问时物化；5 个 native-only 子模块（`hpo` / `registry` / `distributed` / `tracker` / `walk_forward`）与 `trajectory` 通过 sys.modules 占位代理覆盖（import 轴可达）；删除 `from __future__ import annotations`（PEP 810 前置要求）
+- **对话框库探测前移**：onnxruntime 动态库（`ORT_DYLIB_PATH`）的目录探测从 import 期挪到 PEP 302 meta_path finder（`axon_quant._native` 的 find_spec 钩子），仅在实际加载扩展时触发
+- **回测主循环 GIL 释放**：`BacktestEngine.run` / `BacktestRunner.run` / `Kernel.run_history` 及 walk-forward / hpo / data / exchange / inference 长耗时入口以 PyO3 `py.detach` 释放 GIL；新增多线程并行回测测试 `tests/python/test_parallel_backtest.py`（2 线程 wall < 1.8× 单次门禁）；并发语义 = 每线程独立实例（详见 production.md）
+
+### Changed
+
+- `publish.yml` / `publish-test.yml` / `release.yml` / `validation.yml` 的 Python 版本由 3.14 全部切换为 3.15；导出面兼容语义不变：`_native` 公开导出面 ⊆ 顶层可达集合（守护测试 `test_native_export_surface_covered`）
+
 ## [0.26.0] - 2026-11-25
 
 ### Added

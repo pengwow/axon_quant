@@ -4,8 +4,9 @@ AXON 的完整更新日志见仓库根目录的 [`CHANGELOG.md`](https://github.
 
 ## 当前版本
 
-- **最新稳定版:** [`v0.25.0`](https://github.com/pengwow/axon_quant/blob/main/CHANGELOG.md#0250---2026-11-10) — OMS 命名语义统一(BREAKING)+ RL 内核回测/评估设施下沉 + registry `unpromote` + MSRV 升至 1.100.0
-- **上一版:** [`v0.24.1`](https://github.com/pengwow/axon_quant/blob/main/CHANGELOG.md#0241---2026-11-04) — cascade 决策保留 S1/S2 原始输出(`s1_raw`/`s2_raw`/`s2_thinking`)
+- **最新稳定版:** [`v0.27.0`](https://github.com/pengwow/axon_quant/blob/main/CHANGELOG.md#0270---2026-12-01) — 仅支持 Python 3.15 的 wheels + cp315t free-threaded 构建 + PEP 810 懒加载 + 回测主循环释放 GIL
+- **上一版:** [`v0.25.0`](https://github.com/pengwow/axon_quant/blob/main/CHANGELOG.md#0250---2026-11-10) — OMS 命名语义统一(BREAKING)+ RL 内核回测/评估设施下沉 + registry `unpromote` + MSRV 升至 1.100.0
+- **更早:** [`v0.24.1`](https://github.com/pengwow/axon_quant/blob/main/CHANGELOG.md#0241---2026-11-04) — cascade 决策保留 S1/S2 原始输出(`s1_raw`/`s2_raw`/`s2_thinking`)
 - **更早:** [`v0.24.0`](https://github.com/pengwow/axon_quant/blob/main/CHANGELOG.md#0240---2026-11-03) — 内核进度回调 + `axon-llm` 嵌套 runtime 修复
 - **更早:** [`v0.23.0`](https://github.com/pengwow/axon_quant/blob/main/CHANGELOG.md#0230---2026-10-30) — 风控运行时热更 + live 持仓接管 + resume 对账误报修复
 
