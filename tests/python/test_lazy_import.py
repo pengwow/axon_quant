@@ -23,10 +23,14 @@ def test_import_axon_quant_does_not_load_native():
 
 
 def test_top_level_binding_materializes_once():
+    # Task 7 原稿第一行误写 assert in sys.modules——与 spec 语义 1（物化只发生在
+    # 首次属性访问）及计划 Step 4 冒烟互斥，按权威语义修正为：import 后 not in，
+    # 首次绑定访问后 in。
     code = (
         "import axon_quant, sys; "
-        "assert 'axon_quant._native' in sys.modules; "
+        "assert 'axon_quant._native' not in sys.modules; "
         "from axon_quant import BacktestEngine; "
+        "assert 'axon_quant._native' in sys.modules; "
         "assert BacktestEngine is not None"
     )
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)

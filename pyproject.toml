@@ -91,6 +91,11 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP"]
 
+[tool.ruff.lint.per-file-ignores]
+# 顶层 __init__ 是纯 re-export 面：PEP 810 懒绑定块必须落在钩子/占位注册
+# 之后（E402），re-export 符号本地无使用属正常（F401），块按语义分组不排序（I001）。
+"python/axon_quant/__init__.py" = ["E402", "F401", "I001"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --new-first --failed-first"
