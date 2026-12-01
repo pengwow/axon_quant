@@ -46,7 +46,6 @@
     print(len(actions))  # 32
 """
 
-from __future__ import annotations
 
 # 重新导出原生符号(Stage 6 全量)
 # 注意:`_native` 是 cdylib 单文件扩展(不是 Python package 目录),

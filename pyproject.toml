@@ -1,18 +1,18 @@
 [project]
 name = "axon-quant"
-version = "0.26.1"
+version = "0.27.0"
 description = "AI-native quantitative trading framework — high-performance Rust core with Python RL training interface, covering backtesting, training, optimization, validation and production in a single codebase."
 authors = [{ name = "pengwow", email = "pengwow@hotmail.com" }]
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 readme = "README.md"
-requires-python = ">=3.13,<3.15"
+requires-python = ">=3.15,<3.16"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Financial and Insurance Industry",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Rust",
     "Topic :: Office/Business :: Financial",
     "Topic :: Office/Business :: Financial :: Investment",
@@ -82,11 +82,16 @@ features = ["python"]
 cache-keys = [{ file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "crates/**/*.rs" }]
 
 [tool.ruff]
-target-version = "py314"
+target-version = "py315"
 line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# 顶层 __init__ 是纯 re-export 面：PEP 810 懒绑定块必须落在钩子/占位注册
+# 之后（E402），re-export 符号本地无使用属正常（F401），块按语义分组不排序（I001）。
+"python/axon_quant/__init__.py" = ["E402", "F401", "I001"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

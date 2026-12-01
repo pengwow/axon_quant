@@ -13,7 +13,7 @@ AXON 采用 Rust + Python 双语言架构，需要以下环境：
 
 | 组件 | 最低版本 | 说明 |
 |------|---------|------|
-| Python | 3.13 | 支持 3.13 / 3.14（`pyproject.toml` 限定 `>=3.13,<3.15`） |
+| Python | 3.15 | 仅支持 3.15（`pyproject.toml` 限定 `>=3.15,<3.16`；free-threaded 构建随附；3.14 / 3.13 用户停留 [0.26.x](https://github.com/pengwow/axon_quant/tree/0.26.x) 维护线） |
 | Rust | 1.100.0 | 通过 `rustup` 安装，详见 [rustup.rs](https://rustup.rs) |
 | maturin | 1.0+ | Python Wheel 构建工具（`pip install maturin`） |
 
@@ -33,11 +33,15 @@ AXON 采用 Rust + Python 双语言架构，需要以下环境：
 AXON 通过 `maturin` 构建为 Python 原生扩展（`axon_quant` 包），安装后可直接在 Python 中 `import axon_quant`。
 
 ```bash
-# 1. 确保 Python >= 3.12
-python --version   # 应输出 Python 3.12.x 或更高
+# 1. 确保 Python 3.15（0.27.0 起仅支持 3.15，不再发 3.12–3.14 wheel）
+python --version   # 应输出 Python 3.15.x
 
 # 2. 安装 axon_quant（包含所有 Rust 扩展）
 pip install axon-quant
+
+# 3. free-threaded 构建（无 GIL，多线程并发回测可真并行）：
+#    用 3.15t 解释器执行 pip 会自动选中 cp315t wheel；
+#    常规 GIL 解释器安装 cp315 wheel。并发语义见 user-guide/production.md
 
 # 包含 ONNX 推理支持
 pip install axon-quant[onnx]

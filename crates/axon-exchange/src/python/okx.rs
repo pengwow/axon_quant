@@ -119,18 +119,24 @@ impl PyOkxAdapter {
     /// 连接:ping REST `/api/v5/public/time` + 启动 WebSocket 监督任务。
     ///
     /// **错误**:返回 `ExchangeError`(`ConnectionFailed` / `ApiError` / `Network`)。
-    fn connect<'py>(mut slf: PyRefMut<'py, Self>) -> PyResult<()> {
-        // destructure 把 slf.inner / slf.rt 拆成独立借用
+    fn connect(mut slf: PyRefMut<'_, Self>, py: Python<'_>) -> PyResult<()> {
+        // 并发语义：block_on 同步等待交易所 REST/WS IO，段内不触碰 Python 对象，
+        // detach 释放 GIL 多线程可真并行；PyRefMut 的借用标记由 slf 保持
         let Self { inner, rt } = &mut *slf;
-        rt.block_on(async move { inner.connect().await })
-            .map_err(to_py_err)
+        py.detach(|| {
+            rt.block_on(async move { inner.connect().await })
+                .map_err(to_py_err)
+        })
     }
 
     /// 断开连接:关闭 WebSocket 监督任务。
-    fn disconnect<'py>(mut slf: PyRefMut<'py, Self>) -> PyResult<()> {
+    fn disconnect(mut slf: PyRefMut<'_, Self>, py: Python<'_>) -> PyResult<()> {
+        // 同 connect：block_on 同步交易所 IO，detach 释放 GIL
         let Self { inner, rt } = &mut *slf;
-        rt.block_on(async move { inner.disconnect().await })
-            .map_err(to_py_err)
+        py.detach(|| {
+            rt.block_on(async move { inner.disconnect().await })
+                .map_err(to_py_err)
+        })
     }
 
     /// 订阅行情:WebSocket 订阅 Tickers / books5 / trades 多路流。
@@ -140,11 +146,18 @@ impl PyOkxAdapter {
     ///
     /// **注意**:订阅需要在 `connect()` 之后调用;若 WebSocket 尚未就绪,
     /// 订阅信息会缓存在内部,重连后自动重发(去重)。
-    fn subscribe<'py>(mut slf: PyRefMut<'py, Self>, symbols: Vec<String>) -> PyResult<()> {
+    fn subscribe(
+        mut slf: PyRefMut<'_, Self>,
+        py: Python<'_>,
+        symbols: Vec<String>,
+    ) -> PyResult<()> {
+        // 同 connect：block_on 同步交易所 IO，detach 释放 GIL
         let rust_symbols: Vec<RustSymbol> = symbols.into_iter().map(RustSymbol::new).collect();
         let Self { inner, rt } = &mut *slf;
-        rt.block_on(async move { inner.subscribe(&rust_symbols).await })
-            .map_err(to_py_err)
+        py.detach(|| {
+            rt.block_on(async move { inner.subscribe(&rust_symbols).await })
+                .map_err(to_py_err)
+        })
     }
 
     /// 下单:接受 dict,返回 `order_id` (UUID 字符串)。
@@ -166,14 +179,17 @@ impl PyOkxAdapter {
     /// `InsufficientBalance` / `ApiError` / `ParseError`。
     fn place_order<'py>(
         mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
         order_dict: &Bound<'py, PyDict>,
     ) -> PyResult<String> {
-        // 与 Binance 共用 dict → Order 协议,exchange 字段写 OKX
+        // 解析段：dict → RustOrder 触碰 Python dict，持 GIL 留在闭包外
         let rust_order = dict_to_order(order_dict, crate::types::ExchangeId::Okx)?;
+        // 纯 Rust 段：block_on REST 下单，detach 释放 GIL；返回构造持 GIL
         let Self { inner, rt } = &mut *slf;
-        let order_id = rt
-            .block_on(async move { inner.send_order(rust_order).await })
-            .map_err(to_py_err)?;
+        let order_id = py.detach(|| {
+            rt.block_on(async move { inner.send_order(rust_order).await })
+                .map_err(to_py_err)
+        })?;
         Ok(order_id.to_string())
     }
 
@@ -185,11 +201,14 @@ impl PyOkxAdapter {
     /// **注意**:OKX 撤单需要 `instId` + `clOrdId`,我们通过
     /// `client_order_id` → `instId` 内部映射查找;若该订单不在本地映射,
     /// 返回 `OrderNotFound`。
-    fn cancel_order<'py>(mut slf: PyRefMut<'py, Self>, order_id: &str) -> PyResult<()> {
+    fn cancel_order(mut slf: PyRefMut<'_, Self>, py: Python<'_>, order_id: &str) -> PyResult<()> {
+        // 同 connect：block_on 同步交易所 IO，detach 释放 GIL
         let oid = parse_order_id(order_id)?;
         let Self { inner, rt } = &mut *slf;
-        rt.block_on(async move { inner.cancel_order(oid).await })
-            .map_err(to_py_err)
+        py.detach(|| {
+            rt.block_on(async move { inner.cancel_order(oid).await })
+                .map_err(to_py_err)
+        })
     }
 
     /// 查询余额:返回 `dict[currency, dict]`。
@@ -199,10 +218,12 @@ impl PyOkxAdapter {
     /// - `available` (str,Decimal): 可用余额
     /// - `locked` (str,Decimal): 冻结余额
     fn get_balance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let balances = self
-            .rt
-            .block_on(async move { self.inner.get_balance().await })
-            .map_err(to_py_err)?;
+        // 纯 Rust 段：block_on REST 查询，detach 释放 GIL；dict 构造持 GIL
+        let balances = py.detach(|| {
+            self.rt
+                .block_on(async { self.inner.get_balance().await })
+                .map_err(to_py_err)
+        })?;
         let d = PyDict::new(py);
         for (currency, bal) in &balances {
             d.set_item(currency, balance_to_dict(py, bal)?)?;
@@ -212,10 +233,12 @@ impl PyOkxAdapter {
 
     /// 查询持仓:返回 `list[dict]`(OKX 标准持仓格式)。
     fn get_positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let positions = self
-            .rt
-            .block_on(async move { self.inner.get_positions().await })
-            .map_err(to_py_err)?;
+        // 同 get_balance：block_on REST 查询，detach 释放 GIL；list 构造持 GIL
+        let positions = py.detach(|| {
+            self.rt
+                .block_on(async { self.inner.get_positions().await })
+                .map_err(to_py_err)
+        })?;
         let list = PyList::empty(py);
         for p in &positions {
             list.append(position_to_dict(py, p)?)?;
@@ -226,6 +249,7 @@ impl PyOkxAdapter {
     /// 同步读深度缓存(WebSocket 收到 books5 时更新)。
     ///
     /// `None` 表示该 symbol 还没有深度数据。
+    /// 注：实现为本地缓存读（无 block_on），亚微秒级，不释放 GIL。
     fn get_depth<'py>(
         &self,
         py: Python<'py>,
@@ -240,6 +264,7 @@ impl PyOkxAdapter {
     }
 
     /// 同步读 Ticker 缓存(WebSocket 收到 tickers 时更新)。
+    /// 注：实现为本地缓存读（无 block_on），亚微秒级，不释放 GIL。
     fn get_ticker<'py>(
         &self,
         py: Python<'py>,
@@ -256,20 +281,26 @@ impl PyOkxAdapter {
     // === 合约 / 杠杆(Stage 4' D) ===
 
     /// 设置杠杆倍数(OKX 范围 1-125)。
-    fn set_leverage(&self, symbol: &str, leverage: u8) -> PyResult<()> {
+    fn set_leverage(&self, py: Python<'_>, symbol: &str, leverage: u8) -> PyResult<()> {
+        // 同 get_balance：block_on REST 写操作，detach 释放 GIL
         let sym = symbol.to_string();
-        self.rt
-            .block_on(async move { self.inner.set_leverage(&sym, leverage).await })
-            .map_err(to_py_err)
+        py.detach(|| {
+            self.rt
+                .block_on(async move { self.inner.set_leverage(&sym, leverage).await })
+                .map_err(to_py_err)
+        })
     }
 
     /// 设置保证金模式(`"isolated"` / `"cross"`)。
-    fn set_margin_type(&self, symbol: &str, margin_type: &str) -> PyResult<()> {
+    fn set_margin_type(&self, py: Python<'_>, symbol: &str, margin_type: &str) -> PyResult<()> {
+        // 同 get_balance：block_on REST 写操作，detach 释放 GIL
         let mt = parse_margin_type(margin_type)?;
         let sym = symbol.to_string();
-        self.rt
-            .block_on(async move { self.inner.set_margin_type(&sym, mt).await })
-            .map_err(to_py_err)
+        py.detach(|| {
+            self.rt
+                .block_on(async move { self.inner.set_margin_type(&sym, mt).await })
+                .map_err(to_py_err)
+        })
     }
 
     /// 获取杠杆分层。
@@ -278,11 +309,13 @@ impl PyOkxAdapter {
         py: Python<'py>,
         symbol: &str,
     ) -> PyResult<Bound<'py, PyList>> {
+        // 同 get_balance：block_on REST 查询，detach 释放 GIL；list 构造持 GIL
         let sym = symbol.to_string();
-        let brackets = self
-            .rt
-            .block_on(async move { self.inner.get_leverage_brackets(&sym).await })
-            .map_err(to_py_err)?;
+        let brackets = py.detach(|| {
+            self.rt
+                .block_on(async move { self.inner.get_leverage_brackets(&sym).await })
+                .map_err(to_py_err)
+        })?;
         let list = PyList::empty(py);
         for b in &brackets {
             let d = PyDict::new(py);
@@ -297,19 +330,24 @@ impl PyOkxAdapter {
     }
 
     /// 设置持仓模式(`true`=对冲 hedge `long_short_mode`,`false`=单向 net `net_mode`)。
-    fn set_position_mode(&self, hedge_mode: bool) -> PyResult<()> {
-        self.rt
-            .block_on(async move { self.inner.set_position_mode(hedge_mode).await })
-            .map_err(to_py_err)
+    fn set_position_mode(&self, py: Python<'_>, hedge_mode: bool) -> PyResult<()> {
+        // 同 get_balance：block_on REST 写操作，detach 释放 GIL
+        py.detach(|| {
+            self.rt
+                .block_on(async move { self.inner.set_position_mode(hedge_mode).await })
+                .map_err(to_py_err)
+        })
     }
 
     /// 获取资金费率(SWAP 合约)。
     fn get_funding_rate<'py>(&self, py: Python<'py>, symbol: &str) -> PyResult<Bound<'py, PyDict>> {
+        // 同 get_balance：block_on REST 查询，detach 释放 GIL；dict 构造持 GIL
         let sym = symbol.to_string();
-        let rate = self
-            .rt
-            .block_on(async move { self.inner.get_funding_rate(&sym).await })
-            .map_err(to_py_err)?;
+        let rate = py.detach(|| {
+            self.rt
+                .block_on(async move { self.inner.get_funding_rate(&sym).await })
+                .map_err(to_py_err)
+        })?;
         let d = PyDict::new(py);
         d.set_item("symbol", &rate.symbol)?;
         d.set_item("rate", rate.rate.to_string())?;
@@ -321,10 +359,12 @@ impl PyOkxAdapter {
 
     /// 获取完整账户信息(余额 + 盈亏 + 保证金 + 持仓模式)。
     fn get_account_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let info = self
-            .rt
-            .block_on(async move { self.inner.get_account_info().await })
-            .map_err(to_py_err)?;
+        // 同 get_balance：block_on REST 查询，detach 释放 GIL；dict 构造持 GIL
+        let info = py.detach(|| {
+            self.rt
+                .block_on(async { self.inner.get_account_info().await })
+                .map_err(to_py_err)
+        })?;
         account_info_to_dict(py, &info)
     }
 
@@ -334,11 +374,13 @@ impl PyOkxAdapter {
         py: Python<'py>,
         symbol: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
+        // 同 get_balance：block_on REST 查询，detach 释放 GIL；dict 构造持 GIL
         let sym = symbol.to_string();
-        let oi = self
-            .rt
-            .block_on(async move { self.inner.get_open_interest(&sym).await })
-            .map_err(to_py_err)?;
+        let oi = py.detach(|| {
+            self.rt
+                .block_on(async move { self.inner.get_open_interest(&sym).await })
+                .map_err(to_py_err)
+        })?;
         let d = PyDict::new(py);
         d.set_item("symbol", &oi.symbol)?;
         d.set_item("contracts", oi.contracts)?;
@@ -353,11 +395,13 @@ impl PyOkxAdapter {
         py: Python<'py>,
         symbol: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
+        // 同 get_balance：block_on REST 查询，detach 释放 GIL；dict 构造持 GIL
         let sym = symbol.to_string();
-        let r = self
-            .rt
-            .block_on(async move { self.inner.get_long_short_ratio(&sym).await })
-            .map_err(to_py_err)?;
+        let r = py.detach(|| {
+            self.rt
+                .block_on(async move { self.inner.get_long_short_ratio(&sym).await })
+                .map_err(to_py_err)
+        })?;
         let d = PyDict::new(py);
         d.set_item("symbol", &r.symbol)?;
         d.set_item("long_ratio", r.long_ratio)?;
@@ -375,11 +419,13 @@ impl PyOkxAdapter {
         interval: &str,
         limit: usize,
     ) -> PyResult<Bound<'py, PyList>> {
+        // 同 get_balance：block_on REST 查询，detach 释放 GIL；list 构造持 GIL
         let sym = RustSymbol::new(symbol);
-        let bars = self
-            .rt
-            .block_on(async move { self.inner.fetch_ohlcv(&sym, interval, limit).await })
-            .map_err(to_py_err)?;
+        let bars = py.detach(|| {
+            self.rt
+                .block_on(async move { self.inner.fetch_ohlcv(&sym, interval, limit).await })
+                .map_err(to_py_err)
+        })?;
         let list = PyList::empty(py);
         for bar in &bars {
             list.append(bar_to_dict(py, bar)?)?;

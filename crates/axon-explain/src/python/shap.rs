@@ -33,10 +33,14 @@ impl PyKernelSHAP {
     ///
     /// Returns:
     ///     SHAP 值列表 `list[float]`
-    fn compute_shap(&self, observation: Vec<f64>) -> PyResult<Vec<f64>> {
-        self.inner
-            .try_compute_shap(&observation)
-            .map_err(PyErr::from)
+    fn compute_shap(&self, py: Python<'_>, observation: Vec<f64>) -> PyResult<Vec<f64>> {
+        // 扰动采样 × 逐样本推理重计算为纯 Rust CPU 长耗时段（observation
+        // 参数提取持 GIL 已完成），detach 释放 GIL
+        py.detach(|| {
+            self.inner
+                .try_compute_shap(&observation)
+                .map_err(PyErr::from)
+        })
     }
 
     fn __repr__(&self) -> String {

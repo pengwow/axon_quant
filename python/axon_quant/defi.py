@@ -71,7 +71,6 @@
     mev = MevShareClient(MevShareConfig.default())
     bh = await mev.submit_transaction(signed_tx_hex)
 """
-from __future__ import annotations
 
 from typing import Optional
 

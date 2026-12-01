@@ -81,16 +81,19 @@ impl PyModelRegistry {
         let path_owned = std::path::PathBuf::from(artifact_path);
         let desc_owned = description.to_string();
 
-        let mv = self
-            .inner
-            .block_on(async move {
-                let metadata = RustModelMetadata {
-                    description: desc_owned,
-                    ..Default::default()
-                };
-                registry
-                    .register(&name_owned, &path_owned, metadata, None)
-                    .await
+        // block_on 同步等待本地 registry 异步 IO，参数已物化为 Rust 结构
+        //（纯 Rust 长耗时段），detach 释放 GIL；返回构造持 GIL
+        let mv = py
+            .detach(|| {
+                self.inner.block_on(async move {
+                    let metadata = RustModelMetadata {
+                        description: desc_owned,
+                        ..Default::default()
+                    };
+                    registry
+                        .register(&name_owned, &path_owned, metadata, None)
+                        .await
+                })
             })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))?;
 
@@ -108,12 +111,14 @@ impl PyModelRegistry {
         let version_owned = crate::types::SemVer::parse(version)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:?}")))?;
 
-        let mv = self
-            .inner
-            .block_on(async move {
-                registry
-                    .transition_stage(&name_owned, &version_owned, ModelStage::Production)
-                    .await
+        // 同 register：block_on 本地 registry IO 为纯 Rust 段，detach 释放 GIL
+        let mv = py
+            .detach(|| {
+                self.inner.block_on(async move {
+                    registry
+                        .transition_stage(&name_owned, &version_owned, ModelStage::Production)
+                        .await
+                })
             })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))?;
 
@@ -124,9 +129,12 @@ impl PyModelRegistry {
         let registry = self.registry.clone();
         let name_owned = name.to_string();
 
-        let mv = self
-            .inner
-            .block_on(async move { registry.get_production(&name_owned).await })
+        // 同 register：block_on 本地 registry IO 为纯 Rust 段，detach 释放 GIL
+        let mv = py
+            .detach(|| {
+                self.inner
+                    .block_on(async move { registry.get_production(&name_owned).await })
+            })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))?;
 
         model_version_to_dict(py, &mv)
@@ -137,9 +145,12 @@ impl PyModelRegistry {
         let registry = self.registry.clone();
         let name_owned = name.to_string();
 
-        let mv = self
-            .inner
-            .block_on(async move { registry.unpromote(&name_owned).await })
+        // 同 register：block_on 本地 registry IO 为纯 Rust 段，detach 释放 GIL
+        let mv = py
+            .detach(|| {
+                self.inner
+                    .block_on(async move { registry.unpromote(&name_owned).await })
+            })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))?;
 
         model_version_to_dict(py, &mv)
@@ -150,9 +161,12 @@ impl PyModelRegistry {
         let registry = self.registry.clone();
         let name_owned = name.to_string();
 
-        let mv = self
-            .inner
-            .block_on(async move { registry.get(&name_owned, None).await })
+        // 同 register：block_on 本地 registry IO 为纯 Rust 段，detach 释放 GIL
+        let mv = py
+            .detach(|| {
+                self.inner
+                    .block_on(async move { registry.get(&name_owned, None).await })
+            })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))?;
 
         model_version_to_dict(py, &mv)

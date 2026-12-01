@@ -19,7 +19,6 @@ Breaking Change (0.14.5):
     读取（dict 转 list[tuple[step, value]]），不再依赖自建缓存。
 """
 
-from __future__ import annotations
 
 import logging
 import time

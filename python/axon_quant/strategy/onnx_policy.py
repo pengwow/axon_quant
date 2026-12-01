@@ -3,7 +3,6 @@
 部署时使用:加载 SB3 导出的 .onnx,接收 obs,返回 action。
 基于 onnxruntime 直接调用(轻量、零硬依赖 import 路径)。
 """
-from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Any

@@ -82,13 +82,15 @@ impl PyTrajectoryRecorder {
         Ok(())
     }
 
-    fn flush(&self, path: &str) -> PyResult<()> {
+    fn flush(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        // 批量落盘（JSONL 序列化 + 文件写入）为纯 Rust IO 长耗时段，
+        // detach 释放 GIL 多线程可真并行
         let path_buf = std::path::PathBuf::from(path);
-        self.recorder
-            .lock()
-            .unwrap()
-            .flush(&path_buf)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("flush failed: {}", e)))
+        py.detach(|| {
+            self.recorder.lock().unwrap().flush(&path_buf).map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!("flush failed: {}", e))
+            })
+        })
     }
 
     fn trajectory<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -235,7 +237,8 @@ mod tests {
                 .record(0, 1234567890, "bar 0", None, None, 0.0, 0.0)
                 .unwrap();
             let path = "/tmp/test_py_trajectory.json";
-            recorder.flush(path).unwrap();
+            // flush 签名含 py（detach 需 GIL token），闭包已持 GIL 传入
+            recorder.flush(_py, path).unwrap();
             assert!(std::fs::exists(path).unwrap_or(false));
             std::fs::remove_file(path).ok();
         });

@@ -10,9 +10,9 @@ AXON 通过 PyO3 把核心 Rust 类型暴露给 Python,提供 `axon_quant` 包�
 ## 安装
 
 ```bash
-# 1. 准备 Python 3.14.6 虚拟环境(pyenv 管理)
-pyenv install 3.14.6
-pyenv virtualenv 3.14.6 axon_quant
+# 1. 准备 Python 3.15 虚拟环境(pyenv 管理;0.27.0 起仅支持 3.15)
+pyenv install 3.15.0
+pyenv virtualenv 3.15.0 axon_quant
 pyenv local axon_quant
 pyenv shell axon_quant
 
@@ -22,6 +22,22 @@ make python-install
 # 3. 验证
 python -c "import axon_quant; print(axon_quant.__version__)"
 ```
+
+## 惰性加载（0.27.0 起，PEP 810）
+
+包顶层改用 PEP 810 字面懒绑定（`lazy from ._native import ...`，共 13 个符号）：
+
+- **`import axon_quant` 不再加载 Rust 扩展 `_native`**：import 时间与冷启动开销
+  显著下降；首次访问顶层符号（如 `axon_quant.BacktestEngine`）时才物化绑定。
+- **native-only 子模块立即加载扩展**：`axon_quant.hpo` / `.registry` /
+  `.distributed` / `.tracker` / `.walk_forward` / `.trajectory` 是纯 Rust 实现，
+  `import` 这些子模块会立刻加载 `_native`（预期行为，非回归）。
+- **ORT 动态库探测时机后移**：`ORT_DYLIB_PATH` 的目录探测从 import 期挪到首次
+  实际加载 `_native` 时（meta_path finder 钩子）。设置了错误路径但从未访问
+  扩展的进程不再在 `import axon_quant` 时失败。
+- **free-threaded 解释器**：3.15t (`cp315t` wheel) 与常规 GIL 构建 (
+  `cp315` wheel) 均可用；多线程并发回测的 GIL 释放语义见
+  [production.md](../user-guide/production.md)。
 
 ## 核心模块
 

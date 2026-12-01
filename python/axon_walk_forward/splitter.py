@@ -1,6 +1,5 @@
 """时间序列分割器：Rolling / Expanding 窗口。"""
 
-from __future__ import annotations
 
 import numpy as np
 

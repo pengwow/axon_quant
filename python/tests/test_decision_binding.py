@@ -10,7 +10,6 @@
     cd python && python tests/test_decision_binding.py
 """
 
-from __future__ import annotations
 
 import asyncio
 

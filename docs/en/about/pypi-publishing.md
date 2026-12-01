@@ -20,8 +20,8 @@ pip install maturin twine
 # Build release wheel
 maturin build --release
 
-# Build for specific Python version
-maturin build --release --interpreter python3.14
+# Build for specific Python version (0.27.0 targets 3.15 only)
+maturin build --release --interpreter python3.15
 
 # Build universal wheel (multiple Python versions)
 maturin build --release --universal

@@ -33,7 +33,6 @@
     batch = ds.to_arrow(0)  # 零拷贝 pyarrow.RecordBatch
 """
 
-from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Callable, Optional, Union

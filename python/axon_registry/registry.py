@@ -1,6 +1,5 @@
 """模型注册表（纯 Python）。"""
 
-from __future__ import annotations
 
 import json
 from pathlib import Path

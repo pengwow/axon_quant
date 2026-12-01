@@ -4,8 +4,9 @@ AXON's complete changelog is maintained in the repository root's [`CHANGELOG.md`
 
 ## Current Version
 
-- **Latest stable:** [`v0.25.0`](https://github.com/pengwow/axon_quant/blob/main/CHANGELOG.md#0250---2026-11-10) — OMS naming semantics unified (BREAKING) + RL kernel-backtest/evaluation facilities moved down + registry `unpromote` + MSRV raised to 1.100.0
-- **Previous:** [`v0.24.1`](https://github.com/pengwow/axon_quant/blob/main/CHANGELOG.md#0241---2026-11-04) — Cascade decisions retain raw S1/S2 outputs (`s1_raw`/`s2_raw`/`s2_thinking`)
+- **Latest stable:** [`v0.27.0`](https://github.com/pengwow/axon_quant/blob/main/CHANGELOG.md#0270---2026-12-01) — Python 3.15-only wheels + cp315t free-threaded + PEP 810 lazy imports + GIL release in backtest loops
+- **Previous:** [`v0.25.0`](https://github.com/pengwow/axon_quant/blob/main/CHANGELOG.md#0250---2026-11-10) — OMS naming semantics unified (BREAKING) + RL kernel-backtest/evaluation facilities moved down + registry `unpromote` + MSRV raised to 1.100.0
+- **Earlier:** [`v0.24.1`](https://github.com/pengwow/axon_quant/blob/main/CHANGELOG.md#0241---2026-11-04) — Cascade decisions retain raw S1/S2 outputs (`s1_raw`/`s2_raw`/`s2_thinking`)
 - **Earlier:** [`v0.24.0`](https://github.com/pengwow/axon_quant/blob/main/CHANGELOG.md#0240---2026-11-03) — Kernel progress callback + `axon-llm` nested-runtime fix
 - **Earlier:** [`v0.23.0`](https://github.com/pengwow/axon_quant/blob/main/CHANGELOG.md#0230---2026-10-30) — Runtime risk hot-reload + live position adoption + resume reconciliation false-positive fixes
 

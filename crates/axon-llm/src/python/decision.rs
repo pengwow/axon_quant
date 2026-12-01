@@ -124,8 +124,13 @@ fn map_decision_err(e: DecisionError) -> PyErr {
 /// mode = "replay"：需 "fixtures"（JSONL 路径）
 /// mode = "http"：需 base_url / api_key / model，可选 timeout_secs / max_retries
 #[pyfunction]
-pub fn make_decision_backend(config: &Bound<'_, PyDict>) -> PyResult<PyDecisionBackend> {
-    let v: serde_json::Value = pythonize(config.py(), config.as_any())?;
+pub fn make_decision_backend(
+    py: Python<'_>,
+    config: &Bound<'_, PyDict>,
+) -> PyResult<PyDecisionBackend> {
+    // 解析段：pythonize 触碰 Python dict，持 GIL 在前；replay 分支的
+    // fixtures JSONL 解析为纯 Rust IO 段，detach 释放 GIL；返回构造持 GIL
+    let v: serde_json::Value = pythonize(py, config.as_any())?;
     let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("stub");
 
     let inner: Arc<dyn DecisionBackend> = match mode {
@@ -134,8 +139,10 @@ pub fn make_decision_backend(config: &Bound<'_, PyDict>) -> PyResult<PyDecisionB
             let path = v.get("fixtures").and_then(|x| x.as_str()).ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err("replay mode requires fixtures")
             })?;
-            let backend = ReplayDecisionBackend::from_jsonl(&PathBuf::from(path))
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+            let backend = py.detach(|| {
+                ReplayDecisionBackend::from_jsonl(&PathBuf::from(path))
+                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+            })?;
             Arc::new(backend)
         }
         "http" => {

@@ -1,6 +1,5 @@
 """AXON 模型注册表 Python 类型。"""
 
-from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field

@@ -13,7 +13,7 @@ axon-llm is a library with no standalone server process. This document assumes t
 ### 1.1 System Requirements
 
 - **Rust**: 1.100.0+ (enforced by `rust-toolchain.toml`)
-- **Python**: 3.14.6 (default, pyenv managed; only for Python bindings)
+- **Python**: 3.15.0 (default, pyenv managed; only for Python bindings; 3.15-only since 0.27.0)
 - **CPU**: At least 4 cores
 - **Memory**: Development 4GB / Production 8GB+
 - **Network**: Outbound HTTPS (443) + WSS (9443) required for trading

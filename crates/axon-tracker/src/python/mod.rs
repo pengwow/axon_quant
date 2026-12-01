@@ -102,10 +102,13 @@ impl PyLocalTracker {
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))
     }
 
-    fn flush(&self) -> PyResult<()> {
-        self.inner
-            .flush()
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))
+    fn flush(&self, py: Python<'_>) -> PyResult<()> {
+        // 本地落盘批冲刷（文件 IO）纯 Rust 段，detach 释放 GIL
+        py.detach(|| {
+            self.inner
+                .flush()
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:?}")))
+        })
     }
 
     fn finish(&self, status: &str) -> PyResult<()> {

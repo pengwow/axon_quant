@@ -14,7 +14,6 @@
     )
 """
 
-from __future__ import annotations
 
 from axon_quant._native import compliance as _native_compliance_module  # noqa: E402
 

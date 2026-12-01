@@ -84,9 +84,13 @@ impl PyEnsembleManager {
     }
 
     /// 计算模型多样性
-    fn compute_diversity(&self, observations: Vec<PyObservation>) -> f64 {
-        let obs: Vec<_> = observations.iter().map(|o| o.inner().clone()).collect();
-        self.inner.compute_diversity(&obs)
+    fn compute_diversity(&self, py: Python<'_>, observations: Vec<PyObservation>) -> f64 {
+        // 跨模型相关性矩阵计算为纯 Rust 计算段（Oservation 物化与计算段
+        // 均不触碰 Python 对象），detach 释放 GIL 多线程可真并行
+        py.detach(|| {
+            let obs: Vec<_> = observations.iter().map(|o| o.inner().clone()).collect();
+            self.inner.compute_diversity(&obs)
+        })
     }
 
     /// 历史长度

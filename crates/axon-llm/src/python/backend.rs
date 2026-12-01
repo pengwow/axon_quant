@@ -100,16 +100,20 @@ impl PyLLMBackend {
         py: Python<'py>,
         messages: Vec<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        // 解析段（parse_py_message 触碰 Python dict/list），持 GIL 在前；
+        // block_on LLM HTTP 请求为纯 Rust IO 长耗时段，detach 释放 GIL；
+        // 返回 dict 构造持 GIL
         let mut msgs: Vec<Message> = Vec::with_capacity(messages.len());
         for m in &messages {
             msgs.push(parse_py_message(m)?);
         }
 
         let backend = self.inner.clone();
-        let resp = self
-            .runtime
-            .block_on(async move { backend.lock().await.complete(&msgs).await })
-            .map_err(map_err)?;
+        let resp = py.detach(|| {
+            self.runtime
+                .block_on(async move { backend.lock().await.complete(&msgs).await })
+                .map_err(map_err)
+        })?;
 
         build_chat_dict(py, resp)
     }
@@ -154,6 +158,7 @@ impl PyLLMBackend {
         messages: Vec<Bound<'py, PyAny>>,
         tools: Vec<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        // 同 chat：解析段持 GIL 在前，block_on LLM HTTP 段 detach 释放 GIL
         let mut msgs: Vec<Message> = Vec::with_capacity(messages.len());
         for m in &messages {
             msgs.push(parse_py_message(m)?);
@@ -165,14 +170,15 @@ impl PyLLMBackend {
         }
 
         let backend = self.inner.clone();
-        let resp = self
-            .runtime
-            .block_on(async move {
-                backend
-                    .lock()
-                    .await
-                    .complete_with_tools(&msgs, &tool_defs)
-                    .await
+        let resp = py
+            .detach(|| {
+                self.runtime.block_on(async move {
+                    backend
+                        .lock()
+                        .await
+                        .complete_with_tools(&msgs, &tool_defs)
+                        .await
+                })
             })
             .map_err(map_err)?;
 
@@ -228,6 +234,8 @@ impl PyLLMBackend {
         py: Python<'py>,
         messages: Vec<Bound<'py, PyAny>>,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        // 同 chat：解析段持 GIL 在前；block_on 一次性消费整个 SSE 流为
+        // 纯 Rust IO 段，detach 释放 GIL；list 构造持 GIL
         let mut msgs: Vec<Message> = Vec::with_capacity(messages.len());
         for m in &messages {
             msgs.push(parse_py_message(m)?);
@@ -235,14 +243,16 @@ impl PyLLMBackend {
 
         let backend = self.inner.clone();
         // block_on 一次性消费整个 SSE 流;item 为 Result<TokenDelta, LLMError>
-        let deltas: Result<Vec<TokenDelta>, LLMError> = self.runtime.block_on(async move {
-            // stream_complete 返回的 async_stream 类型不实现 Unpin,需 pin! 后才能 next()
-            let mut stream = std::pin::pin!(backend.lock().await.stream_complete(&msgs));
-            let mut out: Vec<TokenDelta> = Vec::new();
-            while let Some(item) = stream.next().await {
-                out.push(item?);
-            }
-            Ok(out)
+        let deltas: Result<Vec<TokenDelta>, LLMError> = py.detach(|| {
+            self.runtime.block_on(async move {
+                // stream_complete 返回的 async_stream 类型不实现 Unpin,需 pin! 后才能 next()
+                let mut stream = std::pin::pin!(backend.lock().await.stream_complete(&msgs));
+                let mut out: Vec<TokenDelta> = Vec::new();
+                while let Some(item) = stream.next().await {
+                    out.push(item?);
+                }
+                Ok(out)
+            })
         });
 
         let deltas = deltas.map_err(map_err)?;

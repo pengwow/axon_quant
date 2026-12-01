@@ -7,7 +7,6 @@
 4. risk_check - 风险检查
 """
 
-from __future__ import annotations
 
 from typing import Any, Dict, Optional
 

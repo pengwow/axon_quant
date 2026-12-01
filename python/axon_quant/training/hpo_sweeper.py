@@ -10,7 +10,6 @@ Breaking Change (0.14.5):
     与 OptunaHPO 保持一致。旧单参签名不再兼容。
   - `RLHPOSweeper.__init__` 新增可选 `pruner` 参数，并行 / 串行路径都透传。
 """
-from __future__ import annotations
 
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable

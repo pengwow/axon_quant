@@ -3,7 +3,6 @@
 从 trajectory JSON 中筛选高质量 bar episode 用于 SFT 训练。
 """
 
-from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field

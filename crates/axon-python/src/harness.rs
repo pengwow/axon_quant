@@ -278,8 +278,10 @@ impl PyAuditChain {
     }
 
     /// 验证整条链的完整性
-    fn verify_chain(&self) -> bool {
-        self.inner.verify_chain()
+    fn verify_chain(&self, py: Python<'_>) -> bool {
+        // 全量哈希链重算校验为纯 Rust 计算段（随记录数线性增长），
+        // detach 释放 GIL 多线程可真并行
+        py.detach(|| self.inner.verify_chain())
     }
 
     /// 条目数

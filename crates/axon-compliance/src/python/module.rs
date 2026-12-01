@@ -303,12 +303,16 @@ impl PyComplianceModule {
     }
 
     /// 验证审计日志完整性(区块链式哈希链校验)
-    fn verify_audit_integrity(&self) -> PyResult<bool> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_e| PyValueError::new_err("compliance module lock poisoned"))?;
-        Ok(inner.verify_audit_integrity())
+    fn verify_audit_integrity(&self, py: Python<'_>) -> PyResult<bool> {
+        // 全量哈希链重算校验为纯 Rust 计算段（随记录数线性增长），
+        // detach 释放 GIL 多线程可真并行
+        py.detach(|| {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_e| PyValueError::new_err("compliance module lock poisoned"))?;
+            Ok(inner.verify_audit_integrity())
+        })
     }
 
     /// 按过滤条件查询交易记录,返回 list[dict]。
@@ -353,14 +357,18 @@ impl PyComplianceModule {
                 .transpose()?,
             min_notional: get_dict_optional_f64(filter, "min_notional")?,
         };
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_e| PyValueError::new_err("compliance module lock poisoned"))?;
-        let trades = inner.query_trades(&f);
-        // 序列化为 Python list[dict]
-        let json = serde_json::to_string(&trades)
-            .map_err(|e| PyValueError::new_err(format!("serialize trades failed: {e}")))?;
+        // 全量存储扫描 + JSON 序列化为纯 Rust IO/计算长耗时段（filter 物化
+        // 触碰 Python dict 的解析段已持 GIL 完成），detach 释放 GIL；
+        // json.loads 返回构造持 GIL
+        let json = py.detach(|| {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_e| PyValueError::new_err("compliance module lock poisoned"))?;
+            let trades = inner.query_trades(&f);
+            serde_json::to_string(&trades)
+                .map_err(|e| PyValueError::new_err(format!("serialize trades failed: {e}")))
+        })?;
         let list: Py<PyAny> = py.import("json")?.call_method1("loads", (json,))?.unbind();
         Ok(list)
     }
@@ -402,11 +410,14 @@ impl PyComplianceModule {
     ) -> PyResult<Py<PyAny>> {
         let d = NaiveDate::parse_from_str(date, "%Y-%m-%d")
             .map_err(|e| PyValueError::new_err(format!("invalid date (YYYY-MM-DD): {e}")))?;
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_e| PyValueError::new_err("compliance module lock poisoned"))?;
-        let report = inner.generate_daily_report(d, starting_balance);
+        // 全量存储扫描 + 聚合为纯 Rust 计算段，detach 释放 GIL；report_to_dict 持 GIL
+        let report = py.detach(|| {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_e| PyValueError::new_err("compliance module lock poisoned"))?;
+            Ok::<_, PyErr>(inner.generate_daily_report(d, starting_balance))
+        })?;
         report_to_dict(py, &report)
     }
 
@@ -419,13 +430,16 @@ impl PyComplianceModule {
         year: u32,
         month: u32,
     ) -> PyResult<Py<PyAny>> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_e| PyValueError::new_err("compliance module lock poisoned"))?;
-        let report = inner
-            .generate_monthly_report(year, month)
-            .map_err(to_py_err)?;
+        // 同 generate_daily_report：全量扫描聚合纯 Rust，detach 释放 GIL
+        let report = py.detach(|| {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_e| PyValueError::new_err("compliance module lock poisoned"))?;
+            inner
+                .generate_monthly_report(year, month)
+                .map_err(to_py_err)
+        })?;
         report_to_dict(py, &report)
     }
 
@@ -438,11 +452,14 @@ impl PyComplianceModule {
         year: u32,
         initial_balance: f64,
     ) -> PyResult<Py<PyAny>> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_e| PyValueError::new_err("compliance module lock poisoned"))?;
-        let report = inner.generate_annual_report(year, initial_balance);
+        // 同 generate_daily_report：全量扫描聚合纯 Rust，detach 释放 GIL
+        let report = py.detach(|| {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_e| PyValueError::new_err("compliance module lock poisoned"))?;
+            Ok::<_, PyErr>(inner.generate_annual_report(year, initial_balance))
+        })?;
         report_to_dict(py, &report)
     }
 

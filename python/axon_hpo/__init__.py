@@ -15,7 +15,6 @@
 - `multi_objective`：Pareto 前沿与超体积计算
 """
 
-from __future__ import annotations
 
 # 版本号从已安装 wheel 的元数据自动读出(PEP 621 规范),
 # 跟 pyproject.toml [project].version 自动同步,无需手动改这里

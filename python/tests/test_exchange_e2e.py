@@ -26,7 +26,6 @@
 - 需先 build wheel(参见 Makefile 的 ``python-build`` / ``python-develop`` 目标)
 """
 
-from __future__ import annotations
 
 import os
 import sys

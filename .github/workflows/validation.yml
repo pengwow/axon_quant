@@ -54,11 +54,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # 版本须与 pyproject.toml 的 requires-python（">=3.15,<3.16"）对齐：
+      # 0.27.0 起 Python 下限即 3.15
       - uses: actions/setup-python@v5
         with:
-          # pyo3 的 build script 需要一个解释器来推导 cfgs；版本与
-          # pyproject.toml 的 requires-python(>=3.13,<3.15) 对齐。
-          python-version: "3.13"
+          python-version: "3.15"
       - uses: Swatinem/rust-cache@v2
         with:
           key: python-lint
@@ -79,7 +79,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.15"
       - uses: Swatinem/rust-cache@v2
         with:
           key: python-test

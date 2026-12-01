@@ -10,7 +10,6 @@
     cd axon_quant && python tests/test_llm_async_binding.py
 """
 
-from __future__ import annotations
 
 import asyncio
 import json

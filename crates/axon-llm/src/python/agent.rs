@@ -212,11 +212,14 @@ impl PyReActAgent {
     }
 
     fn reason<'py>(&mut self, py: Python<'py>, query: &str) -> PyResult<Bound<'py, PyDict>> {
+        // 解析段（query 提取）持 GIL 已完成；ReAct 多轮循环为长耗时段
+        //（内嵌 LLM HTTP 请求与 Python 工具回调——回调经 try_attach 重新
+        // 获取 GIL），detach 释放调用线程 GIL；返回 dict 构造持 GIL
         let runtime = tokio::runtime::Runtime::new()
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
 
-        let response = runtime
-            .block_on(self.inner.reason(query))
+        let response = py
+            .detach(|| runtime.block_on(self.inner.reason(query)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
 
         let dict = PyDict::new(py);

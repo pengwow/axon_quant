@@ -3,7 +3,6 @@
 将 BarEpisode 转换为 chat 格式 JSONL，供 SFT 训练使用。
 """
 
-from __future__ import annotations
 
 import json
 from pathlib import Path

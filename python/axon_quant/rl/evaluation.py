@@ -11,7 +11,6 @@ profit_factor 基于收益率分母（非 NAV 增量）、无亏损且盈利 999
 max_drawdown_pct 带负号、total_pnl round 2 / 其余 round 4 / turnover 不 round。
 """
 
-from __future__ import annotations
 
 import math
 from collections.abc import Callable

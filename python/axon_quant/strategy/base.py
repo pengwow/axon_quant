@@ -4,7 +4,6 @@
 - `on_bar(bar, ctx) -> list[OrderDict]`:每 bar 决策
 - `on_fill(fill, ctx) -> list[OrderDict]`:每 fill 决策(默认 no-op)
 """
-from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any

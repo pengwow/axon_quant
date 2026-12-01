@@ -6,7 +6,6 @@
 3. 落盘保存
 """
 
-from __future__ import annotations
 
 import json
 import os

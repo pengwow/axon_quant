@@ -11,7 +11,6 @@
     )
 """
 
-from __future__ import annotations
 
 from axon_quant._native import ensemble as _native_ensemble_module  # noqa: E402
 

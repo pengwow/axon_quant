@@ -7,7 +7,6 @@
     python -m axon_quant.agent.replay trajectory.json --export-csv out.csv
 """
 
-from __future__ import annotations
 
 import argparse
 import json

@@ -234,13 +234,16 @@ impl PyDataService {
     /// 同步加载数据集(L1 → L2 → 数据源 fallback)。
     ///
     /// 错误:任何 `DataError` 转 Python 异常(`_native.data.DataError`)。
-    fn load(&self, req: PyDataRequest) -> PyResult<PyDataset> {
+    fn load(&self, py: Python<'_>, req: PyDataRequest) -> PyResult<PyDataset> {
+        // 并发语义：block_on 取数为纯 Rust IO 段（不触碰 Python 对象），
+        // 整段 detach 释放 GIL 多线程可真并行；返回构造持 GIL
         let inner = self.inner.clone();
         let rust_req = req.inner;
-        let ds = self
-            .rt
-            .block_on(async move { inner.load(&rust_req).await })
-            .map_err(to_py_err)?;
+        let ds = py.detach(|| {
+            self.rt
+                .block_on(async move { inner.load(&rust_req).await })
+                .map_err(to_py_err)
+        })?;
         Ok(PyDataset {
             inner: Arc::new(ds),
         })
@@ -263,32 +266,34 @@ impl PyDataService {
     ///
     /// 注:此方法**不写 L1/L2 缓存**(透传源)。若 caller 需要缓存语义,先调 `load()`。
     /// Stage 1 简化:完整 collect 后一次返回;后续 Stage 1.1 改 generator。
-    fn stream(&self, source_name: String, req: PyDataRequest) -> PyResult<Vec<PyArrowBatch>> {
+    fn stream(
+        &self,
+        py: Python<'_>,
+        source_name: String,
+        req: PyDataRequest,
+    ) -> PyResult<Vec<PyArrowBatch>> {
+        // 同 load：两段 block_on（开启 stream + drain 全部 batch）为纯 Rust IO，
+        // 整体 detach 释放 GIL；返回构造（包装 PyArrowBatch）持 GIL
         let inner = self.inner.clone();
         let rust_req = req.inner;
-        let mut s = self
-            .rt
-            .block_on(async move { inner.stream(&source_name, &rust_req).await })
-            .map_err(to_py_err)?;
-        // `block_on` 闭包返回 future of Stream,我们用 try_collect 风格的循环 drain
-        // 实际上上面 `block_on` 拿到的已经是 stream Pin<Box<...>>,需要在 GIL 外迭代
-        // 简单做法:用 futures 同步迭代(要求 std runtime / current_thread rt)
-        // 这里用 `tokio::runtime::Handle::block_on` 重 drain(同一 rt)
-        let mut out: Vec<PyArrowBatch> = Vec::new();
-        // 用同步循环 + 局部 tokio task 驱动 stream
-        // 简单方案:另起一个 future drain 整个 stream
-        let drain_fut = async move {
-            let mut total: Vec<arrow::record_batch::RecordBatch> = Vec::new();
-            while let Some(item) = s.next().await {
-                total.push(item.map_err(to_py_err)?);
-            }
-            Ok::<Vec<arrow::record_batch::RecordBatch>, PyErr>(total)
-        };
-        let batches = self.rt.block_on(drain_fut)?;
-        for b in batches {
-            out.push(PyArrowBatch { inner: b });
-        }
-        Ok(out)
+        let batches = py.detach(|| -> PyResult<Vec<arrow::record_batch::RecordBatch>> {
+            let mut s = self
+                .rt
+                .block_on(async move { inner.stream(&source_name, &rust_req).await })
+                .map_err(to_py_err)?;
+            let drain_fut = async move {
+                let mut total: Vec<arrow::record_batch::RecordBatch> = Vec::new();
+                while let Some(item) = s.next().await {
+                    total.push(item.map_err(to_py_err)?);
+                }
+                Ok::<Vec<arrow::record_batch::RecordBatch>, PyErr>(total)
+            };
+            self.rt.block_on(drain_fut)
+        })?;
+        Ok(batches
+            .into_iter()
+            .map(|b| PyArrowBatch { inner: b })
+            .collect())
     }
 
     fn __repr__(&self) -> String {
@@ -438,7 +443,8 @@ mod tests {
     #[test]
     fn py_dataservice_load_no_source_raises_data_error() {
         let svc = PyDataService::new_internal().expect("new");
-        let r = svc.load(make_req());
+        // load 签名含 py（detach 需 GIL token），Rust 侧直调时用 attach 提供
+        let r = Python::attach(|py| svc.load(py, make_req()));
         assert!(r.is_err(), "expected DataError when no source registered");
     }
 
@@ -451,7 +457,7 @@ mod tests {
         let old = std::mem::take(&mut svc.inner);
         svc.inner = old.register_source(Box::new(mock));
 
-        let ds = svc.load(make_req()).expect("load");
+        let ds = Python::attach(|py| svc.load(py, make_req())).expect("load");
         // PyDataset 内部是 Arc<RustDataset>,直接读 len()
         assert_eq!(ds.inner.len(), 0);
         assert!(ds.inner.is_empty());
@@ -474,9 +480,12 @@ mod tests {
         let old = std::mem::take(&mut svc.inner);
         svc.inner = old.register_source(Box::new(mock));
 
-        let _ = svc.load(make_req()).expect("load1");
-        let _ = svc.load(make_req()).expect("load2");
-        let _ = svc.load(make_req()).expect("load3");
+        // load 签名含 py（detach 需 GIL token），Rust 侧直调时用 attach 提供
+        Python::attach(|py| {
+            let _ = svc.load(py, make_req()).expect("load1");
+            let _ = svc.load(py, make_req()).expect("load2");
+            let _ = svc.load(py, make_req()).expect("load3");
+        });
 
         let stats = svc.cache_stats();
         assert_eq!(stats.misses(), 1);
@@ -500,7 +509,8 @@ mod tests {
         let old = std::mem::take(&mut svc.inner);
         svc.inner = old.register_source(Box::new(mock));
 
-        let _ = svc.load(make_req()).expect("load");
+        // load 签名含 py（detach 需 GIL token），Rust 侧直调用 attach 提供
+        let _ = Python::attach(|py| svc.load(py, make_req())).expect("load");
         assert!(svc.cache_stats().len() > 0);
 
         let ctrl = svc.cache_control();
@@ -568,7 +578,8 @@ mod tests {
         let old = std::mem::take(&mut svc.inner);
         svc.inner = old.register_source(Box::new(mock));
 
-        let batches = svc.stream("m".into(), make_req()).expect("stream");
+        // stream 签名含 py（detach 需 GIL token），Rust 侧直调用 attach 提供
+        let batches = Python::attach(|py| svc.stream(py, "m".into(), make_req())).expect("stream");
         assert_eq!(batches.len(), 1, "MockSource 默认 1 batch");
         // `__len__` 与 Rust 一致
         let ds_rows = batches.iter().map(|b| b.inner.num_rows()).sum::<usize>();
@@ -579,7 +590,8 @@ mod tests {
     #[test]
     fn py_dataservice_stream_no_source_raises() {
         let svc = PyDataService::new_internal().expect("new");
-        let r = svc.stream("nonexistent".into(), make_req());
+        // stream 签名含 py（detach 需 GIL token），Rust 侧直调用 attach 提供
+        let r = Python::attach(|py| svc.stream(py, "nonexistent".into(), make_req()));
         assert!(r.is_err());
     }
 

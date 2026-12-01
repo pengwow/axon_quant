@@ -186,20 +186,24 @@ impl PyInferenceEngine {
     ///
     /// 多次调用可热更新模型(走 `&mut self`,内部已加锁)。
     /// **错误**:`InferenceError::ModelNotFound` / `ModelLoadFailed` / `Onnx(...)`。
-    fn load(&mut self, path: &str) -> PyResult<()> {
+    fn load(&mut self, py: Python<'_>, path: &str) -> PyResult<()> {
+        // 解析段（path 提取 + PathBuf 构造）持 GIL 已完成；模型加载
+        // （读文件 + build session）为纯 Rust 长耗时段，detach 释放 GIL
         let p = PathBuf::from(path);
-        // acquire write lock — `&mut self` ensures exclusivity
-        let mut guard = self.inner.write();
-        guard.load(&p).map_err(to_py_err)
+        py.detach(|| {
+            let mut guard = self.inner.write();
+            guard.load(&p).map_err(to_py_err)
+        })
     }
 
     /// 单条推理(同步,CPU 计算)。
     ///
     /// `observation`: 形如 `Observation(symbol="BTC-USDT", timestamp_ns=..., features=[...])`
     /// 返回 `Action`(含 action_type / confidence / target_position / model_id / inference_time_us)。
-    fn infer(&self, observation: PyObservation) -> PyResult<PyAction> {
-        let guard = self.inner.read();
-        let action = guard.infer(&observation.0).map_err(to_py_err)?;
+    fn infer(&self, py: Python<'_>, observation: PyObservation) -> PyResult<PyAction> {
+        // 同 infer_batch：单条 CPU 推理为纯 Rust 段，detach 释放 GIL；
+        // 返回构造持 GIL
+        let action = py.detach(|| self.inner.read().infer(&observation.0).map_err(to_py_err))?;
         Ok(PyAction::from(action))
     }
 
@@ -207,14 +211,20 @@ impl PyInferenceEngine {
     ///
     /// 内部 `par_iter` 走 rayon 并行(若 num_threads > 1)。
     /// 返回 `list[Action]`,长度 == 输入 observations 长度。
-    fn infer_batch(&self, observations: Vec<PyObservation>) -> PyResult<Vec<PyAction>> {
+    fn infer_batch(
+        &self,
+        py: Python<'_>,
+        observations: Vec<PyObservation>,
+    ) -> PyResult<Vec<PyAction>> {
+        // 解析段（Vec<PyObservation> 提取）持 GIL 已在签名完成；
+        // 批量推理（内部 rayon par_iter）为纯 Rust CPU 长耗时段，
+        // detach 释放 GIL 让 Python 线程可并行运行
         if observations.is_empty() {
             return Ok(Vec::new());
         }
         let rust_obs: Vec<crate::error::Observation> =
             observations.into_iter().map(|o| o.0).collect();
-        let guard = self.inner.read();
-        let actions = guard.infer_batch(&rust_obs).map_err(to_py_err)?;
+        let actions = py.detach(|| self.inner.read().infer_batch(&rust_obs).map_err(to_py_err))?;
         Ok(actions.into_iter().map(PyAction::from).collect())
     }
 
@@ -268,12 +278,14 @@ impl PyInferenceEngine {
 #[pyfunction]
 #[pyo3(signature = (config, path=None))]
 pub fn create_inference_engine(
+    py: Python<'_>,
     config: PyModelConfig,
     path: Option<&str>,
 ) -> PyResult<PyInferenceEngine> {
     let mut engine = PyInferenceEngine::new(config)?;
     if let Some(p) = path {
-        engine.load(p)?;
+        // load 内部已 detach 模型加载段
+        engine.load(py, p)?;
     }
     Ok(engine)
 }
@@ -378,7 +390,8 @@ mod tests {
     fn engine_load_nonexistent_returns_model_not_found() {
         let cfg = make_py_config(RustBackend::Onnx);
         let mut eng = PyInferenceEngine::new(cfg).expect("Onnx backend should compile");
-        let res = eng.load("/nonexistent.onnx");
+        // load 签名含 py（detach 需 GIL token），Rust 侧直调用 attach 提供
+        let res = Python::attach(|py| eng.load(py, "/nonexistent.onnx"));
         assert!(res.is_err(), "loading nonexistent path should error");
         let py_err = res.unwrap_err();
         Python::attach(|py| {
@@ -402,7 +415,8 @@ mod tests {
             features: vec![0.0f32; 128],
         });
         // 未调 `load` 直接 infer → backend 内 model=None → InferenceFailed
-        let res = eng.infer(obs);
+        // infer 签名含 py（detach 需 GIL token），Rust 侧直调用 attach 提供
+        let res = Python::attach(|py| eng.infer(py, obs));
         assert!(res.is_err(), "infer without load should error");
     }
 
@@ -411,7 +425,8 @@ mod tests {
     fn engine_infer_batch_empty_returns_empty() {
         let cfg = make_py_config(RustBackend::Onnx);
         let eng = PyInferenceEngine::new(cfg).expect("Onnx backend should compile");
-        let res = eng.infer_batch(vec![]);
+        // infer_batch 签名含 py（detach 需 GIL token），Rust 侧直调用 attach 提供
+        let res = Python::attach(|py| eng.infer_batch(py, vec![]));
         assert!(res.is_ok());
         assert!(res.unwrap().is_empty());
     }

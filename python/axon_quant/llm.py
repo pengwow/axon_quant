@@ -66,7 +66,6 @@
             ...  # DeepSeek-R1 等推理模型的思考链
 """
 
-from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any

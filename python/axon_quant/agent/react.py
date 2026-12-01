@@ -6,7 +6,6 @@
 3. 轨迹记录
 """
 
-from __future__ import annotations
 
 import json
 import re

@@ -10,9 +10,9 @@ AXON exposes core Rust types to Python via PyO3, providing the `axon_quant` pack
 ## Installation
 
 ```bash
-# 1. Prepare Python 3.14.6 virtual environment (pyenv managed)
-pyenv install 3.14.6
-pyenv virtualenv 3.14.6 axon_quant
+# 1. Prepare Python 3.15 virtual environment (pyenv managed; 3.15-only since 0.27.0)
+pyenv install 3.15.0
+pyenv virtualenv 3.15.0 axon_quant
 pyenv local axon_quant
 pyenv shell axon_quant
 
@@ -21,8 +21,29 @@ make python-install
 
 # 3. Verify
 python -c "import axon_quant; print(axon_quant.__version__)"
-# Expected output: 0.6.0
 ```
+
+## Lazy Loading (since 0.27.0, PEP 810)
+
+The package top level uses PEP 810 literal lazy bindings
+(`lazy from ._native import ...`, 13 symbols):
+
+- **`import axon_quant` no longer loads the `_native` extension**: import time
+  and cold-start overhead drop significantly; bindings materialize on first
+  attribute access (e.g. `axon_quant.BacktestEngine`).
+- **Native-only submodules load the extension immediately**: `axon_quant.hpo`
+  / `.registry` / `.distributed` / `.tracker` / `.walk_forward` /
+  `.trajectory` are pure Rust — importing them loads `_native` right away
+  (expected behavior, not a regression).
+- **ORT dylib probing moved later**: `ORT_DYLIB_PATH` directory probing moved
+  from import time to first actual extension load (meta_path finder hook). A
+  process with a bad path set but never touching the extension no longer
+  fails at `import axon_quant`.
+- **Free-threaded interpreter**: both 3.15t (`cp315t` wheel) and regular GIL
+  builds (`cp315` wheel) are published; GIL-release semantics for concurrent
+  backtests are documented in production.md.
+
+## Core Modules
 
 ## Core Modules
 
