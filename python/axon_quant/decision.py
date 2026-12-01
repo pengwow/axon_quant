@@ -12,7 +12,6 @@
     print(d["action"], d["source"], d["confidence"])
 """
 
-from __future__ import annotations
 
 from axon_quant._native import llm as _native_llm_module
 

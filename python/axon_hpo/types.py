@@ -3,7 +3,6 @@
 所有类型可与 Rust 端（`axon_hpo` crate）通过 JSON 互转。
 """
 
-from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum

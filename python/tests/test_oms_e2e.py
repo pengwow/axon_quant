@@ -26,7 +26,6 @@
 ``python-develop`` 目标)。如未 build,部分测试 skip。
 """
 
-from __future__ import annotations
 
 import sys
 from pathlib import Path

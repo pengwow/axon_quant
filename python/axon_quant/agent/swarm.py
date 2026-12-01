@@ -8,7 +8,6 @@
     results = runner.run(df, symbol="BTCUSDT")
 """
 
-from __future__ import annotations
 
 import random
 from dataclasses import dataclass, field

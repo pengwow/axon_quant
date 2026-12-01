@@ -4,7 +4,6 @@ Optuna 自带的剪枝器（Median / Hyperband / SuccessiveHalving）通常够�
 本模块提供自定义剪枝策略（如分位数剪枝）的占位扩展点。
 """
 
-from __future__ import annotations
 
 from typing import TYPE_CHECKING
 

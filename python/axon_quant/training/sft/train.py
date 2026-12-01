@@ -7,7 +7,6 @@
     python -m axon_quant.training.sft.train --data train.jsonl --model Qwen/Qwen2.5-1.5B --output_dir ./sft_out
 """
 
-from __future__ import annotations
 
 import argparse
 import sys

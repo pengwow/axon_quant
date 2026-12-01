@@ -6,7 +6,6 @@
 两个符号都重依赖（torch / optuna），故用 ``__getattr__`` 延迟导入，
 保证 ``import axon_quant.training`` 本身不强制引入这些可选依赖。
 """
-from __future__ import annotations
 
 __all__ = ["export_onnx", "RLHPOSweeper"]
 

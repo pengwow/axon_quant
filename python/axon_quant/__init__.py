@@ -103,7 +103,6 @@ Rust 核心 + Python RL 接口，从回测到生产的全链路统一框架。
     print(rresult.is_allow)  # True
 """
 
-from __future__ import annotations
 
 import os as _os
 import sys as _sys

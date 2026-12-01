@@ -6,7 +6,6 @@
 - **与 Rust 端类型对应**：通过 dataclass / Enum 镜像 Rust 端的 `WalkForwardConfig` 等
 """
 
-from __future__ import annotations
 
 # 版本号从已安装 wheel 的元数据自动读出(PEP 621 规范),
 # 跟 pyproject.toml [project].version 自动同步,无需手动改这里

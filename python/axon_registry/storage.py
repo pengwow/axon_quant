@@ -1,6 +1,5 @@
 """本地文件存储（纯 Python，无外部依赖）。"""
 
-from __future__ import annotations
 
 import hashlib
 import shutil

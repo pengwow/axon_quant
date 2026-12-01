@@ -52,7 +52,6 @@
     print(m["leverage"], m["var_95"])
 """
 
-from __future__ import annotations
 
 from typing import Any, Optional
 

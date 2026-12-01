@@ -71,7 +71,6 @@
     samples = metrics.snapshot()  # list of {name, kind, value, labels}
 """
 
-from __future__ import annotations
 
 # 从原生 Rust 扩展导入底层类
 # 注意:`_native` 是 cdylib 单文件扩展(不是 Python package 目录),

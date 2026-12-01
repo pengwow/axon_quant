@@ -6,7 +6,6 @@
 - action = [-1, 1] 归一化调仓量
 - reset(seed=...) 透传 BacktestEngine
 """
-from __future__ import annotations
 
 from typing import Any, NamedTuple
 

@@ -9,7 +9,6 @@
     )
 """
 
-from __future__ import annotations
 
 from axon_quant._native import explain as _native_explain_module  # noqa: E402
 

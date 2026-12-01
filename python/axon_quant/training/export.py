@@ -6,7 +6,6 @@
 
 依赖:`stable_baselines3` + `torch`(在 `axon-quant[rl]` extra)。
 """
-from __future__ import annotations
 
 from pathlib import Path
 

@@ -4,7 +4,6 @@ Rust 端 `axon_hpo::pareto` 提供权威实现。本模块提供 Python 版本�
 用于在 Python 端快速分析 Optuna 输出。
 """
 
-from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Sequence

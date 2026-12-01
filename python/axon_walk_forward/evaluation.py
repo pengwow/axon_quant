@@ -1,6 +1,5 @@
 """Walk-Forward 指标聚合与稳定性分析。"""
 
-from __future__ import annotations
 
 import numpy as np
 
