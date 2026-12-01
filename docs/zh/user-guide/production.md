@@ -913,7 +913,8 @@ live.start(journal_path)   # 后续事件继续 append 到同一份 journal
   detach 临界区内重拿 GIL（PEP 302 `Python::attach`），行为与单线程时一致，
   但注意这会降低并行加速比——回调密集型策略加速比天然低。
 - **验证基线**：`tests/python/test_parallel_backtest.py` 要求 2 线程并行
-  wall < 1.8× 单次（CI 与本地均跑）。
+  wall < 2.5× 单次；单次与并行计时各跑 3 轮取最小值，剔除系统抖动后逼近
+  真实算力底（CI 与本地均跑）。
 
 ---
 

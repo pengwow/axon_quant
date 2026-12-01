@@ -64,9 +64,9 @@ python -c "import axon_quant; print(axon_quant.__version__)"
 # Install Rust toolchain
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
-# Install Python (pyenv recommended)
-pyenv install 3.14.6
-pyenv virtualenv 3.14.6 axon_dev
+# Install Python (pyenv recommended; 3.15-only since 0.27.0)
+pyenv install 3.15.0
+pyenv virtualenv 3.15.0 axon_dev
 pyenv local axon_dev
 
 # Install development dependencies
@@ -107,7 +107,7 @@ sudo yum install -y libgomp openssl-devel
 **A:** Set the Python environment variable:
 
 ```bash
-export PYO3_PYTHON=$(which python3.14)
+export PYO3_PYTHON=$(which python3.15)
 maturin develop --release
 ```
 

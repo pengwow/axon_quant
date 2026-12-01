@@ -13,7 +13,7 @@ axon-llm 是 lib,无独立 server 进程。本文档假设应用方用 Rust(或�
 ### 1.1 系统要求
 
 - **Rust**:1.100.0+(`rust-toolchain.toml` 强制)
-- **Python**:3.14.6(默认,pyenv 管理;仅 Python 绑定需要)
+- **Python**:3.15.0(默认,pyenv 管理;仅 Python 绑定需要;0.27.0 起仅支持 3.15)
 - **CPU**:至少 4 cores
 - **内存**:开发 4GB / 生产 8GB+
 - **网络**:对接交易所需允许出站 HTTPS(443) + WSS(9443)

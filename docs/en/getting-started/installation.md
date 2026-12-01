@@ -20,7 +20,7 @@ This document describes how to install AXON.
 
 | Tool | Purpose |
 |------|---------|
-| **Python 3.12+** | PyO3 bindings (axon-rl, axon-hpo, axon-walk-forward, axon-distributed, axon-llm) |
+| **Python 3.15** | Python wheel `pip install axon-quant` — cp315 (GIL) / cp315t (free-threaded) wheels; Python ≤ 3.14 users stay on the 0.26.x maintenance branch |
 | **CUDA Toolkit** | GPU acceleration (axon-inference feature = `cuda`) |
 | **Docker** | Containerized deployment |
 

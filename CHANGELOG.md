@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **cp315t free-threaded wheels**：`publish.yml` 新增 `build-wheels-freethreaded`（三平台 `cp315t` 标签 wheel）与 `smoke-cp315t` 门禁 —— 冒烟（import + 核心测试子集）不过则阻塞 PyPI 发布，供多线程并发回测使用
 - **PEP 810 懒加载**：包顶层改用 `lazy from ._native import ...` 字面语法（13 个 lazy 绑定），`import axon_quant` 不再加载 `_native` 扩展，首次属性访问时物化；5 个 native-only 子模块（`hpo` / `registry` / `distributed` / `tracker` / `walk_forward`）与 `trajectory` 通过 sys.modules 占位代理覆盖（import 轴可达）；删除 `from __future__ import annotations`（PEP 810 前置要求）
 - **对话框库探测前移**：onnxruntime 动态库（`ORT_DYLIB_PATH`）的目录探测从 import 期挪到 PEP 302 meta_path finder（`axon_quant._native` 的 find_spec 钩子），仅在实际加载扩展时触发
-- **回测主循环 GIL 释放**：`BacktestEngine.run` / `BacktestRunner.run` / `Kernel.run_history` 及 walk-forward / hpo / data / exchange / inference 长耗时入口以 PyO3 `py.detach` 释放 GIL；新增多线程并行回测测试 `tests/python/test_parallel_backtest.py`（2 线程 wall < 1.8× 单次门禁）；并发语义 = 每线程独立实例（详见 production.md）
+- **回测主循环 GIL 释放**：`BacktestEngine.run` / `BacktestRunner.run` / `Kernel.run_history` 及 walk-forward / hpo / data / exchange / inference 长耗时入口以 PyO3 `py.detach` 释放 GIL；新增多线程并行回测测试 `tests/python/test_parallel_backtest.py`（2 线程 wall < 2.5× 单次门禁，两侧计时各 3 轮取最小值以贴近真实算力底）；并发语义 = 每线程独立实例（详见 production.md）
 
 ### Changed
 

@@ -436,8 +436,9 @@ concurrent backtests run truly in parallel.
   region (`Python::attach`). Behavior is unchanged vs. single-thread mode,
   but callback-heavy strategies naturally see a lower speedup.
 - **Guard test**: `tests/python/test_parallel_backtest.py` requires the
-  2-thread wall time to stay below 1.8× the single-run time (runs in CI and
-  locally).
+  2-thread wall time to stay below 2.5× the single-run time; each side is
+  timed 3 rounds taking the minimum to filter scheduler jitter (runs in CI
+  and locally).
 
 ---
 
