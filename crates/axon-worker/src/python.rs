@@ -1307,11 +1307,14 @@ impl PyLiveRecovery {
             ));
         }
         let path = Path::new(&journal_path);
-        // 预读：manifest 对齐 + 条目数；坏行在预读即报错，不带病进重演
-        let (manifest, entries) = Journal::open(path).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!(
-                "读取 journal 失败 {journal_path}: {e}"
-            ))
+        // 预读：manifest 对齐 + 条目数；坏行在预读即报错，不带病进重演。
+        // Journal::open 全量逐行读为纯 Rust IO 段，detach 释放 GIL
+        let (manifest, entries) = py.detach(|| {
+            Journal::open(path).map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "读取 journal 失败 {journal_path}: {e}"
+                ))
+            })
         })?;
         let manifest_d = manifest_dict(py, &manifest, entries.len())?;
 
@@ -1335,20 +1338,23 @@ impl PyLiveRecovery {
                 handle.clone(),
             )));
         }
-        kernel.resume_replay(path).map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("journal 重演失败: {e}"))
-        })?;
-
-        let live_sink = kernel
-            .sink()
-            .as_any()
-            .downcast_ref::<LiveSink>()
-            .ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err(
-                    "内核 sink 不是 LiveSink，无法抽取本地快照",
-                )
+        // journal 重演 + 快照抽取：kernel 为局部对象（不触碰 Python），
+        // 纯 Rust 长耗时段整体 move 进闭包 detach 释放 GIL；返回构造持 GIL
+        let local = py.detach(move || {
+            kernel.resume_replay(path).map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!("journal 重演失败: {e}"))
             })?;
-        let local = LocalSnapshot::from_sink(live_sink);
+            let live_sink = kernel
+                .sink()
+                .as_any()
+                .downcast_ref::<LiveSink>()
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyRuntimeError::new_err(
+                        "内核 sink 不是 LiveSink，无法抽取本地快照",
+                    )
+                })?;
+            Ok::<LocalSnapshot, PyErr>(LocalSnapshot::from_sink(live_sink))
+        })?;
 
         let d = local_snapshot_dict(py, &local)?;
         d.set_item("manifest", manifest_d)?;
@@ -1626,10 +1632,15 @@ impl PyLiveDriver {
     /// journal 是崩溃恢复的根基，路径必须是文件（目录会报错 fail-fast）。
     #[pyo3(signature = (journal_path))]
     fn start(&self, py: Python<'_>, journal_path: String) -> PyResult<()> {
+        // 解析段：live_hosts 触碰 Py 策略对象（RL backend 持 Python callable），
+        // 持 GIL 在前；journal 创建与 host 注册为纯 Rust 段，detach 释放 GIL
         let hosts = live_hosts(self, py)?;
-        kernel_lock(&self.inner, "live driver")?
-            .start(Path::new(&journal_path), hosts)
-            .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+        let path = Path::new(&journal_path);
+        py.detach(|| {
+            kernel_lock(&self.inner, "live driver")?
+                .start(path, hosts)
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+        })
     }
 
     /// 崩溃恢复：journal 重演 → 本地快照 → 交易所对账 → 守卫放行
@@ -1639,10 +1650,16 @@ impl PyLiveDriver {
     /// 的返回契约一致）。
     #[pyo3(signature = (journal_path))]
     fn resume<'py>(&self, py: Python<'py>, journal_path: String) -> PyResult<Bound<'py, PyAny>> {
+        // 解析段同 start：live_hosts 持 GIL 在前；journal 重演 → 三路对账 →
+        // 守卫放行为纯 Rust 长耗时段，detach 释放 GIL；返回构造（serde →
+        // json.loads）持 GIL 留在临界区后
         let hosts = live_hosts(self, py)?;
-        let report = kernel_lock(&self.inner, "live driver")?
-            .resume(Path::new(&journal_path), hosts)
-            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+        let path = Path::new(&journal_path);
+        let report = py.detach(|| {
+            kernel_lock(&self.inner, "live driver")?
+                .resume(path, hosts)
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+        })?;
         let json_mod = py.import("json")?;
         let s = serde_json::to_string(&report).map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("report 序列化失败: {e}"))
@@ -1651,10 +1668,14 @@ impl PyLiveDriver {
     }
 
     /// 推进一拍：泵行情 → 步进内核 → 尾部拉 WS 回报（下一拍消化）
-    fn tick(&mut self) -> PyResult<()> {
-        kernel_lock(&self.inner, "live driver")?
-            .tick()
-            .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+    fn tick(&mut self, py: Python<'_>) -> PyResult<()> {
+        // 全部运行状态封在 inner Mutex 内（不触碰 Py 对象），tick 泵行情
+        // 为纯 Rust 长耗时段，detach 释放 GIL（与 connect 段同口径）
+        py.detach(|| {
+            kernel_lock(&self.inner, "live driver")?
+                .tick()
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+        })
     }
 
     /// 本地账面快照：`{positions, cash, fill_ids}`（需已 start/resume）
@@ -1666,10 +1687,13 @@ impl PyLiveDriver {
     }
 
     /// 收尾：请求 sink 终止（.flush 状态下的持仓/订单收口由内核编排决定）
-    fn shutdown(&mut self) -> PyResult<()> {
-        kernel_lock(&self.inner, "live driver")?
-            .shutdown()
-            .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+    fn shutdown(&mut self, py: Python<'_>) -> PyResult<()> {
+        // 同 tick：运行状态封在 inner Mutex 内，纯 Rust 段 detach 释放 GIL
+        py.detach(|| {
+            kernel_lock(&self.inner, "live driver")?
+                .shutdown()
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+        })
     }
 
     /// 装配 pre-trade 风控（B3，start 前调用；未配置时驱动保持默认无风控行为）
@@ -2074,8 +2098,12 @@ impl PyPaperDriver {
 #[pyfunction]
 #[pyo3(signature = (path))]
 fn read_manifest(py: Python<'_>, path: String) -> PyResult<Bound<'_, PyAny>> {
-    let (manifest, entries) = Journal::open(Path::new(&path)).map_err(|e| {
-        pyo3::exceptions::PyValueError::new_err(format!("读取 journal 失败 {path}: {e}"))
+    // Journal::open 全量逐行读 journal 为纯 Rust IO/解析段（path 已物化），
+    // detach 释放 GIL；manifest_dict 返回构造持 GIL
+    let (manifest, entries) = py.detach(|| {
+        Journal::open(Path::new(&path)).map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!("读取 journal 失败 {path}: {e}"))
+        })
     })?;
     manifest_dict(py, &manifest, entries.len())
 }

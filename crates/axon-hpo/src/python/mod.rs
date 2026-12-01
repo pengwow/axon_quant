@@ -64,10 +64,15 @@ fn py_compute_pareto_front(
         });
     }
 
-    let front = compute_pareto_front(&trial_results, &dirs)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-    let result_json = serde_json::to_string(&front.points)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    // 解析段（trial_results 物化）触碰 Python dict 必须持 GIL，故留在闭包外；
+    // 帕累托前沿全量比较 + JSON 序列化为纯 Rust 计算段，detach 释放 GIL；
+    // 返回构造（py.eval）持 GIL，在临界区之后
+    let result_json = py.detach(|| -> PyResult<String> {
+        let front = compute_pareto_front(&trial_results, &dirs)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        serde_json::to_string(&front.points)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    })?;
     let result: Py<PyAny> = py
         .eval(
             &std::ffi::CString::new(result_json).map_err(|e| {
@@ -114,8 +119,12 @@ fn py_compute_hypervolume(
         });
     }
 
-    let hv = compute_hypervolume_from_points(&pareto_points, &dirs, &reference_point)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    // 同 py_compute_pareto_front：解析段持 GIL 物化 pareto_points，
+    // 超体积计算（O(n·d) 级）纯 Rust，detach 释放 GIL
+    let hv = py.detach(|| {
+        compute_hypervolume_from_points(&pareto_points, &dirs, &reference_point)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    })?;
     Ok(hv)
 }
 

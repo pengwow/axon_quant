@@ -44,15 +44,20 @@ impl PyOllamaBackend {
         py: Python<'py>,
         messages: Vec<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        // 解析段（parse_py_message 触碰 Python dict/list），持 GIL 在前；
+        // block_on 同步 Ollama HTTP 请求为纯 Rust IO 长耗时段，detach 释放 GIL；
+        // 返回 dict 构造持 GIL
         let mut msgs: Vec<Message> = Vec::with_capacity(messages.len());
         for m in &messages {
             msgs.push(parse_py_message(m)?);
         }
 
         let backend = self.inner.clone();
-        let resp = self
-            .runtime
-            .block_on(async move { backend.lock().await.complete(&msgs).await })
+        let resp = py
+            .detach(|| {
+                self.runtime
+                    .block_on(async move { backend.lock().await.complete(&msgs).await })
+            })
             .map_err(map_err)?;
 
         let dict = PyDict::new(py);

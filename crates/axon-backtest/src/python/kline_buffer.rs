@@ -41,12 +41,16 @@ impl PyKlineBuffer {
     }
 
     /// 加载历史 K 线（list[dict]，每个 dict 含 timestamp/open/high/low/close/volume）
-    fn load_history(&mut self, bars: Bound<'_, PyList>) -> PyResult<()> {
+    ///
+    /// 并发语义：解析段逐个触碰 Python dict（持 GIL）→ 纯 Rust 灌入段
+    /// （随批量线性增长）通过 `py.detach` 释放 GIL，避免长耗时阻塞其他 Python 线程。
+    fn load_history(&mut self, py: Python<'_>, bars: Bound<'_, PyList>) -> PyResult<()> {
+        // 解析段触碰 Python 对象,必须持 GIL
         let history: Vec<Bar> = bars
             .iter()
             .map(|item| dict_to_bar(&item))
             .collect::<PyResult<Vec<_>>>()?;
-        self.inner.load_history(history);
+        py.detach(|| self.inner.load_history(history));
         Ok(())
     }
 

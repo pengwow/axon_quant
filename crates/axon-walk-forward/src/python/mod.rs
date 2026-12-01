@@ -124,27 +124,38 @@ fn py_deflated_sharpe(observed_sharpe: f64, n_trials: usize, sharpe_std: f64) ->
 /// 便捷函数：泄漏检测
 #[pyfunction]
 fn py_detect_leakage(
+    py: Python<'_>,
     train_idx: Vec<usize>,
     test_idx: Vec<usize>,
     feature_lag: usize,
 ) -> (bool, Vec<(usize, usize)>) {
-    detect_leakage(&train_idx, &test_idx, feature_lag)
+    // 解析段（Vec<usize> 参数提取）在进入本函数前已由 PyO3 持 GIL 完成；
+    // 下面的全量索引对齐扫描纯 Rust，detach 释放 GIL 允许多线程并行调用
+    py.detach(|| detect_leakage(&train_idx, &test_idx, feature_lag))
 }
 
 /// 便捷函数：purge
 #[pyfunction]
 fn py_purge_overlapping_labels(
+    py: Python<'_>,
     train_idx: Vec<usize>,
     test_idx: Vec<usize>,
     label_horizon: usize,
 ) -> Vec<usize> {
-    purge_overlapping_labels(&train_idx, &test_idx, label_horizon)
+    // 同 py_detect_leakage：全量标签索引运算纯 Rust，detach 释放 GIL
+    py.detach(|| purge_overlapping_labels(&train_idx, &test_idx, label_horizon))
 }
 
 /// 便捷函数：embargo
 #[pyfunction]
-fn py_embargo_indices(test_idx: Vec<usize>, embargo_pct: f64, n_total: usize) -> Vec<usize> {
-    embargo_indices(&test_idx, embargo_pct, n_total)
+fn py_embargo_indices(
+    py: Python<'_>,
+    test_idx: Vec<usize>,
+    embargo_pct: f64,
+    n_total: usize,
+) -> Vec<usize> {
+    // 同 py_detect_leakage：全量索引运算纯 Rust，detach 释放 GIL
+    py.detach(|| embargo_indices(&test_idx, embargo_pct, n_total))
 }
 
 /// axon_walk_forward Python 模块入口

@@ -146,7 +146,7 @@ impl PyBatchInferencePipeline {
     /// 4. 返回 actions
     ///
     /// **错误**:`InferenceError`(模型未加载 / 维度不匹配 / 后端错误)
-    fn collect(&self) -> PyResult<Vec<PyAction>> {
+    fn collect(&self, py: Python<'_>) -> PyResult<Vec<PyAction>> {
         // 取出缓冲(最小临界区)
         let obs_list: Vec<RustObs> = {
             let mut buf = self.buffer.lock();
@@ -156,11 +156,12 @@ impl PyBatchInferencePipeline {
             return Ok(Vec::new());
         }
         let n = obs_list.len();
-        // 调 backend(读锁,允许与 collect 并发)
-        let actions = {
+        // 批量推理为纯 Rust CPU 长耗时段（内部 rayon par_iter），
+        // detach 释放 GIL；缓冲/stats 操作与返回构造持 GIL
+        let actions = py.detach(|| {
             let guard = self.engine_arc.read();
-            guard.infer_batch(&obs_list).map_err(to_py_err)?
-        };
+            guard.infer_batch(&obs_list).map_err(to_py_err)
+        })?;
         // 更新 stats
         {
             let mut s = self.stats_accum.lock();
@@ -272,7 +273,9 @@ impl PyModelHotReloader {
     ///
     /// **返回**:新版本号(`u64`,`>= 1`)。
     fn reload<'py>(&self, py: Python<'py>) -> PyResult<u64> {
-        let version = self.rt.block_on(self.inner.reload()).map_err(to_py_err)?;
+        // block_on 模型重载（build_session + replace_session）为纯 Rust IO/CPU
+        // 长耗时段，detach 释放 GIL；Python 回调触碰 callable，持 GIL 留在临界区后
+        let version = py.detach(|| self.rt.block_on(self.inner.reload()).map_err(to_py_err))?;
         if let Some(cb) = self.callback.lock().as_ref() {
             // 回调错误仅 warn 不让 reload 失败
             if let Err(e) = cb.call1(py, (self.config_path.clone(), version)) {
@@ -423,7 +426,8 @@ mod tests {
             features: vec![0.0f32; 128],
         });
         pipe.submit(obs).unwrap();
-        let res = pipe.collect();
+        // collect 签名含 py（detach 需 GIL token），Rust 侧直调用 attach 提供
+        let res = Python::attach(|py| pipe.collect(py));
         assert!(res.is_err(), "collect without load should error");
     }
 
@@ -433,7 +437,8 @@ mod tests {
         let engine = make_engine();
         let cfg = make_batch_config();
         let pipe = PyBatchInferencePipeline::new(&cfg, &engine).unwrap();
-        let res = pipe.collect();
+        // collect 签名含 py（detach 需 GIL token），Rust 侧直调用 attach 提供
+        let res = Python::attach(|py| pipe.collect(py));
         assert!(res.is_ok());
         assert!(res.unwrap().is_empty());
     }

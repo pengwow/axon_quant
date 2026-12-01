@@ -161,6 +161,9 @@ impl PyMultiAssetMatchingEngine {
     }
 
     /// 批量提交订单(连续模式下逐个撮合并聚合成交)
+    ///
+    /// 并发语义:解析段逐个触碰 Python dict(持 GIL)→ 纯 Rust 批量撮合段
+    /// 释放 GIL(`py.detach`)→ 成交转 dict 段持 GIL。
     fn submit_batch<'py>(
         &mut self,
         py: Python<'py>,
@@ -173,9 +176,8 @@ impl PyMultiAssetMatchingEngine {
                 .map_err(|_e| PyValueError::new_err("submit_batch expects a list of dicts"))?;
             rust_orders.push(dict_to_order(d)?);
         }
-        let fills = self
-            .inner
-            .submit_batch(rust_orders)
+        let fills = py
+            .detach(|| self.inner.submit_batch(rust_orders))
             .map_err(|e| to_py_err(e.into()))?;
         fills_to_pylist(py, &fills)
     }
@@ -205,13 +207,13 @@ impl PyMultiAssetMatchingEngine {
     /// `clearing_volume` / `fills` / `unfilled_orders`。
     fn run_auction<'py>(
         &mut self,
-        _py: Python<'py>,
+        py: Python<'py>,
         instrument: &Bound<'py, PyDict>,
     ) -> PyResult<PyAuctionResult> {
         let inst = parse_instrument(instrument)?;
-        let r = self
-            .inner
-            .run_auction(&inst)
+        // 纯 Rust 拍卖撮合 + 结果扁平化(不触碰 Python 对象),释放 GIL
+        let r = py
+            .detach(|| self.inner.run_auction(&inst))
             .map_err(|e| to_py_err(e.into()))?;
         Ok(PyAuctionResult::from_rust(r))
     }
@@ -220,7 +222,9 @@ impl PyMultiAssetMatchingEngine {
     ///
     /// Returns:每个已注册 `CrossPair` 一个 `ArbitrageOpportunity`。
     fn detect_arbitrage<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let ops = self.inner.detect_arbitrage();
+        // 纯 Rust 逐对扫描(随 CrossPair 数量增长),释放 GIL;
+        // `PyArbitrageOpportunity::from_rust` 是纯 Rust 构造,但 append 须持 GIL
+        let ops = py.detach(|| self.inner.detect_arbitrage());
         let list = PyList::empty(py);
         for op in ops {
             list.append(PyArbitrageOpportunity::from_rust(op))?;
@@ -241,11 +245,15 @@ impl PyMultiAssetMatchingEngine {
         quantity: f64,
         side_leg1: &str,
     ) -> PyResult<Bound<'py, PyList>> {
+        // 解析段触碰 Python 对象,持 GIL
         let pair = cross_pair_from_any(py, pair)?;
         let side = parse_side(side_leg1)?;
-        let fills = self
-            .inner
-            .execute_arbitrage(&pair, Quantity::from_f64(quantity), side)
+        // 纯 Rust 双腿执行,释放 GIL;成交转 dict 段持 GIL
+        let fills = py
+            .detach(|| {
+                self.inner
+                    .execute_arbitrage(&pair, Quantity::from_f64(quantity), side)
+            })
             .map_err(|e| to_py_err(e.into()))?;
         fills_to_pylist(py, &fills)
     }

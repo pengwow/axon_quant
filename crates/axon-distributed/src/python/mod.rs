@@ -57,22 +57,30 @@ impl DistributedRunner {
 /// 便捷函数：序列化 TrainingCheckpoint
 #[pyfunction]
 fn py_save_checkpoint(
+    py: Python<'_>,
     iteration: usize,
     policy_state: Vec<u8>,
     optimizer_state: Vec<u8>,
     rng_state: Vec<u8>,
 ) -> String {
-    let ckpt = TrainingCheckpoint::new(iteration, policy_state, optimizer_state, rng_state);
-    ckpt.to_json()
-        .unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"))
+    // state 字节可达 MB 级（base64 JSON 序列化）为纯 Rust 计算段，
+    // detach 释放 GIL 多线程可真并行
+    py.detach(|| {
+        let ckpt = TrainingCheckpoint::new(iteration, policy_state, optimizer_state, rng_state);
+        ckpt.to_json()
+            .unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"))
+    })
 }
 
 /// 便捷函数：反序列化 TrainingCheckpoint
 #[pyfunction]
-fn py_load_checkpoint(json: &str) -> PyResult<(usize, Vec<u8>)> {
-    let ckpt = TrainingCheckpoint::from_json(json)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))?;
-    Ok((ckpt.iteration, ckpt.policy_state))
+fn py_load_checkpoint(py: Python<'_>, json: &str) -> PyResult<(usize, Vec<u8>)> {
+    // 同 py_save_checkpoint：MB 级 JSON 反序列化纯 Rust，detach 释放 GIL
+    py.detach(|| {
+        TrainingCheckpoint::from_json(json)
+            .map(|ckpt| (ckpt.iteration, ckpt.policy_state))
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))
+    })
 }
 
 /// 便捷函数：序列化 StepMetrics

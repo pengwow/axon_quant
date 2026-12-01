@@ -371,10 +371,15 @@ impl PyDataset {
     /// 返回 `IntoPy<PyObject>` 包装的 Rust 迭代器(`iter_rows`)。
     /// Python 端 `for t in ds.iter_ticks(): ...`。
     fn iter_ticks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        // 把每个 Tick 转 PyTick,再暴露为 list(简单可靠)。
-        // 后续 Stage 1.1 改用 `PyMapping` 或 generator 优化。
-        let ticks: Vec<PyTick> = self.inner.iter_rows().map(PyTick::from_tick).collect();
-        // 借用 Python list API 把 Vec 转 list
+        // 批量导出：全量行物化为 Vec<PyTick> 是纯 Rust 段（PyTick 只是 Rust
+        // struct，尚未触碰 Python），detach 释放 GIL；PyList 构造触碰 Python
+        // 对象，持 GIL 留在临界区之后
+        let ticks = py.detach(|| {
+            self.inner
+                .iter_rows()
+                .map(PyTick::from_tick)
+                .collect::<Vec<_>>()
+        });
         let list = pyo3::types::PyList::new(py, ticks)?;
         Ok(list.into_any())
     }
@@ -404,16 +409,22 @@ impl PyDataset {
     /// 按时间窗口过滤(`start_ts_ns` / `end_ts_ns` 均为纳秒整数,包含两端)。
     ///
     /// 错误:`DataError`(内部错误,如 Arrow compute 失败)→ Python 异常。
-    fn by_time_range(&self, start_ts_ns: i64, end_ts_ns: i64) -> PyResult<Self> {
+    fn by_time_range(&self, py: Python<'_>, start_ts_ns: i64, end_ts_ns: i64) -> PyResult<Self> {
         use crate::error::DataError;
         use axon_core::time::Timestamp;
         let start = Timestamp::from_nanos(start_ts_ns);
         let end = Timestamp::from_nanos(end_ts_ns);
-        let filtered = self.inner.by_time_range(start, end).map_err(|e| match e {
-            DataError::Internal(msg) => {
-                pyo3::exceptions::PyValueError::new_err(format!("by_time_range: {msg}"))
-            }
-            other => pyo3::exceptions::PyRuntimeError::new_err(format!("by_time_range: {other}")),
+        // 全量 Arrow compute 过滤纯 Rust，detach 释放 GIL 多线程可真并行；
+        // 返回构造持 GIL
+        let filtered = py.detach(|| {
+            self.inner.by_time_range(start, end).map_err(|e| match e {
+                DataError::Internal(msg) => {
+                    pyo3::exceptions::PyValueError::new_err(format!("by_time_range: {msg}"))
+                }
+                other => {
+                    pyo3::exceptions::PyRuntimeError::new_err(format!("by_time_range: {other}"))
+                }
+            })
         })?;
         Ok(Self {
             inner: Arc::new(filtered),
@@ -587,8 +598,8 @@ mod tests {
             inner: make_ds((0..5).map(make_tick).collect()),
         };
         // ts: 0, 1s, 2s, 3s, 4s (单位:纳秒)
-        let filtered = ds
-            .by_time_range(1_000_000_000, 3_000_000_000)
+        // by_time_range 签名含 py（detach 需 GIL token），Rust 侧直调用 attach 提供
+        let filtered = Python::attach(|py| ds.by_time_range(py, 1_000_000_000, 3_000_000_000))
             .expect("by_time_range");
         assert_eq!(filtered.len(), 3);
     }
