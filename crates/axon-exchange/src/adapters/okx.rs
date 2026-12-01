@@ -1230,6 +1230,7 @@ mod tests {
             proxy: None,
             position_endpoint: "/api/v5/account/positions".into(),
             fapi_base_url: None,
+            spot_base_url: None,
         }
     }
 
@@ -1476,6 +1477,7 @@ mod tests {
             proxy: None,
             position_endpoint: "/api/v5/account/positions".into(),
             fapi_base_url: None,
+            spot_base_url: None,
         }
     }
 

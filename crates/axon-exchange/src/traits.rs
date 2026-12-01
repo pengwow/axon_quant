@@ -7,9 +7,9 @@ use axon_core::Bar;
 
 use crate::error::ExchangeError;
 use crate::types::{
-    AccountBalance, AccountInfo, DepthSnapshot, ExchangeId, FundingRate, LeverageBracket,
-    LongShortRatio, MarginType, OpenInterest, Order, OrderId, Position, Symbol, Ticker, UserTrade,
-    WsMessage,
+    AccountBalance, AccountInfo, DepthSnapshot, ExchangeId, ExchangeOrder, FundingRate,
+    IncomeRecord, LeverageBracket, LongShortRatio, MarginType, OpenInterest, Order, OrderId,
+    Position, Symbol, Ticker, UserTrade, WsMessage,
 };
 
 #[async_trait]
@@ -93,6 +93,78 @@ pub trait ExchangeAdapter: Send + Sync {
         Err(ExchangeError::ApiError {
             code: -1,
             message: "fetch_my_trades not implemented for this adapter".into(),
+        })
+    }
+
+    // === 账户查询 / 挂单 / 流水（对账与账户快照用）===
+    // 以下均为签名端点；不支持该能力的适配器（现货 mock / axon-llm mock）
+    // 走默认实现返回不支持错误。
+
+    /// 查询交易所挂单（openOrders）。`symbol=None` 查全部品种。
+    async fn get_open_orders(
+        &self,
+        symbol: Option<&str>,
+    ) -> Result<Vec<ExchangeOrder>, ExchangeError> {
+        let _ = symbol;
+        Err(ExchangeError::ApiError {
+            code: -1,
+            message: "get_open_orders not implemented for this adapter".into(),
+        })
+    }
+
+    /// 查询订单历史（allOrders，含已成交/已撤销），最近 `limit` 条
+    async fn fetch_order_history(
+        &self,
+        symbol: &str,
+        limit: u32,
+    ) -> Result<Vec<ExchangeOrder>, ExchangeError> {
+        let _ = (symbol, limit);
+        Err(ExchangeError::ApiError {
+            code: -1,
+            message: "fetch_order_history not implemented for this adapter".into(),
+        })
+    }
+
+    /// 按交易所原生编号撤单（allOrders / openOrders 里拿到的 orderId 直接撤，
+    /// 不要求走本地派单的 client_order_id 映射）
+    async fn cancel_exchange_order(
+        &self,
+        symbol: &str,
+        order_id: Option<&str>,
+        orig_client_order_id: Option<&str>,
+    ) -> Result<(), ExchangeError> {
+        let _ = (symbol, order_id, orig_client_order_id);
+        Err(ExchangeError::ApiError {
+            code: -1,
+            message: "cancel_exchange_order not implemented for this adapter".into(),
+        })
+    }
+
+    /// 查询资金流水（如 FUNDING_FEE 资金费对账）。参数均可选，limit 上限 1000。
+    async fn get_income(
+        &self,
+        symbol: Option<&str>,
+        income_type: Option<&str>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<IncomeRecord>, ExchangeError> {
+        let _ = (symbol, income_type, start_ms, end_ms, limit);
+        Err(ExchangeError::ApiError {
+            code: -1,
+            message: "get_income not implemented for this adapter".into(),
+        })
+    }
+
+    /// 查询现货账户余额（显式走现货域 /api/v3/account）。
+    ///
+    /// 与 [`Self::get_balance`] 的区别：get_balance 跟随交易域（合约 adapter
+    /// 下是账户合约钱包），本方法固定打到现货 base URL——持有同一 API key
+    /// 时合约账户页需要分别查两侧。
+    async fn get_spot_balance(&self) -> Result<HashMap<String, AccountBalance>, ExchangeError> {
+        Err(ExchangeError::ApiError {
+            code: -1,
+            message: "get_spot_balance not implemented for this adapter".into(),
         })
     }
 }

@@ -503,6 +503,11 @@ mod tests {
                 quantity: Decimal::from(3),
                 avg_entry_price: Decimal::from(100),
                 unrealized_pnl: Decimal::from(5),
+                leverage: None,
+                mark_price: None,
+                liquidation_price: None,
+                break_even_price: None,
+                initial_margin: None,
             });
             state.account.total_balance = Decimal::from(12_345);
             state.trades.push(UserTrade {
@@ -516,6 +521,9 @@ mod tests {
                 commission: Decimal::ZERO,
                 commission_asset: "USDT".into(),
                 realized_pnl: Decimal::ZERO,
+                client_order_id: String::new(),
+                position_side: None,
+                order_type: None,
                 time_ms: 0,
             });
         }

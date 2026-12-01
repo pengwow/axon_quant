@@ -312,6 +312,21 @@ fn parse_one_position(d: &serde_json::Value) -> Option<Position> {
         .and_then(|s| s.parse().ok())
         .unwrap_or_default();
 
+    // 富化字段：字段缺失（现货 / 旧版本回报）时保持 None，不阻塞基本持仓语义
+    let dec_or_none = |keys: &[&str]| -> Option<rust_decimal::Decimal> {
+        keys.iter().find_map(|k| {
+            d.get(*k)
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+        })
+    };
+    let leverage = dec_or_none(&["leverage"]); // OKX: lever 暂不映射，见下
+    let leverage = leverage.or_else(|| dec_or_none(&["lever"]));
+    let mark_price = dec_or_none(&["markPrice", "markPx"]);
+    let liquidation_price = dec_or_none(&["liquidationPrice", "liqPx"]);
+    let break_even_price = dec_or_none(&["breakEvenPrice"]); // OKX 无对应字段
+    let initial_margin = dec_or_none(&["initialMargin", "margin"]); // OKX: margin
+
     Some(Position {
         symbol: Symbol::new(inst_id),
         side,
@@ -319,6 +334,11 @@ fn parse_one_position(d: &serde_json::Value) -> Option<Position> {
         quantity: qty_raw.abs(),
         avg_entry_price,
         unrealized_pnl,
+        leverage,
+        mark_price,
+        liquidation_price,
+        break_even_price,
+        initial_margin,
     })
 }
 

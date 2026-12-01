@@ -19,12 +19,12 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use axon_core::{Bar, Price, Quantity, Timestamp};
 
 use crate::error::ExchangeError;
-use crate::sign;
 use crate::traits::ExchangeAdapter;
 use crate::types::{
-    AccountBalance, AccountInfo, DepthSnapshot, ExchangeConfig, ExchangeId, FundingRate,
-    LeverageBracket, LongShortRatio, MarginType, OpenInterest, Order, OrderId, OrderStatus,
-    OrderUpdate, Position, PositionMode, Symbol, Ticker, UserTrade, WsMessage,
+    AccountBalance, AccountInfo, DepthSnapshot, ExchangeConfig, ExchangeId, ExchangeOrder,
+    FundingRate, IncomeRecord, LeverageBracket, LongShortRatio, MarginType, OpenInterest, Order,
+    OrderId, OrderStatus, OrderUpdate, Position, PositionMode, Side, Symbol, Ticker, UserTrade,
+    WsMessage,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -185,13 +185,21 @@ impl BinanceAdapter {
         Ok(format!("{query}&signature={signature}"))
     }
 
-    /// REST GET 请求
-    async fn rest_get(&self, path: &str, params: &str) -> Result<serde_json::Value, ExchangeError> {
+    /// 签名请求核心：发送 + 统一响应解析（429 限流 / 错误体脱敏）
+    ///
+    /// 时间戳与签名在内部经 `signed_query` 生成，重试时天然拿到新时间戳。
+    async fn do_signed(
+        &self,
+        method: reqwest::Method,
+        base_url: &str,
+        path: &str,
+        params: &str,
+    ) -> Result<serde_json::Value, ExchangeError> {
         let query = self.signed_query(params)?;
-        let url = format!("{}{path}?{query}", self.trading_base_url());
+        let url = format!("{base_url}{path}?{query}");
         let resp = self
             .client
-            .get(&url)
+            .request(method, &url)
             .header("X-MBX-APIKEY", self.config.api_key.as_str())
             .send()
             .await
@@ -200,6 +208,7 @@ impl BinanceAdapter {
             return Err(rate_limited_from(&resp));
         }
         let status = resp.status();
+        // json 解码错误同样会带 URL（含 signature），一并脱敏
         let body: serde_json::Value = resp.json().await.map_err(sanitize_network_err)?;
         if !status.is_success() {
             let code = body["code"].as_i64().unwrap_or(-1);
@@ -210,6 +219,42 @@ impl BinanceAdapter {
             });
         }
         Ok(body)
+    }
+
+    /// 所有签名端点的统一出口（REST GET/POST/DELETE、fapi 域）。
+    ///
+    /// -1021（时间戳超出 recvWindow）自愈：宿主机时钟被跳变式校正（睡眠唤醒 /
+    /// NTP 步进）后，connect 期一次性的时间校准会失效，签到请求会连续失败。
+    /// 命中 -1021 时重校准交易所时间差再重试一次（时间戳重新生成）；校准请求
+    /// 失败不影响重试——用原偏移再试一次也算尽力。仅重试一次，不做退避循环。
+    async fn signed_request(
+        &self,
+        method: reqwest::Method,
+        base_url: &str,
+        path: &str,
+        params: &str,
+    ) -> Result<serde_json::Value, ExchangeError> {
+        match self.do_signed(method.clone(), base_url, path, params).await {
+            Err(ExchangeError::ApiError {
+                code: -1021,
+                message,
+            }) => {
+                tracing::warn!(
+                    path,
+                    error = %message,
+                    "Binance -1021 recvWindow 拒绝，重校准时间差后重试一次"
+                );
+                self.calibrate_time_offset().await;
+                self.do_signed(method, base_url, path, params).await
+            }
+            other => other,
+        }
+    }
+
+    /// REST GET 请求（签名端点，域随 is_futures 切换）
+    async fn rest_get(&self, path: &str, params: &str) -> Result<serde_json::Value, ExchangeError> {
+        self.signed_request(reqwest::Method::GET, self.trading_base_url(), path, params)
+            .await
     }
 
     /// REST POST 请求（下单）
@@ -222,29 +267,8 @@ impl BinanceAdapter {
         path: &str,
         params: &str,
     ) -> Result<serde_json::Value, ExchangeError> {
-        let query = self.signed_query(params)?;
-        let url = format!("{}{path}?{query}", self.trading_base_url());
-        let resp = self
-            .client
-            .post(&url)
-            .header("X-MBX-APIKEY", self.config.api_key.as_str())
-            .send()
+        self.signed_request(reqwest::Method::POST, self.trading_base_url(), path, params)
             .await
-            .map_err(sanitize_network_err)?;
-        if resp.status().as_u16() == 429 {
-            return Err(rate_limited_from(&resp));
-        }
-        let status = resp.status();
-        let resp_body: serde_json::Value = resp.json().await.map_err(sanitize_network_err)?;
-        if !status.is_success() {
-            let code = resp_body["code"].as_i64().unwrap_or(-1);
-            let msg = resp_body["msg"].as_str().unwrap_or("unknown error");
-            return Err(ExchangeError::ApiError {
-                code: code as i32,
-                message: msg.to_string(),
-            });
-        }
-        Ok(resp_body)
     }
 
     /// REST DELETE 请求（撤单）
@@ -253,29 +277,13 @@ impl BinanceAdapter {
         path: &str,
         params: &str,
     ) -> Result<serde_json::Value, ExchangeError> {
-        let query = self.signed_query(params)?;
-        let url = format!("{}{path}?{query}", self.trading_base_url());
-        let resp = self
-            .client
-            .delete(&url)
-            .header("X-MBX-APIKEY", self.config.api_key.as_str())
-            .send()
-            .await
-            .map_err(sanitize_network_err)?;
-        if resp.status().as_u16() == 429 {
-            return Err(rate_limited_from(&resp));
-        }
-        let status = resp.status();
-        let body: serde_json::Value = resp.json().await.map_err(sanitize_network_err)?;
-        if !status.is_success() {
-            let code = body["code"].as_i64().unwrap_or(-1);
-            let msg = body["msg"].as_str().unwrap_or("unknown error");
-            return Err(ExchangeError::ApiError {
-                code: code as i32,
-                message: msg.to_string(),
-            });
-        }
-        Ok(body)
+        self.signed_request(
+            reqwest::Method::DELETE,
+            self.trading_base_url(),
+            path,
+            params,
+        )
+        .await
     }
 
     /// 启动 WebSocket 连接并管理重连循环
@@ -1202,6 +1210,103 @@ fn normalized_futures_trade_id(symbol: &str, trade_id: i64) -> String {
     format!("binfut:{symbol}:{trade_id}")
 }
 
+/// 解析 /api/v3/account 的 balances 数组（get_balance 与 get_spot_balance 共用）
+fn parse_binance_account_balances(body: &serde_json::Value) -> HashMap<String, AccountBalance> {
+    body["balances"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|b| {
+                    let asset = b["asset"].as_str()?;
+                    let free = b["free"].as_str()?.parse().ok()?;
+                    let locked = b["locked"].as_str()?.parse().ok()?;
+                    Some((
+                        asset.to_string(),
+                        AccountBalance {
+                            currency: asset.to_string(),
+                            available: free,
+                            locked,
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 单条 openOrders / allOrders 记录 → ExchangeOrder（字段集一致，复用同一解析）
+fn parse_binance_order(row: &serde_json::Value) -> Result<ExchangeOrder, ExchangeError> {
+    let symbol = row["symbol"].as_str().unwrap_or_default();
+    if symbol.is_empty() {
+        return Err(ExchangeError::ParseError("order: missing symbol".into()));
+    }
+    let side = match row["side"].as_str().unwrap_or("") {
+        "BUY" => Side::Buy,
+        "SELL" => Side::Sell,
+        other => {
+            return Err(ExchangeError::ParseError(format!(
+                "order: unknown side {other:?}"
+            )));
+        }
+    };
+    Ok(ExchangeOrder {
+        symbol: symbol.to_string(),
+        order_id: row["orderId"]
+            .as_i64()
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        client_order_id: row["clientOrderId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        side,
+        order_type: row["type"].as_str().unwrap_or_default().to_string(),
+        price: decimal_field(row, "price"),
+        quantity: decimal_field(row, "origQty"),
+        filled_qty: decimal_field(row, "executedQty"),
+        status: row["status"].as_str().unwrap_or_default().to_string(),
+        position_side: row["positionSide"].as_str().map(|s| s.to_string()),
+        time_ms: row["time"].as_i64().unwrap_or_default(),
+    })
+}
+
+fn parse_binance_order_list(body: &serde_json::Value) -> Result<Vec<ExchangeOrder>, ExchangeError> {
+    body.as_array()
+        .ok_or_else(|| ExchangeError::ParseError("expected order array".into()))?
+        .iter()
+        .map(parse_binance_order)
+        .collect()
+}
+
+/// 单条 /fapi/v1/income 记录 → IncomeRecord
+fn parse_binance_income(row: &serde_json::Value) -> IncomeRecord {
+    IncomeRecord {
+        symbol: row["symbol"].as_str().map(|s| s.to_string()),
+        income_type: row["incomeType"].as_str().unwrap_or_default().to_string(),
+        income: decimal_field(row, "income"),
+        asset: row["asset"].as_str().unwrap_or_default().to_string(),
+        time_ms: row["time"].as_i64().unwrap_or_default(),
+        tran_id: row["tranId"]
+            .as_i64()
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+    }
+}
+
+/// 账户查询/挂单/流水类新增端点仅在合约（USDⓈ-M）适配器实现；
+/// 现货配置下明确报不支持，而不是打到错误域
+fn require_futures(is_futures: bool, endpoint: &str) -> Result<(), ExchangeError> {
+    if is_futures {
+        Ok(())
+    } else {
+        Err(ExchangeError::ApiError {
+            code: -1,
+            message: format!("{endpoint} only supported for USDⓈ-M futures adapter"),
+        })
+    }
+}
+
 fn decimal_field(value: &serde_json::Value, key: &str) -> Decimal {
     value
         .get(key)
@@ -1613,27 +1718,7 @@ impl ExchangeAdapter for BinanceAdapter {
 
     async fn get_balance(&self) -> Result<HashMap<String, AccountBalance>, ExchangeError> {
         let resp = self.rest_get("/api/v3/account", "").await?;
-
-        let balances = resp["balances"]
-            .as_array()
-            .ok_or_else(|| ExchangeError::ParseError("missing balances".into()))?
-            .iter()
-            .filter_map(|b| {
-                let asset = b["asset"].as_str()?;
-                let free = b["free"].as_str()?.parse().ok()?;
-                let locked = b["locked"].as_str()?.parse().ok()?;
-                Some((
-                    asset.to_string(),
-                    AccountBalance {
-                        currency: asset.to_string(),
-                        available: free,
-                        locked,
-                    },
-                ))
-            })
-            .collect();
-
-        Ok(balances)
+        Ok(parse_binance_account_balances(&resp))
     }
 
     async fn get_positions(&self) -> Result<Vec<Position>, ExchangeError> {
@@ -1977,10 +2062,103 @@ impl ExchangeAdapter for BinanceAdapter {
                         .unwrap_or_default()
                         .to_string(),
                     realized_pnl: decimal_field(row, "realizedPnl"),
+                    // userTrades 回报通常不带 clientOrderId / orderType（挂单方
+                    // 备查锚：有就带上，没有保持空/None，消费方按缺省兜住）
+                    client_order_id: row["clientOrderId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    position_side: row["positionSide"].as_str().map(|s| s.to_string()),
+                    order_type: row["orderType"].as_str().map(|s| s.to_string()),
                     time_ms: row["time"].as_i64().unwrap_or_default(),
                 })
             })
             .collect()
+    }
+
+    // === 账户查询 / 挂单 / 流水（trait 覆盖：QuantCell 对账与账户页迁移用）===
+
+    async fn get_open_orders(
+        &self,
+        symbol: Option<&str>,
+    ) -> Result<Vec<ExchangeOrder>, ExchangeError> {
+        require_futures(self.is_futures(), "get_open_orders")?;
+        let params = symbol.map(|s| format!("symbol={s}")).unwrap_or_default();
+        let body = self.fapi_get("/fapi/v1/openOrders", &params).await?;
+        parse_binance_order_list(&body)
+    }
+
+    async fn fetch_order_history(
+        &self,
+        symbol: &str,
+        limit: u32,
+    ) -> Result<Vec<ExchangeOrder>, ExchangeError> {
+        require_futures(self.is_futures(), "fetch_order_history")?;
+        let params = format!("symbol={symbol}&limit={}", limit.min(1000));
+        let body = self.fapi_get("/fapi/v1/allOrders", &params).await?;
+        parse_binance_order_list(&body)
+    }
+
+    async fn cancel_exchange_order(
+        &self,
+        symbol: &str,
+        order_id: Option<&str>,
+        orig_client_order_id: Option<&str>,
+    ) -> Result<(), ExchangeError> {
+        require_futures(self.is_futures(), "cancel_exchange_order")?;
+        let mut kv: Vec<String> = vec![format!("symbol={symbol}")];
+        if let Some(oid) = order_id {
+            kv.push(format!("orderId={oid}"));
+        }
+        if let Some(cid) = orig_client_order_id {
+            kv.push(format!("origClientOrderId={cid}"));
+        }
+        self.signed_request(
+            reqwest::Method::DELETE,
+            self.fapi_base_url(),
+            "/fapi/v1/order",
+            &kv.join("&"),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn get_income(
+        &self,
+        symbol: Option<&str>,
+        income_type: Option<&str>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<IncomeRecord>, ExchangeError> {
+        require_futures(self.is_futures(), "get_income")?;
+        let mut kv: Vec<String> = Vec::new();
+        if let Some(s) = symbol {
+            kv.push(format!("symbol={s}"));
+        }
+        if let Some(t) = income_type {
+            kv.push(format!("incomeType={t}"));
+        }
+        if let Some(v) = start_ms {
+            kv.push(format!("startTime={v}"));
+        }
+        if let Some(v) = end_ms {
+            kv.push(format!("endTime={v}"));
+        }
+        kv.push(format!("limit={}", limit.min(1000)));
+        let body = self.fapi_get("/fapi/v1/income", &kv.join("&")).await?;
+        Ok(body
+            .as_array()
+            .map(|rows| rows.iter().map(parse_binance_income).collect())
+            .unwrap_or_default())
+    }
+
+    async fn get_spot_balance(&self) -> Result<HashMap<String, AccountBalance>, ExchangeError> {
+        let base = self.config.spot_base_url_or_default();
+        let body = self
+            .signed_request(reqwest::Method::GET, base, "/api/v3/account", "")
+            .await?;
+        Ok(parse_binance_account_balances(&body))
     }
 }
 
@@ -2015,39 +2193,10 @@ impl BinanceAdapter {
         fapi_base_url_of(&self.config)
     }
 
-    /// 签名 GET 请求到 fapi
+    /// 签名 GET 请求到 fapi（统一走 signed_request，含 -1021 自愈）
     async fn fapi_get(&self, path: &str, params: &str) -> Result<serde_json::Value, ExchangeError> {
-        let ts = self.now_ms();
-        let query = if params.is_empty() {
-            format!("timestamp={ts}")
-        } else {
-            format!("{params}&timestamp={ts}")
-        };
-        let sig = sign::binance::sign_query(&query, &self.config.api_secret);
-        let url = format!("{}{path}?{query}&signature={sig}", self.fapi_base_url());
-        // 签名端点必须带 API key 头，缺了会被 -2014 "API-key format invalid" 拒
-        let resp = self
-            .client
-            .get(&url)
-            .header("X-MBX-APIKEY", self.config.api_key.as_str())
-            .send()
+        self.signed_request(reqwest::Method::GET, self.fapi_base_url(), path, params)
             .await
-            .map_err(sanitize_network_err)?;
-        let status = resp.status();
-        if status.as_u16() == 429 {
-            return Err(rate_limited_from(&resp));
-        }
-        // json 解码错误同样会带 URL（含 signature），一并脱敏
-        let body: serde_json::Value = resp.json().await.map_err(sanitize_network_err)?;
-        if !status.is_success() {
-            let code = body["code"].as_i64().unwrap_or(-1);
-            let msg = body["msg"].as_str().unwrap_or("unknown error");
-            return Err(ExchangeError::ApiError {
-                code: code as i32,
-                message: msg.to_string(),
-            });
-        }
-        Ok(body)
     }
 
     /// 查 symbol 的 LOT_SIZE stepSize；本地缓存未命中时从 exchangeInfo 拉取
@@ -2083,44 +2232,14 @@ impl BinanceAdapter {
         target
     }
 
-    /// 签名 POST 请求到 fapi
+    /// 签名 POST 请求到 fapi（统一走 signed_request，含 -1021 自愈）
     async fn fapi_post(
         &self,
         path: &str,
         params: &str,
     ) -> Result<serde_json::Value, ExchangeError> {
-        let ts = self.now_ms();
-        let query = if params.is_empty() {
-            format!("timestamp={ts}")
-        } else {
-            format!("{params}&timestamp={ts}")
-        };
-        let sig = sign::binance::sign_query(&query, &self.config.api_secret);
-        let url = format!("{}{path}?{query}&signature={sig}", self.fapi_base_url());
-        // 签名端点必须带 API key 头，缺了会被 -2014 "API-key format invalid" 拒
-        let resp = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header("X-MBX-APIKEY", self.config.api_key.as_str())
-            .send()
+        self.signed_request(reqwest::Method::POST, self.fapi_base_url(), path, params)
             .await
-            .map_err(sanitize_network_err)?;
-        let status = resp.status();
-        if status.as_u16() == 429 {
-            return Err(rate_limited_from(&resp));
-        }
-        // json 解码错误同样会带 URL（含 signature），一并脱敏
-        let body: serde_json::Value = resp.json().await.map_err(sanitize_network_err)?;
-        if !status.is_success() {
-            let code = body["code"].as_i64().unwrap_or(-1);
-            let msg = body["msg"].as_str().unwrap_or("unknown error");
-            return Err(ExchangeError::ApiError {
-                code: code as i32,
-                message: msg.to_string(),
-            });
-        }
-        Ok(body)
     }
 
     /// 公共 GET(无签名)用于公开端点如 fundingRate / openInterest
@@ -2201,6 +2320,7 @@ mod tests {
             proxy: None,
             position_endpoint: "/fapi/v2/positionRisk".into(),
             fapi_base_url: Some("https://testnet.binancefuture.com".into()),
+            spot_base_url: None,
         }
     }
 
@@ -2780,6 +2900,7 @@ mod tests {
             proxy: None,
             position_endpoint: "/fapi/v2/positionRisk".into(),
             fapi_base_url: Some(server_uri.to_string()),
+            spot_base_url: None,
         }
     }
 
@@ -3078,6 +3199,293 @@ mod tests {
             let adapter = BinanceAdapter::new(wiremock_config(&server.uri()));
             let r = adapter.set_position_mode(true).await;
             assert!(r.is_ok(), "set_position_mode failed: {r:?}");
+        });
+    }
+
+    // ============== QuantCell 对账迁移：账户查询/挂单/流水/成交明细 ==============
+
+    /// openOrders / allOrders 单条记录 → ExchangeOrder 字段映射
+    #[test]
+    fn parse_binance_order_row_maps_fields() {
+        let row = serde_json::json!({
+            "symbol": "BTCUSDT",
+            "orderId": 8886774_i64,
+            "clientOrderId": "abc123",
+            "side": "SELL",
+            "type": "LIMIT",
+            "price": "80123.40",
+            "origQty": "0.500",
+            "executedQty": "0.200",
+            "status": "PARTIALLY_FILLED",
+            "positionSide": "SHORT",
+            "time": 1_700_000_000_000_i64
+        });
+        let o = parse_binance_order(&row).unwrap();
+        assert_eq!(o.symbol, "BTCUSDT");
+        assert_eq!(o.order_id, "8886774", "orderId 数值字符串化");
+        assert_eq!(o.client_order_id, "abc123");
+        assert_eq!(o.side, Side::Sell);
+        assert_eq!(o.order_type, "LIMIT");
+        assert_eq!(o.price, "80123.40".parse::<Decimal>().unwrap());
+        assert_eq!(o.quantity, "0.500".parse::<Decimal>().unwrap());
+        assert_eq!(o.filled_qty, "0.200".parse::<Decimal>().unwrap());
+        assert_eq!(o.status, "PARTIALLY_FILLED");
+        assert_eq!(o.position_side.as_deref(), Some("SHORT"));
+        assert_eq!(o.time_ms, 1_700_000_000_000);
+        // side 非法时报 ParseError 而不是静默吞
+        let bad = serde_json::json!({"symbol": "BTCUSDT", "side": "WAT"});
+        assert!(matches!(
+            parse_binance_order(&bad),
+            Err(ExchangeError::ParseError(_))
+        ));
+    }
+
+    #[test]
+    fn parse_binance_income_row_maps_fields() {
+        let row = serde_json::json!({
+            "symbol": "BTCUSDT",
+            "incomeType": "FUNDING_FEE",
+            "income": "-0.00123456",
+            "asset": "USDT",
+            "time": 1_700_000_001_000_i64,
+            "tranId": 9689322392_i64
+        });
+        let r = parse_binance_income(&row);
+        assert_eq!(r.income_type, "FUNDING_FEE");
+        assert_eq!(r.income, "-0.00123456".parse::<Decimal>().unwrap());
+        assert_eq!(r.asset, "USDT");
+        assert_eq!(r.tran_id, "9689322392");
+        // 账户级流水（无 symbol）→ None
+        let no_sym = parse_binance_income(&serde_json::json!({
+            "incomeType": "COMMISSION", "income": "0.01", "asset": "USDT",
+            "time": 1, "tranId": 5
+        }));
+        assert!(no_sym.symbol.is_none());
+    }
+
+    #[test]
+    fn parse_binance_account_balances_maps_free_locked() {
+        let body = serde_json::json!({"balances": [
+            {"asset": "USDT", "free": "1000.5", "locked": "12.25"},
+            {"asset": "BTC", "free": "0", "locked": "0"}
+        ]});
+        let m = parse_binance_account_balances(&body);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["USDT"].available, "1000.5".parse::<Decimal>().unwrap());
+        assert_eq!(m["USDT"].locked, "12.25".parse::<Decimal>().unwrap());
+        // 缺字段行被跳过而不是 panic
+        let partial =
+            parse_binance_account_balances(&serde_json::json!({"balances": [{"asset": "ETH"}]}));
+        assert!(partial.is_empty());
+    }
+
+    /// userTrades 解析含富化字段（positionSide / orderType / clientOrderId 透传）
+    #[test]
+    fn fetch_my_trades_parses_enriched_fields() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/fapi/v1/userTrades"))
+                .and(query_param("symbol", "BTCUSDT"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {
+                        "id": 373270969_i64,
+                        "orderId": 8886774_i64,
+                        "symbol": "BTCUSDT",
+                        "side": "SELL",
+                        "positionSide": "LONG",
+                        "orderType": "MARKET",
+                        "price": "80123.40",
+                        "qty": "0.5",
+                        "quoteQty": "40061.7",
+                        "commission": "0.03230808",
+                        "commissionAsset": "USDT",
+                        "realizedPnl": "-25.5",
+                        "time": 1_700_000_000_000_i64
+                    }
+                ])))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let adapter = BinanceAdapter::new(wiremock_config(&server.uri()));
+            let trades = adapter
+                .fetch_my_trades(&Symbol::new("BTCUSDT"), None, 100)
+                .await
+                .unwrap();
+            assert_eq!(trades.len(), 1);
+            let t = &trades[0];
+            assert_eq!(
+                t.trade_id, "binfut:BTCUSDT:373270969",
+                "归一 fill id 同源契约"
+            );
+            assert_eq!(t.order_id, "8886774");
+            assert_eq!(t.side, Side::Sell);
+            assert_eq!(t.quote_qty, "40061.7".parse::<Decimal>().unwrap());
+            assert_eq!(t.realized_pnl, "-25.5".parse::<Decimal>().unwrap());
+            assert_eq!(t.position_side.as_deref(), Some("LONG"));
+            assert_eq!(t.order_type.as_deref(), Some("MARKET"));
+        });
+    }
+
+    /// openOrders 与 allOrders 走同一解析（字段集一致）
+    #[test]
+    fn get_open_orders_and_history_parse_rows() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let order_row = serde_json::json!({
+            "symbol": "BTCUSDT", "orderId": 1_i64, "clientOrderId": "c1",
+            "side": "BUY", "type": "MARKET", "price": "0",
+            "origQty": "1.0", "executedQty": "0", "status": "NEW",
+            "positionSide": "BOTH", "time": 1_700_000_000_000_i64
+        });
+        let rt = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/fapi/v1/openOrders"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!([order_row])),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/fapi/v1/allOrders"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!([order_row])),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let adapter = BinanceAdapter::new(wiremock_config(&server.uri()));
+            let open = adapter.get_open_orders(None).await.unwrap();
+            assert_eq!(open.len(), 1);
+            assert_eq!(open[0].status, "NEW");
+            let hist = adapter.fetch_order_history("BTCUSDT", 500).await.unwrap();
+            assert_eq!(hist.len(), 1);
+            assert_eq!(hist[0].order_id, "1");
+        });
+    }
+
+    /// 原生订单号撤单：DELETE /fapi/v1/order 带 orderId
+    #[test]
+    fn cancel_exchange_order_sends_delete_with_native_id() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("DELETE"))
+                .and(path("/fapi/v1/order"))
+                .and(query_param("symbol", "BTCUSDT"))
+                .and(query_param("orderId", "8886774"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 200, "msg": "success"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let adapter = BinanceAdapter::new(wiremock_config(&server.uri()));
+            adapter
+                .cancel_exchange_order("BTCUSDT", Some("8886774"), None)
+                .await
+                .unwrap();
+        });
+    }
+
+    /// -1021 recvWindow 拒绝 → 重校准后重试一次并成功（同一请求只重试一次）
+    #[test]
+    fn get_income_retries_once_after_recv_window_error() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            // 第一次请求：-1021（HTTP 400 + Binance 错误体），只接 1 次
+            Mock::given(method("GET"))
+                .and(path("/fapi/v1/income"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "code": -1021,
+                    "msg": "Timestamp for this request is outside of the recvWindow."
+                })))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            // 重试请求：成功
+            Mock::given(method("GET"))
+                .and(path("/fapi/v1/income"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {
+                        "symbol": "BTCUSDT", "incomeType": "FUNDING_FEE",
+                        "income": "-0.001", "asset": "USDT",
+                        "time": 1_700_000_000_000_i64, "tranId": 42_i64
+                    }
+                ])))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let adapter = BinanceAdapter::new(wiremock_config(&server.uri()));
+            let rows = adapter
+                .get_income(None, Some("FUNDING_FEE"), None, None, 100)
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1, "重试后应拿到成功结果");
+            assert_eq!(rows[0].tran_id, "42");
+        });
+    }
+
+    /// get_spot_balance 打显式配置的现货域（与交易域分离），余额口径 free/locked
+    #[test]
+    fn get_spot_balance_hits_spot_base_url() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/v3/account"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "balances": [{"asset": "USDT", "free": "500.0", "locked": "0.5"}]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            // spot_base_url 显式指向 mock；若走错 fapi/trading 域则 404、测试必然失败
+            let mut cfg = wiremock_config(&server.uri());
+            cfg.spot_base_url = Some(server.uri());
+            let adapter = BinanceAdapter::new(cfg);
+            let bal = adapter.get_spot_balance().await.unwrap();
+            assert_eq!(bal["USDT"].available, "500.0".parse::<Decimal>().unwrap());
+            assert_eq!(bal["USDT"].locked, "0.5".parse::<Decimal>().unwrap());
         });
     }
 }

@@ -269,6 +269,7 @@ impl PyExchangeConfig {
         proxy=None,
         position_endpoint=None,
         fapi_base_url=None,
+        spot_base_url=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -284,6 +285,7 @@ impl PyExchangeConfig {
         proxy: Option<String>,
         position_endpoint: Option<String>,
         fapi_base_url: Option<String>,
+        spot_base_url: Option<String>,
     ) -> Self {
         Self {
             inner: RustConfig {
@@ -301,6 +303,7 @@ impl PyExchangeConfig {
                 proxy,
                 position_endpoint: position_endpoint.unwrap_or_else(default_position_endpoint),
                 fapi_base_url,
+                spot_base_url,
             },
         }
     }
@@ -353,6 +356,11 @@ impl PyExchangeConfig {
         self.inner.fapi_base_url.clone()
     }
 
+    #[getter]
+    fn spot_base_url(&self) -> Option<String> {
+        self.inner.spot_base_url.clone()
+    }
+
     /// **安全:`__repr__` 不打印 `api_secret` 和 `api_key`**。
     /// 仅展示交易所 + testnet + URL 摘要,便于调试。
     /// `testnet` 字段用 Python 习惯大写 `True` / `False`(而非 Rust `true` / `false`),
@@ -397,6 +405,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(c.testnet());
         assert_eq!(c.exchange_id(), PyExchangeId::Binance);
@@ -423,6 +432,7 @@ mod tests {
             "wss://ws.okx.com:8443/ws/v5/private".into(),
             true,
             Some("pass".into()),
+            None,
             None,
             None,
             None,

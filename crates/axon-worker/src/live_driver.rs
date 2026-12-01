@@ -863,6 +863,9 @@ mod tests {
             commission: Decimal::from(1),
             commission_asset: "USDT".into(),
             realized_pnl: Decimal::ZERO,
+            client_order_id: String::new(),
+            position_side: None,
+            order_type: None,
             time_ms: timestamp.timestamp_millis(),
         });
 
@@ -894,6 +897,11 @@ mod tests {
                 quantity: net.abs(),
                 avg_entry_price: Decimal::from(100),
                 unrealized_pnl: Decimal::ZERO,
+                leverage: None,
+                mark_price: None,
+                liquidation_price: None,
+                break_even_price: None,
+                initial_margin: None,
             });
         }
     }
@@ -1128,6 +1136,11 @@ mod tests {
             quantity: Decimal::from(30),
             avg_entry_price: Decimal::from(100),
             unrealized_pnl: Decimal::ZERO,
+            leverage: None,
+            mark_price: None,
+            liquidation_price: None,
+            break_even_price: None,
+            initial_margin: None,
         });
         let mut driver = LiveDriver::new(
             adapter,
@@ -1164,6 +1177,11 @@ mod tests {
             quantity: Decimal::from(30),
             avg_entry_price: Decimal::from(100),
             unrealized_pnl: Decimal::ZERO,
+            leverage: None,
+            mark_price: None,
+            liquidation_price: None,
+            break_even_price: None,
+            initial_margin: None,
         });
         let mut driver = LiveDriver::new(
             adapter,
@@ -1213,6 +1231,11 @@ mod tests {
             quantity: Decimal::from(30),
             avg_entry_price: Decimal::from(100),
             unrealized_pnl: Decimal::ZERO,
+            leverage: None,
+            mark_price: None,
+            liquidation_price: None,
+            break_even_price: None,
+            initial_margin: None,
         });
         let mut driver = LiveDriver::new(
             adapter_a,

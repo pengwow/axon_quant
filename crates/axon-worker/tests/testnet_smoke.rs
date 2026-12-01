@@ -434,6 +434,7 @@ fn testnet_config(api_key: String, api_secret: String) -> ExchangeConfig {
         proxy: None,
         position_endpoint: "/fapi/v2/positionRisk".into(),
         fapi_base_url: Some("https://testnet.binancefuture.com".into()),
+        spot_base_url: None,
     }
 }
 

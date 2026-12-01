@@ -39,6 +39,8 @@
 //! - `set_leverage` / `set_margin_type` / `get_leverage_brackets` /
 //!   `set_position_mode` / `get_funding_rate` / `get_account_info` /
 //!   `get_open_interest` / `get_long_short_ratio`
+//! - `fetch_my_trades` / `get_open_orders` / `fetch_order_history` /
+//!   `cancel_exchange_order` / `get_income` / `get_spot_balance`
 //!
 //! 行情订阅的 `market_data_rx` 流式接口 Stage 5 不暴露(Python 端
 //! 同步消费会 block event loop),`get_depth` / `get_ticker` 走内部
@@ -60,8 +62,9 @@ use axon_core::parse_py_enum;
 use crate::adapters::binance::BinanceAdapter;
 use crate::traits::ExchangeAdapter;
 use crate::types::{
-    MarginType as RustMarginType, Order as RustOrder, OrderId as RustOrderId,
-    OrderType as RustOrderType, Side as RustSide, Symbol as RustSymbol, TimeInForce as RustTif,
+    ExchangeOrder as RustExchangeOrder, MarginType as RustMarginType, Order as RustOrder,
+    OrderId as RustOrderId, OrderType as RustOrderType, Side as RustSide, Symbol as RustSymbol,
+    TimeInForce as RustTif, UserTrade as RustUserTrade,
 };
 
 use super::config::PyExchangeConfig;
@@ -434,6 +437,151 @@ impl PyBinanceAdapter {
         Ok(list)
     }
 
+    /// 查询账户成交明细(userTrades,REST 独立数据源)。
+    ///
+    /// 返回 list[dict],`trade_id` 与 WS 回报的归一格式同源
+    /// (Binance 合约:`binfut:{SYMBOL}:{tid}`),可直接做成交集合对账。
+    fn fetch_my_trades<'py>(
+        &self,
+        py: Python<'py>,
+        symbol: &str,
+        since_ms: Option<i64>,
+        limit: Option<u32>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        // 同 get_balance:参数转换持 GIL,REST IO 段 detach 释放 GIL
+        let sym = RustSymbol::new(symbol);
+        let trades = py.detach(|| {
+            self.rt
+                .block_on(async move {
+                    self.inner
+                        .fetch_my_trades(&sym, since_ms, limit.unwrap_or(1000))
+                        .await
+                })
+                .map_err(to_py_err)
+        })?;
+        let list = PyList::empty(py);
+        for t in &trades {
+            list.append(user_trade_to_dict(py, t)?)?;
+        }
+        Ok(list)
+    }
+
+    /// 查询交易所挂单(openOrders)。`symbol=None` 查全部品种(合约专用)。
+    fn get_open_orders<'py>(
+        &self,
+        py: Python<'py>,
+        symbol: Option<String>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let orders = py.detach(|| {
+            self.rt
+                .block_on(async move { self.inner.get_open_orders(symbol.as_deref()).await })
+                .map_err(to_py_err)
+        })?;
+        orders_to_list(py, &orders)
+    }
+
+    /// 查询订单历史(allOrders,含已成交/已撤销,最近 `limit` 条,合约专用)。
+    fn fetch_order_history<'py>(
+        &self,
+        py: Python<'py>,
+        symbol: &str,
+        limit: Option<u32>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let sym = symbol.to_string();
+        let orders = py.detach(|| {
+            self.rt
+                .block_on(async move {
+                    self.inner
+                        .fetch_order_history(&sym, limit.unwrap_or(500))
+                        .await
+                })
+                .map_err(to_py_err)
+        })?;
+        orders_to_list(py, &orders)
+    }
+
+    /// 按交易所原生编号撤单(orderId / origClientOrderId 至少给一个,合约专用)。
+    ///
+    /// 与 `cancel_order`(本地 UUID 映射撤单)的区别:这里撤的是
+    /// openOrders / allOrders 里拿到的外部原生订单号,不要求订单由本地派出。
+    fn cancel_exchange_order(
+        &self,
+        py: Python<'_>,
+        symbol: &str,
+        order_id: Option<String>,
+        orig_client_order_id: Option<String>,
+    ) -> PyResult<()> {
+        let sym = symbol.to_string();
+        py.detach(|| {
+            self.rt
+                .block_on(async move {
+                    self.inner
+                        .cancel_exchange_order(
+                            &sym,
+                            order_id.as_deref(),
+                            orig_client_order_id.as_deref(),
+                        )
+                        .await
+                })
+                .map_err(to_py_err)
+        })
+    }
+
+    /// 查询资金流水(/fapi/v1/income,合约专用),参数均可选。
+    fn get_income<'py>(
+        &self,
+        py: Python<'py>,
+        symbol: Option<String>,
+        income_type: Option<String>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        limit: Option<u32>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let records = py.detach(|| {
+            self.rt
+                .block_on(async move {
+                    self.inner
+                        .get_income(
+                            symbol.as_deref(),
+                            income_type.as_deref(),
+                            start_ms,
+                            end_ms,
+                            limit.unwrap_or(1000),
+                        )
+                        .await
+                })
+                .map_err(to_py_err)
+        })?;
+        let list = PyList::empty(py);
+        for r in &records {
+            let d = PyDict::new(py);
+            d.set_item("symbol", &r.symbol)?;
+            d.set_item("income_type", &r.income_type)?;
+            d.set_item("income", r.income.to_string())?;
+            d.set_item("asset", &r.asset)?;
+            d.set_item("time_ms", r.time_ms)?;
+            d.set_item("tran_id", &r.tran_id)?;
+            list.append(d)?;
+        }
+        Ok(list)
+    }
+
+    /// 查询现货账户余额(固定打 /api/v3/account 现货域,合约专用 adapter 也能查)。
+    ///
+    /// 返回 `dict[currency, dict]`,与 `get_balance` 同构。
+    fn get_spot_balance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let balances = py.detach(|| {
+            self.rt
+                .block_on(async { self.inner.get_spot_balance().await })
+                .map_err(to_py_err)
+        })?;
+        let d = PyDict::new(py);
+        for (currency, bal) in &balances {
+            d.set_item(currency, balance_to_dict(py, bal)?)?;
+        }
+        Ok(d)
+    }
+
     fn __repr__(&self) -> String {
         "BinanceAdapter(...)".to_string()
     }
@@ -573,7 +721,63 @@ fn position_to_dict<'py>(
     d.set_item("quantity", p.quantity.to_string())?;
     d.set_item("avg_entry_price", p.avg_entry_price.to_string())?;
     d.set_item("unrealized_pnl", p.unrealized_pnl.to_string())?;
+    // 富化字段:来源未提供时为 None
+    d.set_item("leverage", p.leverage.map(|v| v.to_string()))?;
+    d.set_item("mark_price", p.mark_price.map(|v| v.to_string()))?;
+    d.set_item(
+        "liquidation_price",
+        p.liquidation_price.map(|v| v.to_string()),
+    )?;
+    d.set_item(
+        "break_even_price",
+        p.break_even_price.map(|v| v.to_string()),
+    )?;
+    d.set_item("initial_margin", p.initial_margin.map(|v| v.to_string()))?;
     Ok(d)
+}
+
+/// Rust `UserTrade` → Python dict(Decimal 字段全部 str 保精度)
+fn user_trade_to_dict<'py>(py: Python<'py>, t: &RustUserTrade) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("trade_id", &t.trade_id)?;
+    d.set_item("symbol", &t.symbol)?;
+    d.set_item("order_id", &t.order_id)?;
+    d.set_item("client_order_id", &t.client_order_id)?;
+    d.set_item("side", format!("{:?}", t.side).to_lowercase())?;
+    d.set_item("price", t.price.to_string())?;
+    d.set_item("qty", t.qty.to_string())?;
+    d.set_item("quote_qty", t.quote_qty.to_string())?;
+    d.set_item("commission", t.commission.to_string())?;
+    d.set_item("commission_asset", &t.commission_asset)?;
+    d.set_item("realized_pnl", t.realized_pnl.to_string())?;
+    d.set_item("position_side", &t.position_side)?;
+    d.set_item("order_type", &t.order_type)?;
+    d.set_item("time_ms", t.time_ms)?;
+    Ok(d)
+}
+
+/// `list[ExchangeOrder]` → Python list[dict]
+fn orders_to_list<'py>(
+    py: Python<'py>,
+    orders: &[RustExchangeOrder],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for o in orders {
+        let d = PyDict::new(py);
+        d.set_item("symbol", &o.symbol)?;
+        d.set_item("order_id", &o.order_id)?;
+        d.set_item("client_order_id", &o.client_order_id)?;
+        d.set_item("side", format!("{:?}", o.side).to_lowercase())?;
+        d.set_item("order_type", &o.order_type)?;
+        d.set_item("price", o.price.to_string())?;
+        d.set_item("quantity", o.quantity.to_string())?;
+        d.set_item("filled_qty", o.filled_qty.to_string())?;
+        d.set_item("status", &o.status)?;
+        d.set_item("position_side", &o.position_side)?;
+        d.set_item("time_ms", o.time_ms)?;
+        list.append(d)?;
+    }
+    Ok(list)
 }
 
 /// Rust `Ticker` → Python dict
@@ -727,6 +931,7 @@ mod tests {
                 proxy: None,
                 position_endpoint: "/fapi/v2/positionRisk".into(),
                 fapi_base_url: None,
+                spot_base_url: None,
             },
         }
     }

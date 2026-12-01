@@ -41,6 +41,7 @@
 //!     proxy: None,
 //!     position_endpoint: "/fapi/v2/positionRisk".into(),
 //!     fapi_base_url: None,
+//!     spot_base_url: None,
 //! };
 //! ```
 //!
@@ -126,6 +127,7 @@ mod tests {
             proxy: None,
             position_endpoint: "/fapi/v2/positionRisk".into(),
             fapi_base_url: None,
+            spot_base_url: None,
         }
     }
 

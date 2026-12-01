@@ -233,6 +233,15 @@ pub struct UserTrade {
     pub commission: Decimal,
     pub commission_asset: String,
     pub realized_pnl: Decimal,
+    /// 下单方 client order id（Binance newClientOrderId）；回报缺失时为空串
+    #[serde(default)]
+    pub client_order_id: String,
+    /// 持仓方向（Binance positionSide：BOTH/LONG/SHORT）；缺失为 None
+    #[serde(default)]
+    pub position_side: Option<String>,
+    /// 原生订单类型（Binance orderType：MARKET/LIMIT/...）；缺失为 None
+    #[serde(default)]
+    pub order_type: Option<String>,
     /// 成交时间（毫秒时间戳）
     pub time_ms: i64,
 }
@@ -274,6 +283,23 @@ pub struct ExchangeConfig {
     /// - OKX 忽略此字段（OKX 合约与现货共享 `rest_base_url`）
     #[serde(default)]
     pub fapi_base_url: Option<String>,
+    /// 现货 REST API 基础 URL（Binance 专用）。
+    /// - None → `https://api.binance.com`（生产）或 `https://testnet.binance.vision`（测试网，根据 `testnet` 推断）
+    /// - OKX 忽略此字段（OKX 现货与合约共享 `rest_base_url`）
+    #[serde(default)]
+    pub spot_base_url: Option<String>,
+}
+
+impl ExchangeConfig {
+    /// 现货 REST 基址解析：显式配置 > 按 testnet 推断。
+    /// 现货签名端点（/api/v3）必须与合约基址（/fapi）分离，走本方法取值。
+    pub fn spot_base_url_or_default(&self) -> &str {
+        match self.spot_base_url.as_deref() {
+            Some(url) => url,
+            None if self.testnet => "https://testnet.binance.vision",
+            None => "https://api.binance.com",
+        }
+    }
 }
 
 // 手写 Debug 而非 derive：api_key / api_secret / passphrase 是明文凭证，
@@ -305,6 +331,7 @@ impl fmt::Debug for ExchangeConfig {
             .field("proxy", &self.proxy)
             .field("position_endpoint", &self.position_endpoint)
             .field("fapi_base_url", &self.fapi_base_url)
+            .field("spot_base_url", &self.spot_base_url)
             .finish()
     }
 }
@@ -337,6 +364,46 @@ pub struct AccountBalance {
     pub locked: Decimal,
 }
 
+/// 交易所侧订单查询结果（openOrders / allOrders 通用，字段集一致）。
+/// 与本地派单用的 [Order] 不同：这是交易所记录的视角，id 为交易所原生编号。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExchangeOrder {
+    pub symbol: String,
+    /// 交易所原生订单号（如 Binance `orderId`）
+    pub order_id: String,
+    pub client_order_id: String,
+    pub side: Side,
+    /// 原生订单类型（MARKET/LIMIT/STOP/...，保留交易所原词）
+    pub order_type: String,
+    /// 原始委托价（市价单为 0）
+    pub price: Decimal,
+    pub quantity: Decimal,
+    /// 已成交数量
+    pub filled_qty: Decimal,
+    /// 原生状态（NEW/PARTIALLY_FILLED/FILLED/CANCELED/...，保留交易所原词）
+    pub status: String,
+    /// 持仓方向（Binance positionSide）；缺失为 None
+    #[serde(default)]
+    pub position_side: Option<String>,
+    pub time_ms: i64,
+}
+
+/// 资金流水（Binance /fapi/v1/income，目前仅用于 FUNDING_FEE 对账）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncomeRecord {
+    /// 流水关联 symbol（账户级流水为 None）
+    pub symbol: Option<String>,
+    /// 流水类型（原词：REALIZED_PNL/FUNDING_FEE/COMMISSION/...）
+    pub income_type: String,
+    /// 流水金额（正为收入、负为支出）
+    pub income: Decimal,
+    pub asset: String,
+    /// 流水时间（毫秒时间戳）
+    pub time_ms: i64,
+    /// 流水唯一编号（幂等去重锚）
+    pub tran_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Position {
     pub symbol: Symbol,
@@ -344,6 +411,18 @@ pub struct Position {
     pub quantity: Decimal,
     pub avg_entry_price: Decimal,
     pub unrealized_pnl: Decimal,
+    // 以下为富化字段：现货或部分交易所回报不带，None 表示该来源未提供
+    #[serde(default)]
+    pub leverage: Option<Decimal>,
+    #[serde(default)]
+    pub mark_price: Option<Decimal>,
+    #[serde(default)]
+    pub liquidation_price: Option<Decimal>,
+    /// 开仓均价（Binance breakEvenPrice，含资金费），与 avg_entry_price 不同
+    #[serde(default)]
+    pub break_even_price: Option<Decimal>,
+    #[serde(default)]
+    pub initial_margin: Option<Decimal>,
 }
 
 // ============================================================================
