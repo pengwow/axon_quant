@@ -422,6 +422,25 @@ groups:
 
 ---
 
+## GIL Release & Concurrent Backtesting (since 0.27.0)
+
+The backtest main loops of `BacktestEngine.run`, `BacktestRunner.run`, and
+`Kernel(run_history)` release the GIL (PyO3 `py.detach`): multi-threaded
+concurrent backtests run truly in parallel.
+
+- **One instance per thread**: a single runner/engine instance can only run
+  one backtest at a time (internal lock serializes); construct separate
+  instances per thread for real parallelism.
+- **Callback semantics**: Python-side callbacks during a run (RL predict,
+  LLM decisions, progress hooks) re-acquire the GIL inside the detached
+  region (`Python::attach`). Behavior is unchanged vs. single-thread mode,
+  but callback-heavy strategies naturally see a lower speedup.
+- **Guard test**: `tests/python/test_parallel_backtest.py` requires the
+  2-thread wall time to stay below 1.8× the single-run time (runs in CI and
+  locally).
+
+---
+
 ## Next Steps
 
 - [Operations Runbook](llm-trading/operations-runbook.md) — Deployment and troubleshooting

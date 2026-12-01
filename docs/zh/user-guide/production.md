@@ -902,6 +902,21 @@ live.start(journal_path)   # 后续事件继续 append 到同一份 journal
 
 ---
 
+## GIL 释放与并发回测（0.27.0 起）
+
+`BacktestEngine.run` / `BacktestRunner.run` / `Kernel(run_history)` 的回测主循环
+已释放 GIL（PyO3 `py.detach`）：多线程并发回测可以真并行。
+
+- **每线程独立实例**：同一 runner/engine 实例在同一时刻只能跑一个回测
+  （内部锁/Mutex 串行化），并发回测必须每线程构造独立实例。
+- **回调语义**：运行期策略 Python 回调（RL predict、LLM 决策、进度回调）会在
+  detach 临界区内重拿 GIL（PEP 302 `Python::attach`），行为与单线程时一致，
+  但注意这会降低并行加速比——回调密集型策略加速比天然低。
+- **验证基线**：`tests/python/test_parallel_backtest.py` 要求 2 线程并行
+  wall < 1.8× 单次（CI 与本地均跑）。
+
+---
+
 ## 7. 总结
 
 生产部署是量化交易系统的最后一公里。AXON 通过以下设计保障生产可靠性：
