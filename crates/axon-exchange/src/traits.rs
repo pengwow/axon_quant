@@ -158,13 +158,25 @@ pub trait ExchangeAdapter: Send + Sync {
 
     /// 查询现货账户余额（显式走现货域 /api/v3/account）。
     ///
-    /// 与 [`Self::get_balance`] 的区别：get_balance 跟随交易域（合约 adapter
-    /// 下是账户合约钱包），本方法固定打到现货 base URL——持有同一 API key
-    /// 时合约账户页需要分别查两侧。
+    /// 币安三个余额读数的分工：[`Self::get_balance`] 经交易域路由打
+    /// /api/v3/account（现货账户端点——合约 base URL 不服务 /api/v3/*，
+    /// 合约 adapter 请勿调用）；本方法固定打现货 base URL，持有同一 API
+    /// key 时两侧账户页分别查；合约余额请用 [`Self::get_futures_balance`]。
     async fn get_spot_balance(&self) -> Result<HashMap<String, AccountBalance>, ExchangeError> {
         Err(ExchangeError::ApiError {
             code: -1,
             message: "get_spot_balance not implemented for this adapter".into(),
+        })
+    }
+
+    /// 查询合约（USDⓈ-M）账户余额（/fapi/v2/balance）。
+    ///
+    /// 返回结构与 [`Self::get_balance`] 同构；locked 由 balance -
+    /// availableBalance 推出。现货/旧版本 adapter 返回 Unsupported 语基线错误。
+    async fn get_futures_balance(&self) -> Result<HashMap<String, AccountBalance>, ExchangeError> {
+        Err(ExchangeError::ApiError {
+            code: -1,
+            message: "get_futures_balance not implemented for this adapter".into(),
         })
     }
 }

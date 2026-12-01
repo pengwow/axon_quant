@@ -1235,6 +1235,35 @@ fn parse_binance_account_balances(body: &serde_json::Value) -> HashMap<String, A
         .unwrap_or_default()
 }
 
+/// 解析 /fapi/v2/balance 的资产数组（get_futures_balance 专用）
+///
+/// 币安合约余额报文数字为字符串；available=availableBalance（可用保证金），
+/// locked=balance - availableBalance（占用部分，Decimal 精确相减不用浮点）。
+/// availableBalance 理论可为负（未实现亏损吃穿保证金），locked 保底为 0。
+fn parse_binance_futures_balances(body: &serde_json::Value) -> HashMap<String, AccountBalance> {
+    body.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|b| {
+                    let asset = b["asset"].as_str()?;
+                    let total: Decimal = b["balance"].as_str()?.parse().ok()?;
+                    let available: Decimal = b["availableBalance"].as_str()?.parse().ok()?;
+                    let locked = (total - available).max(Decimal::ZERO);
+                    Some((
+                        asset.to_string(),
+                        AccountBalance {
+                            currency: asset.to_string(),
+                            available,
+                            locked,
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// 单条 openOrders / allOrders 记录 → ExchangeOrder（字段集一致，复用同一解析）
 fn parse_binance_order(row: &serde_json::Value) -> Result<ExchangeOrder, ExchangeError> {
     let symbol = row["symbol"].as_str().unwrap_or_default();
@@ -1721,6 +1750,16 @@ impl ExchangeAdapter for BinanceAdapter {
         Ok(parse_binance_account_balances(&resp))
     }
 
+    /// 合约账户余额：/fapi/v2/balance（V2 资产数组，数字为字符串）。
+    ///
+    /// 注意不能用 get_balance 顶替——它走 /api/v3/account（现货端点），
+    /// 合约 base URL 服务不了该路径。locked = balance - availableBalance。
+    async fn get_futures_balance(&self) -> Result<HashMap<String, AccountBalance>, ExchangeError> {
+        require_futures(self.is_futures(), "get_futures_balance")?;
+        let body = self.fapi_get("/fapi/v2/balance", "").await?;
+        Ok(parse_binance_futures_balances(&body))
+    }
+
     async fn get_positions(&self) -> Result<Vec<Position>, ExchangeError> {
         // 现货账户无 position 端点：未配置端点时直接返回空
         if self.config.position_endpoint.is_empty() {
@@ -2106,6 +2145,14 @@ impl ExchangeAdapter for BinanceAdapter {
         orig_client_order_id: Option<&str>,
     ) -> Result<(), ExchangeError> {
         require_futures(self.is_futures(), "cancel_exchange_order")?;
+        // 币安强制要求 orderId / origClientOrderId 至少其一（否则 -1102）；
+        // 缺省时本地拒绝，省一次注定失败的签名往返，把契约从 docstring 提升为运行时校验
+        if order_id.is_none() && orig_client_order_id.is_none() {
+            return Err(ExchangeError::ApiError {
+                code: -1,
+                message: "cancel_exchange_order requires orderId or origClientOrderId".into(),
+            });
+        }
         let mut kv: Vec<String> = vec![format!("symbol={symbol}")];
         if let Some(oid) = order_id {
             kv.push(format!("orderId={oid}"));
@@ -3486,6 +3533,55 @@ mod tests {
             let bal = adapter.get_spot_balance().await.unwrap();
             assert_eq!(bal["USDT"].available, "500.0".parse::<Decimal>().unwrap());
             assert_eq!(bal["USDT"].locked, "0.5".parse::<Decimal>().unwrap());
+        });
+    }
+
+    /// get_futures_balance 打合约域 /fapi/v2/balance，available=availableBalance、
+    /// locked=balance-availableBalance（吃穿保证金时保底 0）
+    #[test]
+    fn get_futures_balance_hits_fapi_domain() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/fapi/v2/balance"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                    {"asset": "USDT", "balance": "1000.0", "availableBalance": "850.0"},
+                    {"asset": "BTC", "balance": "2.0", "availableBalance": "2.5"}
+                ])))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let adapter = BinanceAdapter::new(wiremock_config(&server.uri()));
+            let bal = adapter.get_futures_balance().await.unwrap();
+            assert_eq!(bal["USDT"].available, "850.0".parse::<Decimal>().unwrap());
+            assert_eq!(bal["USDT"].locked, "150.0".parse::<Decimal>().unwrap());
+            // availableBalance > balance 时 locked 不为负
+            assert_eq!(bal["BTC"].locked, Decimal::ZERO);
+        });
+    }
+
+    /// cancel_exchange_order 两个订单 id 均缺省时本地拒绝，不发签名请求
+    #[test]
+    fn cancel_requires_order_id_or_client_id() {
+        let rt = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let adapter = BinanceAdapter::new(wiremock_config("http://127.0.0.1:1"));
+            let err = adapter
+                .cancel_exchange_order("BTCUSDT", None, None)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("requires orderId"), "{err}");
         });
     }
 }

@@ -291,13 +291,23 @@ pub struct ExchangeConfig {
 }
 
 impl ExchangeConfig {
-    /// 现货 REST 基址解析：显式配置 > 按 testnet 推断。
+    /// 现货 REST 基址解析：显式配置 > rest_base_url（非合约域时）> 按 testnet 推断。
     /// 现货签名端点（/api/v3）必须与合约基址（/fapi）分离，走本方法取值。
+    /// 优先回落 rest_base_url 是为了让代理/备用域名场景下现货与 get_balance 同主机：
+    /// 仅当 rest_base_url 本身是合约交易域（fapi/binancefuture）时才按 testnet 推断。
     pub fn spot_base_url_or_default(&self) -> &str {
         match self.spot_base_url.as_deref() {
             Some(url) => url,
-            None if self.testnet => "https://testnet.binance.vision",
-            None => "https://api.binance.com",
+            None if self.rest_base_url.contains("fapi")
+                || self.rest_base_url.contains("binancefuture") =>
+            {
+                if self.testnet {
+                    "https://testnet.binance.vision"
+                } else {
+                    "https://api.binance.com"
+                }
+            }
+            None => &self.rest_base_url,
         }
     }
 }

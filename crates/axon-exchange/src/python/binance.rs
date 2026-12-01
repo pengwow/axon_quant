@@ -40,7 +40,7 @@
 //!   `set_position_mode` / `get_funding_rate` / `get_account_info` /
 //!   `get_open_interest` / `get_long_short_ratio`
 //! - `fetch_my_trades` / `get_open_orders` / `fetch_order_history` /
-//!   `cancel_exchange_order` / `get_income` / `get_spot_balance`
+//!   `cancel_exchange_order` / `get_income` / `get_spot_balance` / `get_futures_balance`
 //!
 //! 行情订阅的 `market_data_rx` 流式接口 Stage 5 不暴露(Python 端
 //! 同步消费会 block event loop),`get_depth` / `get_ticker` 走内部
@@ -573,6 +573,22 @@ impl PyBinanceAdapter {
         let balances = py.detach(|| {
             self.rt
                 .block_on(async { self.inner.get_spot_balance().await })
+                .map_err(to_py_err)
+        })?;
+        let d = PyDict::new(py);
+        for (currency, bal) in &balances {
+            d.set_item(currency, balance_to_dict(py, bal)?)?;
+        }
+        Ok(d)
+    }
+
+    /// 查询合约账户余额(固定打 /fapi/v2/balance 合约域)。
+    ///
+    /// 返回 `dict[currency, dict]`,与 `get_balance` 同构;现货请走 get_spot_balance。
+    fn get_futures_balance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let balances = py.detach(|| {
+            self.rt
+                .block_on(async { self.inner.get_futures_balance().await })
                 .map_err(to_py_err)
         })?;
         let d = PyDict::new(py);

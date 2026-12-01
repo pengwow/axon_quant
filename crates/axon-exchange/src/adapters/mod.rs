@@ -325,7 +325,9 @@ fn parse_one_position(d: &serde_json::Value) -> Option<Position> {
     let mark_price = dec_or_none(&["markPrice", "markPx"]);
     let liquidation_price = dec_or_none(&["liquidationPrice", "liqPx"]);
     let break_even_price = dec_or_none(&["breakEvenPrice"]); // OKX 无对应字段
-    let initial_margin = dec_or_none(&["initialMargin", "margin"]); // OKX: margin
+    // OKX 初始保证金原生字段是 imr；margin 是保证金余额（逐仓下含已结算调整），
+    // 口径偏大，不能做 initial_margin 的回退
+    let initial_margin = dec_or_none(&["initialMargin", "imr"]);
 
     Some(Position {
         symbol: Symbol::new(inst_id),
