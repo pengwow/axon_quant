@@ -1054,8 +1054,19 @@ impl PyKernel {
             kernel.set_progress_cb(progress_cb);
         }
 
-        let result = kernel.run_history(frames).map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!("Kernel 回测失败: {e}"))
+        // run_history 主回路 —— 释放 GIL：
+        // frames/kernel/进度回调均已在此前物化为 Rust 侧所有权对象；
+        // 临界区内的策略 Python 回调（RL predict 等）由 attach 语义重拿 GIL
+        // （PyRatioBackend::infer / progress_cb 内部已如此），free-threaded
+        // 下在 critical section 上排队，无死锁风险。
+        // 同一 PyKernel 实例并发 run：#[pymethods] 的 &mut self borrow 已由
+        // pyo3 在绑定层串行化（BorrowMut 互斥），多线程底层 Kernel 需各自实例。
+        // 闭包 move kernel/frames：两者此后不再被本方法使用（fatal 收口与
+        // last_result 写入只依赖 result/strategies/rl_count）。
+        let result = py.detach(move || -> PyResult<_> {
+            kernel.run_history(frames).map_err(|e| {
+                pyo3::exceptions::PyRuntimeError::new_err(format!("Kernel 回测失败: {e}"))
+            })
         })?;
 
         // 策略致命错误收口：BarContextSim 在逐 bar 阶段把契约性失败（如
