@@ -6,15 +6,13 @@ authors = [{ name = "pengwow", email = "pengwow@hotmail.com" }]
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 readme = "README.md"
-# 原: requires-python = ">=3.13,<3.15"
 requires-python = ">=3.15,<3.16"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Financial and Insurance Industry",
     "Programming Language :: Python :: 3",
-    # 原: "Programming Language :: Python :: 3.14",
-"Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Rust",
     "Topic :: Office/Business :: Financial",
     "Topic :: Office/Business :: Financial :: Investment",
@@ -84,7 +82,6 @@ features = ["python"]
 cache-keys = [{ file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "crates/**/*.rs" }]
 
 [tool.ruff]
-# 原: target-version = "py314"
 target-version = "py315"
 line-length = 100
 

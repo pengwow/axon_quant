@@ -5,6 +5,8 @@
 ORT_DYLIB_PATH 探测也被推迟到 _native 真实加载前（PEP 302 finder 钩子）。
 """
 
+import importlib as _importlib
+import os as _os
 import sys as _sys
 import types as _types
 
@@ -20,8 +22,6 @@ def _probe_ort_dylib() -> None:
     逻辑逐行来自 0.26.x 的 import 期 eager 块（capi/ 子目录 + 平台判断），
     仅执行时机推迟到 _native.so 真实加载前；探测失败静默（默认 ort 行为）。
     """
-    import os as _os
-
     if "ORT_DYLIB_PATH" in _os.environ:
         return
     try:
@@ -75,8 +75,6 @@ class _NativeProxy(_types.ModuleType):
         self.__dict__["_attr_path"] = attr_path
 
     def __getattr__(self, attr: str):
-        import importlib as _importlib
-
         obj = _importlib.import_module("axon_quant._native")
         for part in self.__dict__["_attr_path"]:
             obj = getattr(obj, part)
@@ -85,8 +83,6 @@ class _NativeProxy(_types.ModuleType):
         return getattr(obj, attr)
 
     def __dir__(self):
-        import importlib as _importlib
-
         obj = _importlib.import_module("axon_quant._native")
         for part in self.__dict__["_attr_path"]:
             obj = getattr(obj, part)
