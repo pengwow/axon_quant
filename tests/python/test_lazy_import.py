@@ -86,6 +86,22 @@ def test_native_export_surface_covered():
     assert not missing, f"_native 新增导出未在顶层可达: {missing}"
 
 
+def test_no_lazy_binding_resolves_to_none():
+    """清单防错列守护：lazy from 源模块缺符号时静默绑 None 而非抛错。
+
+    背景：0.27.0 清单曾把 AxonError 同时列进 .exchange / .inference 块，
+    而 native 子模块并不持有该符号，物化后顶层 AxonError 被覆盖为 None。
+    hasattr 探测（test_native_export_surface_covered）对 None 绑定返回 True
+    而漏检 —— 必须强制物化全部 __all__ 后显式断言无 None。
+    """
+    import axon_quant
+
+    for name in axon_quant.__all__:
+        assert getattr(axon_quant, name) is not None, (
+            f"{name} 物化为 None：lazy from 清单错列（源子模块不持有该符号）"
+        )
+
+
 def test_version_lazy():
     code = "import axon_quant; assert axon_quant.__version__"
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)

@@ -212,7 +212,9 @@ lazy from .defi import (
     local_signer,
 )
 lazy from .exchange import (
-    AxonError,
+    # 注：此处不列 AxonError——native exchange 子模块不持有该符号（只有
+    # ExchangeError），0.27.0 清单搬运时误列，PEP 810 物化会把顶层 AxonError
+    # 静默覆盖为 None（lazy from 缺符号不抛错）；真正持有源是 .data 块。
     BinanceAdapter,
     ExchangeConfig,
     ExchangeError,
@@ -228,7 +230,8 @@ lazy from .exchange import (
 lazy from .inference import (
     Action,
     ActionType,
-    AxonError,
+    # 同 exchange 块：native inference 子模块不持有 AxonError（只有 InferenceError），
+    # 不得列进 lazy 清单，否则物化后顶层 AxonError 被覆盖为 None。
     BatchConfig,
     BatchInferencePipeline,
     Device,
