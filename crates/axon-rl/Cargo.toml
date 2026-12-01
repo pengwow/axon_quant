@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 authors.workspace = true
 description = "AXON 强化学习环境：观测/动作/奖励/交易环境/Gymnasium 兼容接口（Phase 1B 阶段填充）"

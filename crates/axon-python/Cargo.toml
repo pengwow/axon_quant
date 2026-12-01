@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 authors.workspace = true
 description = "AXON Python 统一入口：封装 axon-rl、axon-backtest 等 crate 的 Python 绑定"

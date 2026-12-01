@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 authors.workspace = true
 description = "统一交易内核：回测 / paper / live 共用唯一主回路（事件调度 + Host 决策 + ExecutionSink）"

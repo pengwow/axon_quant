@@ -18,7 +18,7 @@ jobs:
     name: axon-data benchmark
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo
@@ -30,7 +30,7 @@ jobs:
         # 全新解析会失败;锁文件中的 yanked 版本仍可正常下载。
         run: cargo bench -p axon-data --features csv-source --bench axon_data_bench --locked -- --quick
       - name: Upload benchmark report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: criterion-report
           path: target/criterion/

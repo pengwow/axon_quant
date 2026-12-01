@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 authors.workspace = true
 description = "AXON Phase 2 集成测试：跨 crate 端到端流程验证（HPO + Walk-forward + Tracker + Registry + Distributed）"

@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 authors.workspace = true
 description = "AXON 超参数优化：Optuna 集成 + 搜索空间 + 剪枝 + 多目标 + Pareto 前沿（Phase 2 P0 阶段填充）"

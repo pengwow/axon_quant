@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 authors.workspace = true
 description = "AXON 模型注册表：版本管理 + 阶段生命周期 + 多后端存储 + 元数据签名（Phase 2 P4 阶段填充）"
