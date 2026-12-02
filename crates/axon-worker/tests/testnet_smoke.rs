@@ -53,7 +53,9 @@ use axon_core::types::{Instrument, Price, Quantity, SpotInstrument, Symbol};
 use axon_core::{Event, OrderAction};
 // 内核 OrderSpec（OrderIntent 载荷）与四域契约 OrderSpec 同名异型，后者取别名区分
 use axon_exchange::ability::ExchangeSession;
-use axon_exchange::ability::types::{ExchangeEvent, OrderRef, OrderSpec as AbilityOrderSpec};
+use axon_exchange::ability::types::{
+    AmendOrder, ExchangeEvent, OrderRef, OrderSpec as AbilityOrderSpec,
+};
 use axon_exchange::session::binance::BinanceSession;
 use axon_exchange::types::{
     ExchangeConfig, ExchangeId, OrderId as AdapterOrderId, OrderStatus as AdapterOrderStatus,
@@ -910,7 +912,11 @@ fn tail6(id: &str) -> &str {
 //  17) 流水窗口内必有 COMMISSION                income_ledger（过桥通道）
 //  18) WS 订单事件：LIMIT 挂单 → OrderUpdate 回报 → 撤单（计划 Task 1.3 步骤 19）
 //  19) WS 余额事件：市价成交 → ExchangeEvent::Balance（计划 Task 1.3 步骤 20）
-//  20) 收尾清理 + 断连                           disconnect
+//  20) 原位改单：LIMIT 挂单 → amend 改价 → 同 cid 保持 NEW 且交易所侧 price 更新
+//                                              （计划 Task 2.4 步骤 21）
+//  21) 批量撤：连挂 3 单 → cancel_batch 逐单 CANCELED（计划 Task 2.4 步骤 22）
+//  22) 精确查单：cancel_all 后 fetch_order → CANCELED（计划 Task 2.4 步骤 23）
+//  23) 收尾清理 + 断连                           disconnect
 //
 // 每步记录结果与耗时，全部完成后打报告；失败步数 > 0 则 panic。
 // 凭证仅从 BINANCE_API_KEY / BINANCE_API_SECRET 环境变量读，代码与输出不出现明文。
@@ -925,6 +931,12 @@ struct E2eReport {
     ws_order_evt: bool,
     /// 步骤 19：市价成交后收到账户流余额事件（ExchangeEvent::Balance）
     ws_balance_evt: bool,
+    /// 步骤 20：原位改单（同一 cid 保持 NEW，交易所侧 price 已更新）
+    amend_ok: bool,
+    /// 步骤 21：批量撤单（连挂 3 单逐单 CANCELED）
+    batch_cancel_ok: bool,
+    /// 步骤 22：cancel_all 后用 fetch_order 精确查单 → CANCELED
+    fetch_order_ok: bool,
 }
 
 impl E2eReport {
@@ -950,6 +962,10 @@ impl E2eReport {
         println!(
             "----------- 用户事件流：ws_order_evt={} / ws_balance_evt={} -----------",
             self.ws_order_evt, self.ws_balance_evt
+        );
+        println!(
+            "----------- 改单/批撤/查单：amend_ok={} / batch_cancel_ok={} / fetch_order_ok={} -----------",
+            self.amend_ok, self.batch_cancel_ok, self.fetch_order_ok
         );
         println!(
             "----------- 共 {} 步：PASS {} / FAIL {} -----------",
@@ -1029,6 +1045,9 @@ fn testnet_e2e_signed_chain() {
         entries: Vec::new(),
         ws_order_evt: false,
         ws_balance_evt: false,
+        amend_ok: false,
+        batch_cancel_ok: false,
+        fetch_order_ok: false,
     };
 
     // ── 1) connect：REST ping + 双 WS 建立，带重试（链路稳定性） ────
@@ -1667,7 +1686,257 @@ fn testnet_e2e_signed_chain() {
     });
     report.ws_balance_evt = balance_event.is_some();
 
-    // ── 20) 收尾：清残留 + 断连（无论前面成败都执行，保证不留仓位/挂单） ────
+    // ── 20) 原位改单（计划 Task 2.4 步骤 21）：LIMIT 挂单 → amend 改价 ────
+    // 期货 Modify Order 是原位修改：订单保持同一 client/venue id，改后重新入
+    // 撮合队列（没有 cancelReplace / 新 cid）。改价只下移一个 tick（PRICE_DP=0.1），
+    // 仍在标记价 97% 附近，远离盘口不成交。
+    // 断言：回执 cid 与原 cid 一致 + 同一 cid 查到 NEW 且交易所侧 price 已变更。
+    let amended_cid = e2e_step!(report, "原位改单", {
+        // 原 cid 与改价目标定义在 async 块外：block_on 之后的同步轮询
+        // （状态收敛 + raw 查价）也要用它们
+        let orig_cid = AdapterOrderId::new();
+        let amended_price = (limit_price - Decimal::new(1, PRICE_DP)).round_dp(PRICE_DP);
+        runtime.block_on(async {
+            session
+                .execution()
+                .submit_order(AbilityOrderSpec {
+                    client_order_id: orig_cid,
+                    symbol: ExchangeSymbol::new(SYMBOL),
+                    side: ExchangeSide::Buy,
+                    order_type: AdapterOrderType::Limit,
+                    price: Some(limit_price),
+                    quantity: limit_qty,
+                    time_in_force: Some(AdapterTif::Gtc),
+                    reduce_only: false,
+                    post_only: false,
+                    stop_price: None,
+                    callback_rate: None,
+                    working_type: None,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            // 改单打在「尚未在簿上可见」的订单上会直接 -2013：改单前先轮询
+            // 确认原单已到 NEW（fetch 短暂 -2013 视为未就绪继续等）
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let check = session
+                    .execution()
+                    .fetch_order(OrderRef::by_client(ExchangeSymbol::new(SYMBOL), orig_cid))
+                    .await;
+                match check {
+                    Ok(order) if matches!(&order.status, AdapterOrderStatus::Acknowledged) => break,
+                    Ok(order) => {
+                        if Instant::now() >= deadline {
+                            return Err(format!("原单 5s 内未到 NEW：{:?}", order.status));
+                        }
+                    }
+                    Err(err) => {
+                        if Instant::now() >= deadline {
+                            return Err(format!("原单 5s 内不可查：{err}"));
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let ack = session
+                .execution()
+                .amend_order(AmendOrder {
+                    locate: OrderRef::by_client(ExchangeSymbol::new(SYMBOL), orig_cid),
+                    side: ExchangeSide::Buy,
+                    order_type: AdapterOrderType::Limit,
+                    quantity: limit_qty,
+                    price: Some(amended_price),
+                    time_in_force: Some(AdapterTif::Gtc),
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(ack.client_order_id)
+        })
+        .and_then(|ack_cid| {
+            // 原位语义：回执必须回流同一个 client order id
+            if ack_cid != orig_cid {
+                return Err(format!(
+                    "改单回执 cid…{} 与原 cid…{} 不一致（期货改单应为原位修改）",
+                    tail6(&ack_cid.to_string()),
+                    tail6(&orig_cid.to_string())
+                ));
+            }
+            // 改单终态在 testnet 有亚秒级延迟：同步轮询同一 cid 的状态与交易所侧
+            // 价格（OrderUpdate 不带价格字段，price 用 raw 查单核对）；
+            // 查单短暂 -2013 不中断轮询，到截止仍不收敛才判失败
+            let deadline = Instant::now() + STREAM_TIMEOUT;
+            loop {
+                let status = runtime.block_on(async {
+                    session
+                        .execution()
+                        .fetch_order(OrderRef::by_client(ExchangeSymbol::new(SYMBOL), orig_cid))
+                        .await
+                });
+                let raw = signed_get(
+                    &runtime,
+                    &e2e_config,
+                    "/fapi/v1/order",
+                    &format!("symbol={SYMBOL}&origClientOrderId={orig_cid}"),
+                );
+                let venue_price = raw
+                    .get("price")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<Decimal>().ok());
+                let still_new = matches!(
+                    status.as_ref().map(|order| &order.status),
+                    Ok(AdapterOrderStatus::Acknowledged)
+                );
+                if still_new && venue_price == Some(amended_price) {
+                    println!(
+                        "[e2e]   cid…{} 原位改价 {}（仍 NEW，交易所侧 price 已更新）",
+                        tail6(&orig_cid.to_string()),
+                        amended_price
+                    );
+                    return Ok(orig_cid);
+                }
+                if Instant::now() >= deadline {
+                    let described = match &status {
+                        Ok(order) => format!("{:?}", order.status),
+                        Err(err) => format!("查单错误 {err}"),
+                    };
+                    return Err(format!(
+                        "10s 内原位改单未收敛：状态 {described}，交易所侧 price {venue_price:?}（期望 {amended_price}）"
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        })
+    });
+    report.amend_ok = amended_cid.is_some();
+
+    // ── 21) 批量撤（计划 Task 2.4 步骤 22）：连挂 3 单 → cancel_batch ────
+    // 逐单核对 CancelReport：ok 且撤后状态 CANCELED。回执未带状态时用
+    // fetch_order 精确查单兜底确认（不降级为 skip）；失败单打印交易所原文。
+    let batch_cids = e2e_step!(report, "批量撤单", {
+        runtime.block_on(async {
+            let mut cids = Vec::new();
+            for _ in 0..3 {
+                let cid = AdapterOrderId::new();
+                session
+                    .execution()
+                    .submit_order(AbilityOrderSpec {
+                        client_order_id: cid,
+                        symbol: ExchangeSymbol::new(SYMBOL),
+                        side: ExchangeSide::Buy,
+                        order_type: AdapterOrderType::Limit,
+                        price: Some(limit_price),
+                        quantity: limit_qty,
+                        time_in_force: Some(AdapterTif::Gtc),
+                        reduce_only: false,
+                        post_only: false,
+                        stop_price: None,
+                        callback_rate: None,
+                        working_type: None,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                cids.push(cid);
+            }
+            let locates: Vec<OrderRef> = cids
+                .iter()
+                .map(|cid| OrderRef::by_client(ExchangeSymbol::new(SYMBOL), *cid))
+                .collect();
+            let reports = session
+                .execution()
+                .cancel_batch(locates)
+                .await
+                .map_err(|e| e.to_string())?;
+            if reports.len() != cids.len() {
+                return Err(format!(
+                    "批撤回执数 {} 与下单数 {} 不一致",
+                    reports.len(),
+                    cids.len()
+                ));
+            }
+            // 逐单核对，收集全部问题后一次性报告（不因首单失败丢掉其余单证据）
+            let mut problems = Vec::new();
+            for (cid, cancel_report) in cids.iter().zip(reports.iter()) {
+                let cid_text = cid.to_string();
+                let tag = tail6(&cid_text);
+                if !cancel_report.ok {
+                    problems.push(format!(
+                        "cid…{tag} 撤单失败: {}",
+                        cancel_report.error.as_deref().unwrap_or("无错误原文")
+                    ));
+                    continue;
+                }
+                // 回执状态可能缺失：缺失时走精确查单确认终态
+                let canceled = match cancel_report.status.as_ref() {
+                    Some(AdapterOrderStatus::Cancelled { .. }) => true,
+                    _ => {
+                        let detail = session
+                            .execution()
+                            .fetch_order(OrderRef::by_client(ExchangeSymbol::new(SYMBOL), *cid))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        matches!(&detail.status, AdapterOrderStatus::Cancelled { .. })
+                    }
+                };
+                if canceled {
+                    println!(
+                        "[e2e]   cid…{tag} → CANCELED（回执状态 {:?}）",
+                        cancel_report.status
+                    );
+                } else {
+                    problems.push(format!(
+                        "cid…{tag} 状态 {:?}，期望 CANCELED",
+                        cancel_report.status
+                    ));
+                }
+            }
+            if !problems.is_empty() {
+                return Err(problems.join("; "));
+            }
+            Ok(cids)
+        })
+    })
+    .unwrap_or_default();
+    report.batch_cancel_ok = batch_cids.len() == 3;
+
+    // ── 22) 精确查单（计划 Task 2.4 步骤 23）：cancel_all 后 fetch_order ────
+    // 步骤 20 改单后的订单仍挂在簿上（原位改单不换 cid），用 cancel_all 全撤后
+    // 按该 cid 精确查单；步骤 20 失败时退回步骤 21 的首单 cid（该单已被批撤，
+    // 状态同为 CANCELED）。
+    let probe_cid = amended_cid.or_else(|| batch_cids.first().copied());
+    let fetch_step = e2e_step!(report, "精确查单", {
+        match probe_cid {
+            Some(cid) => runtime.block_on(async {
+                let canceled_count = session
+                    .execution()
+                    .cancel_all(SYMBOL)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                println!("[e2e]   cancel_all 撤销 {canceled_count} 张挂单");
+                let detail = session
+                    .execution()
+                    .fetch_order(OrderRef::by_client(ExchangeSymbol::new(SYMBOL), cid))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !matches!(&detail.status, AdapterOrderStatus::Cancelled { .. }) {
+                    return Err(format!(
+                        "fetch_order cid…{} 状态 {:?}，期望 CANCELED",
+                        tail6(&cid.to_string()),
+                        detail.status
+                    ));
+                }
+                println!(
+                    "[e2e]   fetch_order cid…{} → CANCELED（orderId={}）",
+                    tail6(&cid.to_string()),
+                    detail.order_id
+                );
+                Ok(())
+            }),
+            None => Err("前置改单/批撤均失败，精确查单缺少可查 cid".into()),
+        }
+    });
+    report.fetch_order_ok = fetch_step.is_some();
+
+    // ── 23) 收尾：清残留 + 断连（无论前面成败都执行，保证不留仓位/挂单） ────
     e2e_step!(report, "收尾清理", {
         cancel_stale_open_orders(&runtime, &e2e_config);
         if position_amount(&runtime, &e2e_config) != Decimal::ZERO {
