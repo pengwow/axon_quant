@@ -1,0 +1,208 @@
+//! 能力域契约类型：全部交易所中立，禁止品牌命名/品牌字段。
+//! 时间统一 i64 毫秒（UTC epoch，见计划 §0.5）。
+
+use crate::types::{
+    AccountInfo, OrderId, OrderStatus, OrderType, OrderUpdate, Position, Side, Symbol, TimeInForce,
+};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+pub type Result<T> = std::result::Result<T, crate::error::ExchangeError>;
+
+/// 交易所原生订单号（字符串透传，不做数值化假设）
+pub type VenueOrderId = String;
+
+/// 客户端订单号：沿用内部 UUID 型 OrderId，提交时上送
+pub type ClientOrderId = OrderId;
+
+/// 市场类别（能力披露用）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MarketKind {
+    Spot,
+    /// USDT 本位（Binance USDⓈ-M 一类）
+    LinearPerp,
+}
+
+/// 下单意图（提交前的本地事实源；不携带交易所侧回执字段）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderSpec {
+    pub client_order_id: ClientOrderId,
+    pub symbol: Symbol,
+    pub side: Side,
+    pub order_type: OrderType,
+    pub quantity: Decimal,
+    pub price: Option<Decimal>,
+    pub time_in_force: Option<TimeInForce>,
+    /// 只减仓
+    pub reduce_only: bool,
+    /// 只做 maker（Binance GTX）
+    pub post_only: bool,
+}
+
+/// 撤单/查单定位：原生号与客户端号至少给一个
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderRef {
+    pub symbol: Symbol,
+    pub venue_order_id: Option<VenueOrderId>,
+    pub client_order_id: Option<ClientOrderId>,
+}
+
+impl OrderRef {
+    pub fn by_client(symbol: Symbol, id: ClientOrderId) -> Self {
+        Self {
+            symbol,
+            venue_order_id: None,
+            client_order_id: Some(id),
+        }
+    }
+    pub fn by_venue(symbol: Symbol, venue_id: VenueOrderId) -> Self {
+        Self {
+            symbol,
+            venue_order_id: Some(venue_id),
+            client_order_id: None,
+        }
+    }
+}
+
+/// 改单意图：取消原单并以新参数补挂（原子语义见 Execution::amend）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AmendOrder {
+    pub locate: OrderRef,
+    pub side: Side,
+    pub order_type: OrderType,
+    pub quantity: Decimal,
+    pub price: Option<Decimal>,
+    pub time_in_force: Option<TimeInForce>,
+}
+
+/// 批量撤单逐单回执
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancelReport {
+    pub locate: OrderRef,
+    pub ok: bool,
+    /// ok=false 时的失败原因（交易所 code+message 原文）
+    pub error: Option<String>,
+    /// ok=true 时尽量带回撤后状态（可能未知）
+    pub status: Option<OrderStatus>,
+}
+
+/// 持仓增量事件原因（源自交易所推送 reason 字段的中立化）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PositionEventReason {
+    Order,
+    Funding,
+    Transfer,
+    Liquidation,
+    Other,
+}
+
+/// 持仓增量事件（一对一镜像交易所回报，不做本地合成）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PositionUpdate {
+    pub symbol: Symbol,
+    pub side: Side,
+    pub quantity: Decimal,
+    pub unrealized_pnl: Decimal,
+    pub mark_price: Option<Decimal>,
+    pub liquidation_price: Option<Decimal>,
+    pub break_even_price: Option<Decimal>,
+    pub reason: PositionEventReason,
+    pub timestamp_ms: i64,
+}
+
+/// 余额增量事件（钱包变动推送）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BalanceUpdate {
+    pub asset: String,
+    /// 事件后的钱包余额
+    pub wallet: Decimal,
+    /// 本次变动量（正入负出）
+    pub change: Decimal,
+    pub timestamp_ms: i64,
+}
+
+/// 保证金不足预警
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarginCallAlert {
+    pub positions: Vec<Position>,
+    pub timestamp_ms: i64,
+}
+
+/// 账户总览。M0 沿用 AccountInfo 字段面；M4 升级为三源合一富集结构
+/// （此时本 alias 替换为实体 struct，调用点不动）。
+pub type AccountView = AccountInfo;
+
+/// 交易对合约规则（tickSize/stepSize/minNotional 的中立表达）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstrumentRules {
+    pub symbol: Symbol,
+    pub price_step: Decimal,
+    pub qty_step: Decimal,
+    pub min_qty: Option<Decimal>,
+    pub min_notional: Option<Decimal>,
+    pub max_leverage: Option<u32>,
+}
+
+/// 统一事件流载荷（event 单出队口的元素）。
+/// 只编列 M0~M5 实际会产生的事件；新增变体向后兼容（serde tag 区分）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ExchangeEvent {
+    /// 订单生命周期变更（终态/中间态，含交易所侧订单号）
+    Order(OrderUpdate),
+    /// 持仓增量
+    Position(PositionUpdate),
+    /// 余额增量
+    Balance(BalanceUpdate),
+    /// 保证金预警
+    MarginCall(MarginCallAlert),
+    /// 用户数据流重连完成，推送序重置——订阅方必须立刻做 REST 快照对账
+    SessionRebuilt { timestamp_ms: i64 },
+    /// 订单簿增量断链（U/u/pu 校验失败），需退回 REST 快照重建
+    DepthDepleted { symbol: Symbol, reason: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_ref_helpers_set_exactly_one_id() {
+        let c = OrderRef::by_client(Symbol::new("BTCUSDT"), OrderId::new());
+        assert!(c.client_order_id.is_some() && c.venue_order_id.is_none());
+        let v = OrderRef::by_venue(Symbol::new("BTCUSDT"), "123".into());
+        assert!(v.venue_order_id.is_some() && v.client_order_id.is_none());
+    }
+
+    #[test]
+    fn exchange_event_roundtrips_with_tag() {
+        let e = ExchangeEvent::SessionRebuilt {
+            timestamp_ms: 1_700_000_000_000,
+        };
+        let s = serde_json::to_string(&e).unwrap();
+        assert!(s.contains(r#""type":"session_rebuilt""#));
+        let back: ExchangeEvent = serde_json::from_str(&s).unwrap();
+        assert!(matches!(
+            back,
+            ExchangeEvent::SessionRebuilt {
+                timestamp_ms: 1_700_000_000_000
+            }
+        ));
+    }
+
+    #[test]
+    fn order_spec_serializes_decimal_as_string_friendly() {
+        let spec = OrderSpec {
+            client_order_id: OrderId::new(),
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            quantity: Decimal::from_str_exact("0.01").unwrap(),
+            price: Some(Decimal::from_str_exact("50000").unwrap()),
+            time_in_force: Some(TimeInForce::Gtc),
+            reduce_only: false,
+            post_only: false,
+        };
+        assert!(serde_json::to_string(&spec).is_ok());
+    }
+}

@@ -60,6 +60,7 @@
 //! | 行情接收 | < 5ms |
 //! | 重连恢复 | < 5s |
 
+pub mod ability;
 pub mod adapters;
 pub mod error;
 pub mod lifecycle;
