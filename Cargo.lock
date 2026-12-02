@@ -1334,6 +1334,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-book"
+version = "0.28.0"
+dependencies = [
+ "rust_decimal",
+ "serde",
+]
+
+[[package]]
 name = "axon-cli"
 version = "0.28.0"
 dependencies = [
