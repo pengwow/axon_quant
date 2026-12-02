@@ -44,18 +44,19 @@
 //! 不按保证金 / 名义价值放宽。若仍有差，把 `totalWalletBalance` /
 //! `totalUnrealizedProfit` / `availableBalance` 与 OMS cash 一起打印出来。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use axon_core::market::Side as CoreSide;
 use axon_core::types::{Instrument, Price, Quantity, SpotInstrument, Symbol};
 use axon_core::{Event, OrderAction};
-use axon_exchange::ExchangeAdapter;
-use axon_exchange::adapters::binance::BinanceAdapter;
+// 内核 OrderSpec（OrderIntent 载荷）与四域契约 OrderSpec 同名异型，后者取别名区分
+use axon_exchange::ability::ExchangeSession;
+use axon_exchange::ability::types::{OrderRef, OrderSpec as AbilityOrderSpec};
 use axon_exchange::session::binance::BinanceSession;
 use axon_exchange::types::{
-    ExchangeConfig, ExchangeId, Order as AdapterOrder, OrderId as AdapterOrderId,
+    ExchangeConfig, ExchangeId, OrderId as AdapterOrderId, OrderStatus as AdapterOrderStatus,
     OrderType as AdapterOrderType, RateLimitConfig, ReconnectConfig, Side as ExchangeSide,
     Symbol as ExchangeSymbol, Ticker, TimeInForce as AdapterTif,
 };
@@ -853,15 +854,17 @@ fn venue_snapshot(
     }
     // 交易所侧成交：REST /fapi/v1/userTrades，与 user stream 互为独立数据源。
     // trade_id 是 adapter 归一号（binfut:{symbol}:{id}），与 WS 回报同源，
-    // 独立 adapter 实例即可查询（签名端点不依赖 connect）。
-    let trade_adapter = BinanceAdapter::new(config.clone());
+    // 独立 session 实例即可查询（签名端点不依赖 connect）。
+    let trade_session = runtime
+        .block_on(BinanceSession::new(config.clone()))
+        .expect("构建 BinanceSession 失败");
     let venue_fills = runtime
-        .block_on(trade_adapter.fetch_my_trades(
-            &ExchangeSymbol::new(SYMBOL),
-            Some(fills_since_ms),
-            1000,
-        ))
-        .expect("fetch_my_trades 不应失败");
+        .block_on(
+            trade_session
+                .execution()
+                .my_trades(SYMBOL, Some(fills_since_ms), None, 1000),
+        )
+        .expect("my_trades 不应失败");
     let fill_ids: BTreeSet<String> = venue_fills.iter().map(|t| t.trade_id.clone()).collect();
     println!(
         "[smoke] userTrades（窗口内）{} 笔：{fill_ids:?}",
@@ -884,28 +887,28 @@ fn tail6(id: &str) -> &str {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// E2E：adapter 签名链路端到端（绕过 Gateway/LiveSink 编排，直驱 adapter）
+// E2E：Session 签名链路端到端（绕过 Gateway/LiveSink 编排，直驱 BinanceSession）
 //
-// 冒烟主测试覆盖「网关 + 内核 + 对账」编排链路；本测试针对 adapter 的全部
+// 冒烟主测试覆盖「网关 + 内核 + 对账」编排链路；本测试针对 session 的全部
 // 签名方法（本次变更面），逐个发真实 testnet 请求并断言字段契约：
 //
-//   1) connect（带重试，验证链路稳定性）         ExchangeAdapter::connect
-//   2) 合约余额 USDT available > 0              get_futures_balance
-//   3) 现货域拒绝合约 key（-2015 业务错误）      get_spot_balance（默认现货域）
-//   4) 订单历史可查                             fetch_order_history
-//   5) 资金流水可查                             get_income
+//   1) connect（带重试，验证链路稳定性）         ExchangeSession::connect
+//   2) 合约余额 USDT available > 0              account().futures_balances
+//   3) 现货域拒绝合约 key（-2015 业务错误）      account().spot_balances
+//   4) 订单历史可查                             execution().order_history
+//   5) 资金流水可查                             income_ledger（过桥通道）
 //   6) 前置清理（撤遗留单/单向持仓/平遗留仓）    raw REST
-//   7) 限价开仓（97% 标记价 LIMIT 买）           send_order
-//   8) 挂单查询 7 项字段逐项断言                 get_open_orders
-//   9) 负向：撤单双 id 缺省 → 本地拒绝（不发网）  cancel_exchange_order
-//  10) 负向：撤未知单 → 交易所 -2011 传播        cancel_exchange_order
-//  11) 撤单后 openOrders 消失 + CANCELED         cancel_exchange_order
-//  12) 市价开仓 FILLED                          send_order(MARKET)
-//  13) 持仓查询 side/qty 与成交量一致            get_positions（异常时 raw 交叉）
-//  14) 成交明细 trade_id 归一前缀                fetch_my_trades
-//  15) 市价平仓 FILLED 且数量对齐                send_order(MARKET SELL)
-//  16) 持仓归零（adapter + raw 双侧）            get_positions
-//  17) 流水窗口内必有 COMMISSION                get_income
+//   7) 限价开仓（97% 标记价 LIMIT 买）           execution().submit_order
+//   8) 挂单查询字段逐项断言                     execution().open_orders
+//   9) 负向：撤单双 id 缺省 → 本地拒绝（不发网）  execution().cancel_order
+//  10) 负向：撤未知单 → 交易所 -2011 传播        execution().cancel_order
+//  11) 撤单后 openOrders 消失 + CANCELED         execution().cancel_order
+//  12) 市价开仓 FILLED                          submit_order(MARKET)
+//  13) 持仓查询 side/qty 与成交量一致            account().positions
+//  14) 成交明细 trade_id 归一前缀                execution().my_trades
+//  15) 市价平仓 FILLED 且数量对齐                submit_order(MARKET SELL)
+//  16) 持仓归零（session + raw 双侧）            account().positions
+//  17) 流水窗口内必有 COMMISSION                income_ledger（过桥通道）
 //  18) 收尾清理 + 断连                           disconnect
 //
 // 每步记录结果与耗时，全部完成后打报告；失败步数 > 0 则 panic。
@@ -998,10 +1001,15 @@ fn testnet_e2e_signed_chain() {
     // E2E 时间窗起点：成交明细 / 资金流水只看窗口内，不受历史数据干扰
     let run_start_ms = chrono::Utc::now().timestamp_millis();
 
-    let mut adapter = BinanceAdapter::new(e2e_config.clone());
-    // 行情通道的唯一消费者必须在 connect 前取走并持有：market_data_rx 是
-    // Option::take 语义（二次调用 panic），且无人消费时 4096 满队后 WS 发送失败
-    let _market_rx = adapter.market_data_rx();
+    let mut session = runtime
+        .block_on(BinanceSession::new(e2e_config.clone()))
+        .expect("构建 BinanceSession 失败");
+    // 行情通道的唯一消费者必须在 connect 前取走并持有：take_market_rx 是
+    // 单次配发语义（二次调用 panic），且无人消费时 4096 满队后 WS 发送失败
+    let _market_rx = session
+        .market_data()
+        .take_market_rx()
+        .expect("行情通道装配失败");
 
     let mut report = E2eReport {
         entries: Vec::new(),
@@ -1012,7 +1020,7 @@ fn testnet_e2e_signed_chain() {
         let mut last_err = String::new();
         let mut ok = false;
         for attempt in 1..=REST_ATTEMPTS {
-            match runtime.block_on(adapter.connect()) {
+            match runtime.block_on(session.connect()) {
                 Ok(()) => {
                     ok = true;
                     break;
@@ -1038,8 +1046,9 @@ fn testnet_e2e_signed_chain() {
     // ── 2) 合约余额（/fapi/v2/balance） ────
     e2e_step!(report, "合约余额", {
         runtime.block_on(async {
-            let mut balances = adapter
-                .get_futures_balance()
+            let mut balances = session
+                .account()
+                .futures_balances()
                 .await
                 .map_err(|e| e.to_string())?;
             let usdt = balances.remove("USDT").ok_or_else(|| {
@@ -1068,7 +1077,7 @@ fn testnet_e2e_signed_chain() {
     // 若得到网络错误 / 其他异常，才是真故障。
     e2e_step!(report, "现货余额", {
         runtime.block_on(async {
-            let result = adapter.get_spot_balance().await;
+            let result = session.account().spot_balances().await;
             match result {
                 Ok(balances) => Err(format!(
                     "合约 key 不应能通过现货域鉴权，但查到币种数 {}",
@@ -1090,8 +1099,9 @@ fn testnet_e2e_signed_chain() {
     // ── 4) 订单历史（/fapi/v1/allOrders） ────
     e2e_step!(report, "历史订单", {
         runtime.block_on(async {
-            let history = adapter
-                .fetch_order_history(SYMBOL, 20)
+            let history = session
+                .execution()
+                .order_history(SYMBOL, None, None, 20)
                 .await
                 .map_err(|e| e.to_string())?;
             println!("[e2e]   最近订单 {} 笔", history.len());
@@ -1102,8 +1112,9 @@ fn testnet_e2e_signed_chain() {
     // ── 5) 资金流水（/fapi/v1/income） ────
     e2e_step!(report, "资金流水", {
         runtime.block_on(async {
-            let incomes = adapter
-                .get_income(Some(SYMBOL), None, Some(run_start_ms - 3_600_000), None, 50)
+            // income_ledger 是过桥期专用通道（资金账本未纳入四域契约，Task 0.9 归位）
+            let incomes = session
+                .income_ledger(Some(SYMBOL), None, Some(run_start_ms - 3_600_000), None, 50)
                 .await
                 .map_err(|e| e.to_string())?;
             println!("[e2e]   近 1h 流水 {} 笔", incomes.len());
@@ -1126,32 +1137,38 @@ fn testnet_e2e_signed_chain() {
     let mark = mark_price(&runtime, &e2e_config);
     let limit_price = limit_price_below(mark);
     let limit_qty = Decimal::from_f64(SMOKE_QTY).expect("SMOKE_QTY 可转 Decimal");
+    // 下单意图用四域契约 AbilityOrderSpec（exchanges 中立）；reduce_only/post_only 保持
+    // 默认 false——过桥 order_from_spec 对 true 是显式拒绝而非静默丢弃
     let limit_accepted = e2e_step!(report, "限价开仓", {
         runtime
-            .block_on(adapter.send_order(AdapterOrder {
+            .block_on(session.execution().submit_order(AbilityOrderSpec {
                 client_order_id: AdapterOrderId::new(),
                 symbol: ExchangeSymbol::new(SYMBOL),
                 side: ExchangeSide::Buy,
                 order_type: AdapterOrderType::Limit,
                 price: Some(limit_price),
                 quantity: limit_qty,
-                time_in_force: AdapterTif::Gtc,
-                exchange: ExchangeId::Binance,
-                meta: HashMap::new(),
+                time_in_force: Some(AdapterTif::Gtc),
+                reduce_only: false,
+                post_only: false,
             }))
             .map_err(|e| e.to_string())
     });
 
-    // ── 8) 挂单查询：openOrders 7 项字段逐项断言 ────
+    // ── 8) 挂单查询：openOrders 契约字段逐项断言 ────
+    // 四域 open_orders 返回中立 OrderUpdate，不再携带 symbol/side/type/price/quantity
+    // 字段面：品种过滤由查询入参、价格/数量由步骤 7 的 OrderSpec 入参保证；在此
+    // 断言契约可表达项（NEW→Acknowledged、client 号匹配、未成交零回执）。
     let venue_limit_id = e2e_step!(report, "挂单查询", {
-        match limit_accepted.as_ref().map(|id| id.to_string()) {
+        match limit_accepted.as_ref().map(|ack| ack.client_order_id) {
             Some(cl) => runtime.block_on(async {
                 // 挂单出现在 openOrders 有亚秒级延迟，轮询等待
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let mut found = None;
                 while found.is_none() {
-                    let orders = adapter
-                        .get_open_orders(Some(SYMBOL))
+                    let orders = session
+                        .execution()
+                        .open_orders(Some(SYMBOL))
                         .await
                         .map_err(|e| e.to_string())?;
                     found = orders.iter().find(|o| o.client_order_id == cl).cloned();
@@ -1159,41 +1176,19 @@ fn testnet_e2e_signed_chain() {
                         break;
                     }
                     if Instant::now() >= deadline {
-                        return Err(format!("openOrders 5s 内未出现挂单 client=…{}", tail6(&cl)));
+                        return Err(format!(
+                            "openOrders 5s 内未出现挂单 client=…{}",
+                            tail6(&cl.to_string())
+                        ));
                     }
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
                 let order = found.expect("循环保证非空");
                 let checks = [
                     (
-                        "symbol",
-                        order.symbol == SYMBOL,
-                        format!("={}", order.symbol),
-                    ),
-                    (
                         "status",
-                        order.status == "NEW",
-                        format!("={}", order.status),
-                    ),
-                    (
-                        "side",
-                        order.side == ExchangeSide::Buy,
-                        format!("={:?}", order.side),
-                    ),
-                    (
-                        "order_type",
-                        order.order_type == "LIMIT",
-                        format!("={}", order.order_type),
-                    ),
-                    (
-                        "price",
-                        order.price == limit_price,
-                        format!("={}", order.price),
-                    ),
-                    (
-                        "quantity",
-                        order.quantity == limit_qty,
-                        format!("={}", order.quantity),
+                        matches!(order.status, AdapterOrderStatus::Acknowledged),
+                        format!("={:?}", order.status),
                     ),
                     (
                         "filled_qty",
@@ -1210,7 +1205,7 @@ fn testnet_e2e_signed_chain() {
                     return Err(format!("openOrders 字段不一致: {}", bad.join(", ")));
                 }
                 println!(
-                    "[e2e]   挂单在所（orderId={}），7 项字段全部一致",
+                    "[e2e]   挂单在所（orderId={}），status=NEW 契约字段全部一致",
                     order.order_id
                 );
                 Ok(order.order_id.clone())
@@ -1219,32 +1214,42 @@ fn testnet_e2e_signed_chain() {
         }
     });
 
-    // ── 9) 负向：cancel_exchange_order 双 id 缺省 → 本地拒绝（-1，不发网） ────
+    // ── 9) 负向：cancel_order 双 id 缺省 → 本地拒绝（不发网） ────
     e2e_step!(report, "撤单缺参拒绝", {
         let t0 = Instant::now();
-        let result = runtime.block_on(adapter.cancel_exchange_order(SYMBOL, None, None));
+        let result = runtime.block_on(session.execution().cancel_order(OrderRef {
+            symbol: ExchangeSymbol::new(SYMBOL),
+            venue_order_id: None,
+            client_order_id: None,
+        }));
         let ms = t0.elapsed().as_millis();
         match result {
-            Err(err) if err.to_string().contains("requires orderId") => {
+            Err(err)
+                if err
+                    .to_string()
+                    .contains("neither client nor venue order id") =>
+            {
                 println!("[e2e]   本地拒绝（{ms}ms，未发网）: {err}");
                 Ok(())
             }
-            Err(err) => Err(format!("错误文案不符（期望 requires orderId）: {err}")),
-            Ok(()) => Err("双 id 缺省应被本地拒绝，却返回 Ok".into()),
+            Err(err) => Err(format!("错误文案不符（期望双 id 缺省拒绝）: {err}")),
+            Ok(_) => Err("双 id 缺省应被本地拒绝，却返回 Ok".into()),
         }
     });
 
     // ── 10) 负向：撤不存在的订单 → 交易所 -2011 原样传播 ────
     e2e_step!(report, "撤未知单-2011", {
-        let result =
-            runtime.block_on(adapter.cancel_exchange_order(SYMBOL, Some("99999999999"), None));
+        let result = runtime.block_on(session.execution().cancel_order(OrderRef::by_venue(
+            ExchangeSymbol::new(SYMBOL),
+            "99999999999".into(),
+        )));
         match result {
             Err(err) if err.to_string().contains("-2011") => {
                 println!("[e2e]   交易所拒绝: {err}");
                 Ok(())
             }
             Err(err) => Err(format!("期望 -2011 Unknown order，实际: {err}")),
-            Ok(()) => Err("撤不存在的单应失败，却返回 Ok".into()),
+            Ok(_) => Err("撤不存在的单应失败，却返回 Ok".into()),
         }
     });
 
@@ -1252,15 +1257,17 @@ fn testnet_e2e_signed_chain() {
     e2e_step!(report, "撤单", {
         match venue_limit_id.clone() {
             Some(oid) => runtime.block_on(async {
-                adapter
-                    .cancel_exchange_order(SYMBOL, Some(oid.as_str()), None)
+                session
+                    .execution()
+                    .cancel_order(OrderRef::by_venue(ExchangeSymbol::new(SYMBOL), oid.clone()))
                     .await
                     .map_err(|e| e.to_string())?;
                 // 终态确认：openOrders 消失 + allOrders 里 CANCELED
                 let deadline = Instant::now() + Duration::from_secs(5);
                 loop {
-                    let orders = adapter
-                        .get_open_orders(Some(SYMBOL))
+                    let orders = session
+                        .execution()
+                        .open_orders(Some(SYMBOL))
                         .await
                         .map_err(|e| e.to_string())?;
                     if orders.iter().any(|o| o.order_id == oid) {
@@ -1270,19 +1277,20 @@ fn testnet_e2e_signed_chain() {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         continue;
                     }
-                    let history = adapter
-                        .fetch_order_history(SYMBOL, 50)
+                    let history = session
+                        .execution()
+                        .order_history(SYMBOL, None, None, 50)
                         .await
                         .map_err(|e| e.to_string())?;
                     let entry = history
                         .iter()
                         .find(|o| o.order_id == oid)
                         .ok_or_else(|| format!("allOrders 未找到订单 {oid}"))?;
-                    if entry.status == "CANCELED" {
+                    if matches!(entry.status, AdapterOrderStatus::Cancelled { .. }) {
                         println!("[e2e]   orderId={oid} 已 CANCELED，openOrders 无此单");
                         return Ok(());
                     }
-                    return Err(format!("订单状态 {}，期望 CANCELED", entry.status));
+                    return Err(format!("订单状态 {:?}，期望 CANCELED", entry.status));
                 }
             }),
             None => Err("前置挂单查询失败，撤单步骤跳过".into()),
@@ -1293,40 +1301,43 @@ fn testnet_e2e_signed_chain() {
     let market_client = AdapterOrderId::new();
     let market_filled = e2e_step!(report, "市价开仓", {
         runtime.block_on(async {
-            adapter
-                .send_order(AdapterOrder {
+            session
+                .execution()
+                .submit_order(AbilityOrderSpec {
                     client_order_id: market_client,
                     symbol: ExchangeSymbol::new(SYMBOL),
                     side: ExchangeSide::Buy,
                     order_type: AdapterOrderType::Market,
                     price: None,
                     quantity: limit_qty,
-                    time_in_force: AdapterTif::Gtc,
-                    exchange: ExchangeId::Binance,
-                    meta: HashMap::new(),
+                    time_in_force: Some(AdapterTif::Gtc),
+                    reduce_only: false,
+                    post_only: false,
                 })
                 .await
                 .map_err(|e| e.to_string())?;
             let deadline = Instant::now() + FILL_TIMEOUT;
             loop {
-                let history = adapter
-                    .fetch_order_history(SYMBOL, 20)
+                let history = session
+                    .execution()
+                    .order_history(SYMBOL, None, None, 20)
                     .await
                     .map_err(|e| e.to_string())?;
-                if let Some(order) = history
-                    .iter()
-                    .find(|o| o.client_order_id == market_client.to_string())
-                {
-                    if order.status == "FILLED" {
+                if let Some(order) = history.iter().find(|o| o.client_order_id == market_client) {
+                    // EXPIRED 在契约里与 CANCELED 同归 Cancelled（含已成交量）
+                    if let AdapterOrderStatus::Filled { filled_qty, .. } = order.status.clone() {
                         println!(
-                            "[e2e]   市价单 FILLED：executedQty={} orderId={}",
-                            order.filled_qty, order.order_id
+                            "[e2e]   市价单 FILLED：executedQty={filled_qty} orderId={}",
+                            order.order_id
                         );
-                        return Ok(order.filled_qty);
+                        return Ok(filled_qty);
                     }
-                    if matches!(order.status.as_str(), "CANCELED" | "EXPIRED" | "REJECTED") {
+                    if matches!(
+                        order.status,
+                        AdapterOrderStatus::Cancelled { .. } | AdapterOrderStatus::Rejected { .. }
+                    ) {
                         return Err(format!(
-                            "市价单异常终态 {}（filled={}）",
+                            "市价单异常终态 {:?}（filled={}）",
                             order.status, order.filled_qty
                         ));
                     }
@@ -1346,7 +1357,11 @@ fn testnet_e2e_signed_chain() {
                 // adapter 侧断言（? 只能在 async 块内用）；raw 交叉定位放在外面，
                 // position_amount 内部 block_on，不能进 runtime.block_on 嵌套
                 let adapter_out: Result<(), String> = runtime.block_on(async {
-                    let positions = adapter.get_positions().await.map_err(|e| e.to_string())?;
+                    let positions = session
+                        .account()
+                        .positions()
+                        .await
+                        .map_err(|e| e.to_string())?;
                     match positions.iter().find(|p| p.symbol.0 == SYMBOL) {
                         Some(p) if p.side == ExchangeSide::Buy && p.quantity == filled => {
                             println!(
@@ -1377,8 +1392,9 @@ fn testnet_e2e_signed_chain() {
     // ── 14) 成交明细：trade_id 均为 binfut:SYMBOL: 归一格式（与 WS 回报同源） ────
     e2e_step!(report, "成交明细", {
         runtime.block_on(async {
-            let trades = adapter
-                .fetch_my_trades(&ExchangeSymbol::new(SYMBOL), Some(run_start_ms), 200)
+            let trades = session
+                .execution()
+                .my_trades(SYMBOL, Some(run_start_ms), None, 200)
                 .await
                 .map_err(|e| e.to_string())?;
             if trades.is_empty() {
@@ -1411,45 +1427,46 @@ fn testnet_e2e_signed_chain() {
     e2e_step!(report, "市价平仓", {
         match market_filled {
             Some(filled) => runtime.block_on(async {
-                adapter
-                    .send_order(AdapterOrder {
+                session
+                    .execution()
+                    .submit_order(AbilityOrderSpec {
                         client_order_id: close_client,
                         symbol: ExchangeSymbol::new(SYMBOL),
                         side: ExchangeSide::Sell,
                         order_type: AdapterOrderType::Market,
                         price: None,
                         quantity: filled,
-                        time_in_force: AdapterTif::Gtc,
-                        exchange: ExchangeId::Binance,
-                        meta: HashMap::new(),
+                        time_in_force: Some(AdapterTif::Gtc),
+                        reduce_only: false,
+                        post_only: false,
                     })
                     .await
                     .map_err(|e| e.to_string())?;
                 let deadline = Instant::now() + FILL_TIMEOUT;
                 loop {
-                    let history = adapter
-                        .fetch_order_history(SYMBOL, 20)
+                    let history = session
+                        .execution()
+                        .order_history(SYMBOL, None, None, 20)
                         .await
                         .map_err(|e| e.to_string())?;
-                    if let Some(order) = history
-                        .iter()
-                        .find(|o| o.client_order_id == close_client.to_string())
+                    if let Some(order) = history.iter().find(|o| o.client_order_id == close_client)
                     {
-                        if order.status == "FILLED" {
-                            if order.filled_qty != filled {
-                                return Err(format!(
-                                    "平仓量 {} ≠ 开仓量 {filled}",
-                                    order.filled_qty
-                                ));
+                        if let AdapterOrderStatus::Filled { filled_qty, .. } = order.status.clone()
+                        {
+                            if filled_qty != filled {
+                                return Err(format!("平仓量 {filled_qty} ≠ 开仓量 {filled}"));
                             }
                             println!(
-                                "[e2e]   平仓单 FILLED：executedQty={}（与开仓量对齐）",
-                                order.filled_qty
+                                "[e2e]   平仓单 FILLED：executedQty={filled_qty}（与开仓量对齐）"
                             );
                             return Ok(());
                         }
-                        if matches!(order.status.as_str(), "CANCELED" | "EXPIRED" | "REJECTED") {
-                            return Err(format!("平仓单异常终态 {}", order.status));
+                        if matches!(
+                            order.status,
+                            AdapterOrderStatus::Cancelled { .. }
+                                | AdapterOrderStatus::Rejected { .. }
+                        ) {
+                            return Err(format!("平仓单异常终态 {:?}", order.status));
                         }
                     }
                     if Instant::now() >= deadline {
@@ -1462,17 +1479,17 @@ fn testnet_e2e_signed_chain() {
         }
     });
 
-    // ── 16) 持仓归零（adapter + raw 双侧） ────
+    // ── 16) 持仓归零（session + raw 双侧） ────
     e2e_step!(report, "持仓归零", {
         let raw = position_amount(&runtime, &e2e_config);
-        match runtime.block_on(adapter.get_positions()) {
+        match runtime.block_on(session.account().positions()) {
             Ok(positions) => {
                 if let Some(p) = positions.iter().find(|p| p.symbol.0 == SYMBOL) {
-                    Err(format!("平仓后 adapter 仍返回持仓 {:?}", p))
+                    Err(format!("平仓后 session 仍返回持仓 {:?}", p))
                 } else if raw != Decimal::ZERO {
                     Err(format!("raw positionRisk positionAmt={raw}，未归零"))
                 } else {
-                    println!("[e2e]   adapter 与 raw 侧持仓均为 0");
+                    println!("[e2e]   session 与 raw 侧持仓均为 0");
                     Ok(())
                 }
             }
@@ -1483,8 +1500,8 @@ fn testnet_e2e_signed_chain() {
     // ── 17) 资金流水含手续费：窗口内必有 COMMISSION ────
     e2e_step!(report, "流水含手续费", {
         runtime.block_on(async {
-            let incomes = adapter
-                .get_income(Some(SYMBOL), None, Some(run_start_ms), None, 200)
+            let incomes = session
+                .income_ledger(Some(SYMBOL), None, Some(run_start_ms), None, 200)
                 .await
                 .map_err(|e| e.to_string())?;
             let fees: Vec<String> = incomes
@@ -1513,7 +1530,7 @@ fn testnet_e2e_signed_chain() {
         if position_amount(&runtime, &e2e_config) != Decimal::ZERO {
             flatten_position(&runtime, &e2e_config);
         }
-        match runtime.block_on(adapter.disconnect()) {
+        match runtime.block_on(session.disconnect()) {
             Ok(()) => {
                 println!("[e2e]   残留单/仓为 0，连接已关闭");
                 Ok(())
