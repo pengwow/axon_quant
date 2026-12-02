@@ -332,6 +332,13 @@ impl LiveOrderGateway for ExchangeGateway {
         Ok(out)
     }
 
+    fn ingest_order_update(&mut self, update: axon_exchange::OrderUpdate) -> Option<VenueUpdate> {
+        // 统一事件口（`ExchangeEvent::Order`）的回报与 WS 回报共用同一份
+        // `last_filled`「累计→增量」转换状态：两条入口交错到达时增量基准
+        // 不漂移，簿记路径与 `poll_updates` 产出的 VenueUpdate 完全一致。
+        convert(&mut self.last_filled, update)
+    }
+
     fn disconnect(&mut self) -> Result<(), String> {
         let mut session = self.session.blocking_lock();
         self.runtime

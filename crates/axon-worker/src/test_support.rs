@@ -51,6 +51,8 @@ pub(crate) struct MockExchange {
     pub ohlcv: Vec<Bar>,
     /// 测试注入「交易所侧」消息的发送端
     message_tx: mpsc::Sender<WsMessage>,
+    /// 测试注入统一事件口（`ExchangeEvent`）的发送端克隆
+    event_tx: mpsc::Sender<ExchangeEvent>,
 }
 
 /// 测试侧对 mock 账本的操作句柄
@@ -70,6 +72,15 @@ impl MockHandle {
             .message_tx
             .try_send(message)
             .expect("mock 消息通道不应塞满");
+    }
+
+    /// 注入一条统一事件口的会话事件（账户域事件 / SessionRebuilt 等），
+    /// 与会话的 `event_sink()` 同一发送端，语义一致
+    pub(crate) fn push_event(&self, event: ExchangeEvent) {
+        self.state()
+            .event_tx
+            .try_send(event)
+            .expect("mock 事件通道不应塞满");
     }
 }
 
@@ -444,6 +455,8 @@ pub(crate) fn mock_session(
         sent_orders: Vec::new(),
         ohlcv: Vec::new(),
         message_tx,
+        // 句柄侧的注入端与会话侧 event_sink() 同源同通道
+        event_tx: event_tx.clone(),
     }));
     let session = MockSession {
         exchange: exchange_id,

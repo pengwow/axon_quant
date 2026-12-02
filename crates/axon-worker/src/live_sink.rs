@@ -240,6 +240,14 @@ pub trait LiveOrderGateway: Send {
     fn cancel(&mut self, id: &OmsOrderId) -> Result<(), String>;
     /// 非阻塞拉取交易所回报（内部可缓存；无回报时返回空）
     fn poll_updates(&mut self) -> Result<Vec<VenueUpdate>, String>;
+    /// 统一事件口（`ExchangeEvent::Order`）的订单回报并入回报流（无需轮询直通）
+    ///
+    /// 默认 `None`：重演 / mock 网关没有「累计→增量」转换状态，不该假装回报
+    /// 可信。真实网关（`ExchangeGateway`）覆写后与 `poll_updates` 共用同一份
+    /// `last_filled` 状态，形状与簿记路径完全一致。
+    fn ingest_order_update(&mut self, _update: axon_exchange::OrderUpdate) -> Option<VenueUpdate> {
+        None
+    }
     /// 关闭与交易所的连接（默认空实现；真实网关在此断开 WS / REST）
     fn disconnect(&mut self) -> Result<(), String> {
         Ok(())
@@ -409,6 +417,31 @@ impl LiveSink {
     /// 只读访问 OMS 账本（对账 / 冒烟测试用；不暴露可变句柄）
     pub fn oms(&self) -> &OrderManager {
         &self.oms
+    }
+
+    /// 直通簿记一条统一事件口的订单回报（`ExchangeEvent::Order` 路径）
+    ///
+    /// 「终态合并处」的直接消费入口：不经网关 `poll_updates` 轮询，收到即经
+    /// 「累计→增量」转换后入两段式暂存（journal 状态行 + 应用队列）。实际落盘
+    /// 与应用仍由主回路的 `take_update_states` → journal → `apply_staged` 完成，
+    /// 「已应用必然已落盘」的契约不因直通路径被破坏。网关无力转换（无累计状态
+    /// 的重演 / mock 实现）时静默丢弃。
+    pub fn ingest_order_update(&mut self, update: axon_exchange::OrderUpdate) {
+        if let Some(venue_update) = self.gateway.ingest_order_update(update) {
+            self.pending_update_states
+                .push(venue_update.to_journal_state());
+            self.pending_applies.push(venue_update);
+        }
+    }
+
+    /// 排空网关挂起的回报（会话重建对账前调用）
+    ///
+    /// 重连间隙的回报序列与事件流的时间交错不可信：丢弃挂起的增量回报，防止
+    /// 旧累计基准在重建后继续驱动增量记账。缺口不补——由全量快照对账把本地
+    /// 账拉回交易所真实口径。行情类消息仍按 `poll_updates` 语义转 fan-out
+    /// （丢回报不丢行情）。
+    pub fn drain_gateway_updates(&mut self) {
+        let _ = self.gateway.poll_updates();
     }
 
     /// 退出前收尾：撤销所有未完成订单，然后关闭交易所连接

@@ -147,6 +147,9 @@ async fn run_user_stream(
 ) {
     let mut backoff = USER_STREAM_INITIAL_BACKOFF;
     let mut attempt: u32 = 0;
+    // 是否已成功建立过流：区分「进程内首次建流」与「重连」。首次建流没有
+    // 丢失窗口，不发 SessionRebuilt；其后每次重连成功都要发（见下）。
+    let mut ever_connected = false;
     // 只反映本轮监督任务的状态，不吃上一轮 connect 留下的历史值
     *last_error.lock() = None;
 
@@ -202,6 +205,29 @@ async fn run_user_stream(
         tracing::info!("Binance 合约 user data stream 已连接");
         *last_error.lock() = None;
         ready.send_replace(true);
+        // 重连（非首次建流）成功后发 SessionRebuilt：重连期间（断流到新流建立，
+        // 含 listenKey 过期触发整体重建的窗口）可能丢事件，交易所不会重播，
+        // SessionRebuilt 是消费方的全量快照对账触发器。
+        // 顺序语义：「先刷挂起、再对账」——账户域事件（Balance/Position/MarginCall）
+        // 与 SessionRebuilt 同走 event_tx，mpsc 保序，消费方必然先收到重建前的
+        // 账户事件再收到本事件；订单回报走 tx 通道与统一事件口无顺序保证，挂起的
+        // 旧回报由消费方在对账前清空（live_driver 的 SessionRebuilt 处理第一步）。
+        // 会话侧不含 OrderLifecycleManager 实例（lifecycle.rs 属旧 adapter 桥接面，
+        // live 路径未接线，也从未有 flush/mark_pending 接口），无可 flush 的挂起态；
+        // 挂起订单在断流窗口的漏账由消费方的全量快照对账兜底。
+        let is_reconnect = ever_connected;
+        ever_connected = true;
+        if is_reconnect
+            && event_tx
+                .send(ExchangeEvent::SessionRebuilt {
+                    timestamp_ms: crate::types::now_ms(),
+                })
+                .await
+                .is_err()
+        {
+            // 消费端已销毁 = 进程在收尾，跳出外层循环走退出清理
+            break 'supervisor;
+        }
         let connected_at = tokio::time::Instant::now();
         let mut keepalive = interval_at(
             tokio::time::Instant::now() + LISTEN_KEY_KEEPALIVE,
