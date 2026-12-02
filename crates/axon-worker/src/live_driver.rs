@@ -814,6 +814,27 @@ struct SessionEventState {
     last_reconcile: Option<ReconcileReport>,
 }
 
+/// 悬单并入对账报告的「孤儿本地单」
+///
+/// 悬单（ACK 超时且交易所按 cid 查无此单，见 `exchange_gateway`）与
+/// [`ReconcileReport::orphan_local_orders`] 同义——本地在挂、交易所不存在。但运行期
+/// 的 venue 快照拿不到在挂单全集（`open_orders_verified = false`），[`reconcile`]
+/// 会跳过挂单差集，悬单只能在这里并入，复用「会话重建对账发现差异」的既有告警
+/// 出口。只并入本地仍在挂（非终态）的悬单：本地已终态的订单不算孤儿。
+fn with_dangling_orders(
+    mut report: ReconcileReport,
+    local: &LocalSnapshot,
+    dangling: Vec<String>,
+) -> ReconcileReport {
+    for cid in dangling {
+        if local.open_order_ids.contains(&cid) && !report.orphan_local_orders.contains(&cid) {
+            report.orphan_local_orders.push(cid);
+        }
+    }
+    report.orphan_local_orders.sort();
+    report
+}
+
 /// 消费统一事件口（tick 第 3.5 步）
 ///
 /// 自由函数而非 `LiveDriver` 方法：调用点同时借出 event_rx / kernel /
@@ -860,7 +881,19 @@ fn consume_session_events(
                 });
                 match attempt {
                     Ok((local, venue)) => {
-                        let report = reconcile(&local, &venue, &ReconcileConfig::default());
+                        // 悬单（ACK 超时且交易所查无此单）并入孤儿本地单：运行期 venue
+                        // 快照拉不到在挂单全集，reconcile 会跳过挂单差集，只能在此并入
+                        let dangling = kernel
+                            .sink()
+                            .as_any()
+                            .downcast_ref::<LiveSink>()
+                            .expect("LiveDriver 的 sink 必为 LiveSink")
+                            .dangling_orders();
+                        let report = with_dangling_orders(
+                            reconcile(&local, &venue, &ReconcileConfig::default()),
+                            &local,
+                            dangling,
+                        );
                         if report.is_clean() {
                             tracing::info!(
                                 fill_ids = local.fill_ids.len(),
@@ -1682,6 +1715,37 @@ mod tests {
         );
 
         driver.shutdown().expect("shutdown");
+    }
+
+    /// T9：悬单并入对账报告的孤儿本地单——venue 侧挂单不可验证（reconcile 跳过
+    /// 挂单差集）时，ACK 超时查无此单的订单仍要经「会话重建对账发现差异」的
+    /// 既有告警出口暴露；本地已不在挂的悬单不并入
+    #[test]
+    fn dangling_orders_surface_as_orphans_in_reconcile_report() {
+        let local = LocalSnapshot {
+            open_order_ids: BTreeSet::from(["a".to_string(), "b".to_string()]),
+            ..LocalSnapshot::default()
+        };
+        let report = reconcile(
+            &local,
+            &VenueSnapshot::default(),
+            &ReconcileConfig::default(),
+        );
+        assert!(
+            report.is_clean(),
+            "挂单不可验证时 reconcile 自身不报孤儿单: {report:?}"
+        );
+
+        let merged = with_dangling_orders(report, &local, vec!["c".into(), "a".into()]);
+        assert_eq!(
+            merged.orphan_local_orders,
+            vec!["a".to_string()],
+            "只并入本地仍在挂的悬单，且保持升序"
+        );
+        assert!(
+            !merged.is_clean(),
+            "悬单必须让报告非 clean，才能走既有差异告警"
+        );
     }
 
     use super::RESUME_GUARD_REJECT_PREFIX;

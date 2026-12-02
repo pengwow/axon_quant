@@ -49,10 +49,25 @@ pub(crate) struct MockExchange {
     pub sent_orders: Vec<Order>,
     /// REST 历史 K 线（`fetch_ohlcv` 返回；缺口补灌演练用）
     pub ohlcv: Vec<Bar>,
+    /// `fetch_order` 的每次调用定位参数（ACK 超时兜底用例断言调用次数 / 按 cid 查）
+    pub fetch_order_calls: Vec<OrderRef>,
+    /// `fetch_order` 的脚本化应答（默认「订单不存在」，与未接线时的失败态一致）
+    pub fetch_order_reply: FetchOrderReply,
     /// 测试注入「交易所侧」消息的发送端
     message_tx: mpsc::Sender<WsMessage>,
     /// 测试注入统一事件口（`ExchangeEvent`）的发送端克隆
     event_tx: mpsc::Sender<ExchangeEvent>,
+}
+
+/// mock `fetch_order` 的应答脚本
+#[derive(Debug, Clone)]
+pub(crate) enum FetchOrderReply {
+    /// 订单不存在（Binance -2013 原文）
+    NotFound,
+    /// 查到订单，原样返回测试给定的状态行（client_order_id 须与下单 cid 一致）
+    Found(OrderUpdate),
+    /// 网络 / 连接类错误（既非查到也非查无此单）
+    NetworkError,
 }
 
 /// 测试侧对 mock 账本的操作句柄
@@ -299,11 +314,23 @@ impl Execution for MockSession {
         })
     }
 
-    async fn fetch_order(&self, _locate: OrderRef) -> Result<OrderUpdate, ExchangeError> {
-        Err(ExchangeError::ApiError {
-            code: -1,
-            message: "mock session does not implement fetch_order".into(),
-        })
+    async fn fetch_order(&self, locate: OrderRef) -> Result<OrderUpdate, ExchangeError> {
+        // mock 没有订单台账：按测试脚本应答，并记录定位参数供断言
+        let reply = {
+            let mut state = self.inner.lock().unwrap();
+            state.fetch_order_calls.push(locate);
+            state.fetch_order_reply.clone()
+        };
+        match reply {
+            FetchOrderReply::NotFound => Err(ExchangeError::ApiError {
+                code: -2013,
+                message: "Order does not exist.".into(),
+            }),
+            FetchOrderReply::Found(update) => Ok(update),
+            FetchOrderReply::NetworkError => Err(ExchangeError::ConnectionFailed(
+                "mock fetch_order network error".into(),
+            )),
+        }
     }
 
     async fn open_orders(&self, _symbol: Option<&str>) -> Result<Vec<OrderUpdate>, ExchangeError> {
@@ -454,6 +481,8 @@ pub(crate) fn mock_session(
         trades: Vec::new(),
         sent_orders: Vec::new(),
         ohlcv: Vec::new(),
+        fetch_order_calls: Vec::new(),
+        fetch_order_reply: FetchOrderReply::NotFound,
         message_tx,
         // 句柄侧的注入端与会话侧 event_sink() 同源同通道
         event_tx: event_tx.clone(),

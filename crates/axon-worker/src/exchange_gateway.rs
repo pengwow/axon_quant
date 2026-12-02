@@ -36,14 +36,23 @@
 //!
 //! Binance 合约的 user data stream（`ORDER_TRADE_UPDATE`）由 `BinanceSession`
 //! 的 user 域实现并桥接，回报与行情共用同一条通道，因此上面的「单消费者」约束仍然成立。
+//!
+//! # 下单 ACK 超时兜底
+//!
+//! [`ExchangeGateway::place`] 拿到 `SubmitAck` 后登记一条待确认记录（截止时刻 =
+//! 现在 + [`crate::exchange_gateway::ACK_TIMEOUT_MS`]）。之后通道 / 统一事件口出现该 cid 的状态回报即视为
+//! ACK 到达、记录完成（正常路径零额外请求）；超过截止时刻仍无任何回报，则按 cid
+//! 调一次 `fetch_order` 强拉，以拉到的状态收敛本地订单（含 REJECTED 等终态），
+//! 交易所查无此单（-2013）时标记为悬单。铁律：兜底只做状态收敛，**绝不重新下单**
+//! （交易所超时不代表没收到单，重下会双单），每条记录最多触发一次强拉。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axon_core::{Bar, Price, Quantity, Timestamp};
-use axon_exchange::ability::execution::SubmitAck;
 use axon_exchange::ability::session::ExchangeSession;
 use axon_exchange::ability::types::{OrderRef, OrderSpec};
+use axon_exchange::error::ExchangeError;
 use axon_exchange::types::{
     AccountInfo, Kline, OrderId as ExchangeOrderId, OrderStatus as ExchangeOrderStatus,
     OrderType as ExchangeOrderType, Position, Side as ExchangeSide, Symbol as ExchangeSymbol,
@@ -60,6 +69,30 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::live_sink::{GatewayAck, LiveOrderGateway, VenueUpdate};
 
+/// 下单后等待首个状态回报的时限（毫秒），超过即按 client order id 强拉一次订单状态
+///
+/// 正常路径下交易所会在毫秒级推来 `NEW` 回报；用户流断流 / 回报丢失时订单会
+/// 永远停在本地「已确认」，策略基于陈旧状态决策。5s 取「远大于正常回报延迟、
+/// 远小于 bar 周期」的经验值，可经 [`ExchangeGateway::with_ack_timeout_ms`] 调整。
+pub const ACK_TIMEOUT_MS: i64 = 5_000;
+
+/// Binance「订单不存在」错误码（按 origClientOrderId 查单查不到时返回）
+const ORDER_NOT_FOUND_CODE: i32 = -2013;
+
+/// 可注入的毫秒时钟：ACK 截止时刻的时间源。生产取系统时间；测试用可控时钟
+/// 推进时间，不必真等 5 秒。
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// 一条待确认的下单 ACK（`place` 拿到 `SubmitAck` 后登记）
+struct PendingAck {
+    /// 查单用的交易所 symbol（与下单 `OrderSpec` 同口径）
+    symbol: ExchangeSymbol,
+    /// 截止时刻（毫秒）：超过仍未收到任何状态回报即强拉一次
+    deadline_ms: i64,
+    /// 是否已触发过强拉——每条记录最多拉一次，成败都不再重试
+    fetched: bool,
+}
+
 /// 把能力会话（`ExchangeSession`）桥成内核要的同步网关
 pub struct ExchangeGateway {
     session: Arc<Mutex<Box<dyn ExchangeSession>>>,
@@ -70,6 +103,18 @@ pub struct ExchangeGateway {
     market_data_tx: Option<mpsc::Sender<WsMessage>>,
     /// OMS 订单号 → 已回报的**累计**成交量（累计 → 增量的转换状态）
     last_filled: HashMap<String, Decimal>,
+    /// 下单后待确认的 ACK 记录（key = client order id）
+    pending_acks: HashMap<ExchangeOrderId, PendingAck>,
+    /// 悬单（client order id 升序）：ACK 超时且交易所按 cid 查无此单的订单
+    dangling: BTreeSet<String>,
+    /// ACK 超时时限（毫秒）
+    ack_timeout_ms: i64,
+    /// 时间源（毫秒）
+    clock: Clock,
+}
+
+fn system_now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
 }
 
 impl ExchangeGateway {
@@ -127,7 +172,23 @@ impl ExchangeGateway {
             updates,
             market_data_tx: None,
             last_filled: HashMap::new(),
+            pending_acks: HashMap::new(),
+            dangling: BTreeSet::new(),
+            ack_timeout_ms: ACK_TIMEOUT_MS,
+            clock: Arc::new(system_now_ms),
         }
+    }
+
+    /// 设置 ACK 超时时限（毫秒；默认 [`ACK_TIMEOUT_MS`]）
+    pub fn with_ack_timeout_ms(mut self, timeout_ms: i64) -> Self {
+        self.ack_timeout_ms = timeout_ms;
+        self
+    }
+
+    /// 注入时间源（毫秒）：测试用可控时钟推进 ACK 截止时刻，生产无需调用
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// 接上行情 fan-out 通道（live 主回路必用）
@@ -267,16 +328,87 @@ impl ExchangeGateway {
             let _ = tx.try_send(message);
         }
     }
+
+    /// 对已过截止时刻的待确认 ACK 各发一次 `fetch_order`（持 session 锁期间只发请求，
+    /// 结果交回调用方处理——处理要改 `pending_acks` 等字段，与锁守卫的借用错开）
+    fn fetch_overdue_acks(
+        &mut self,
+    ) -> Vec<(
+        ExchangeOrderId,
+        Result<axon_exchange::OrderUpdate, ExchangeError>,
+    )> {
+        let now_ms = (self.clock)();
+        let due: Vec<(ExchangeOrderId, ExchangeSymbol)> = self
+            .pending_acks
+            .iter_mut()
+            .filter(|(_, ack)| !ack.fetched && now_ms >= ack.deadline_ms)
+            // 先置 fetched 再发请求：无论本次成败都不会再触发第二次拉取
+            .map(|(cid, ack)| {
+                ack.fetched = true;
+                (*cid, ack.symbol.clone())
+            })
+            .collect();
+        if due.is_empty() {
+            return Vec::new();
+        }
+        let session = self.session.blocking_lock();
+        due.into_iter()
+            .map(|(cid, symbol)| {
+                let result = self.runtime.block_on(
+                    session
+                        .execution()
+                        .fetch_order(OrderRef::by_client(symbol, cid)),
+                );
+                (cid, result)
+            })
+            .collect()
+    }
+
+    /// 交易所回报 → [`VenueUpdate`]（累计转增量），同时完成该 cid 的 ACK 待确认记录
+    ///
+    /// 通道回报与统一事件口回报共用：任一路径出现该 cid 的状态更新即视为 ACK
+    /// 已到达（正常路径零额外请求）。曾被标为悬单的 cid 后来又出现回报（交易所
+    /// 迟到的推送）时同步摘掉悬单标记——标记只反映「交易所查无此单」的最新事实。
+    fn convert_tracked(&mut self, update: axon_exchange::OrderUpdate) -> Option<VenueUpdate> {
+        let cid = update.client_order_id;
+        self.pending_acks.remove(&cid);
+        self.dangling.remove(&cid.to_string());
+        convert(&mut self.last_filled, update)
+    }
+}
+
+/// 「订单不存在」判定：Binance 查无此单返回 `ApiError(-2013)`；`OrderNotFound`
+/// 留给按该变体归错的交易所，两者同义
+fn is_order_not_found(err: &ExchangeError) -> bool {
+    matches!(
+        err,
+        ExchangeError::ApiError {
+            code: ORDER_NOT_FOUND_CODE,
+            ..
+        } | ExchangeError::OrderNotFound(_)
+    )
 }
 
 impl LiveOrderGateway for ExchangeGateway {
     fn place(&mut self, order: &OmsOrder) -> Result<GatewayAck, String> {
         let spec = to_order_spec(order)?;
-        let session = self.session.blocking_lock();
-        let ack: SubmitAck = self
-            .runtime
-            .block_on(session.execution().submit_order(spec))
-            .map_err(|e| format!("session submit_order: {e}"))?;
+        let symbol = spec.symbol.clone();
+        let ack = {
+            let session = self.session.blocking_lock();
+            self.runtime
+                .block_on(session.execution().submit_order(spec))
+                .map_err(|e| format!("session submit_order: {e}"))?
+        };
+        // 登记 ACK 待确认记录：截止时刻前收到该 cid 的状态回报即完成；超过仍无
+        // 回报由 poll_ack_timeouts 按 cid 强拉一次。下单失败（无 ack）不登记。
+        self.pending_acks.insert(
+            ack.client_order_id,
+            PendingAck {
+                symbol,
+                deadline_ms: (self.clock)() + self.ack_timeout_ms,
+                fetched: false,
+            },
+        );
         Ok(GatewayAck {
             // 桥接期 session 拿不到交易所侧 orderId（冻结层把响应吞了），见模块文档。
             venue_order_id: ack.client_order_id.to_string(),
@@ -321,7 +453,7 @@ impl LiveOrderGateway for ExchangeGateway {
         for message in messages {
             match message {
                 WsMessage::OrderUpdate(update) => {
-                    if let Some(venue_update) = convert(&mut self.last_filled, update) {
+                    if let Some(venue_update) = self.convert_tracked(update) {
                         out.push(venue_update);
                     }
                 }
@@ -332,11 +464,49 @@ impl LiveOrderGateway for ExchangeGateway {
         Ok(out)
     }
 
+    fn poll_ack_timeouts(&mut self) -> Vec<VenueUpdate> {
+        let mut out = Vec::new();
+        for (cid, result) in self.fetch_overdue_acks() {
+            match result {
+                // 拉到：与通道回报同一套「累计→增量」转换，交给 sink 走既有两段式
+                // 落盘 + 簿记；迟到的 WS 回报因累计量未增长而增量为 0，不会重复记账
+                Ok(update) => {
+                    tracing::warn!(
+                        order_id = %cid,
+                        status = ?update.status,
+                        "exchange gateway: 下单 ACK 超时，已按 REST 查单结果收敛订单状态"
+                    );
+                    out.extend(self.convert_tracked(update));
+                }
+                Err(err) if is_order_not_found(&err) => {
+                    self.pending_acks.remove(&cid);
+                    self.dangling.insert(cid.to_string());
+                    tracing::warn!(
+                        order_id = %cid,
+                        "exchange gateway: 下单 ACK 超时且交易所查无此单（-2013），标记为悬单；不自动重试下单，请人工核对"
+                    );
+                }
+                // 网络等错误：状态未知，既不算成功也不算失败——保留记录（迟到的
+                // 回报仍可完成它），但已用掉唯一一次强拉机会，不再重试
+                Err(err) => tracing::warn!(
+                    order_id = %cid,
+                    error = %err,
+                    "exchange gateway: 下单 ACK 超时且 REST 查单失败，订单状态未知（保留待确认记录，不重试下单）"
+                ),
+            }
+        }
+        out
+    }
+
+    fn dangling_orders(&self) -> Vec<String> {
+        self.dangling.iter().cloned().collect()
+    }
+
     fn ingest_order_update(&mut self, update: axon_exchange::OrderUpdate) -> Option<VenueUpdate> {
         // 统一事件口（`ExchangeEvent::Order`）的回报与 WS 回报共用同一份
         // `last_filled`「累计→增量」转换状态：两条入口交错到达时增量基准
         // 不漂移，簿记路径与 `poll_updates` 产出的 VenueUpdate 完全一致。
-        convert(&mut self.last_filled, update)
+        self.convert_tracked(update)
     }
 
     fn disconnect(&mut self) -> Result<(), String> {
@@ -497,8 +667,10 @@ fn map_status(status: ExchangeOrderStatus) -> OmsOrderStatus {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
     use super::*;
-    use crate::test_support::mock_session;
+    use crate::test_support::{FetchOrderReply, mock_session};
     use axon_exchange::types::{ExchangeId, Kline, OrderUpdate as ExchangeOrderUpdate};
 
     fn sample_kline() -> WsMessage {
@@ -658,5 +830,201 @@ mod tests {
             Decimal::from(10),
             "增量应扣除重演已恢复的 30"
         );
+    }
+
+    // ── 下单 ACK 超时兜底 ──
+
+    /// 可控毫秒时钟：注入网关的时间源 + 测试侧的推进句柄（不必真等 5 秒）
+    fn mock_clock(start_ms: i64) -> (Clock, Arc<AtomicI64>) {
+        let now = Arc::new(AtomicI64::new(start_ms));
+        let shared = Arc::clone(&now);
+        (Arc::new(move || shared.load(Ordering::SeqCst)), now)
+    }
+
+    /// 市价买单 5 张，返回 mock 记录的下单 client order id（= OMS 订单号）
+    fn place_one(
+        gateway: &mut ExchangeGateway,
+        handle: &crate::test_support::MockHandle,
+    ) -> ExchangeOrderId {
+        gateway
+            .place(&OmsOrder::new(
+                "BTC-USDT".into(),
+                OmsSide::Buy,
+                OmsOrderType::Market,
+                Decimal::from(5),
+                Decimal::from(100),
+            ))
+            .expect("下单应成功");
+        handle
+            .state()
+            .sent_orders
+            .last()
+            .expect("已下单")
+            .client_order_id
+    }
+
+    /// REST 查单的状态行：已成交 5 张，不带均价 / 成交号 / 手续费（与 Binance
+    /// `GET /fapi/v1/order` 返回同形——均价以订单流为准）
+    fn rest_filled_row(cid: ExchangeOrderId) -> ExchangeOrderUpdate {
+        ExchangeOrderUpdate {
+            order_id: "venue-1".into(),
+            client_order_id: cid,
+            status: ExchangeOrderStatus::Filled {
+                filled_qty: Decimal::from(5),
+                avg_price: Decimal::ZERO,
+            },
+            filled_qty: Decimal::from(5),
+            avg_price: None,
+            fee: Decimal::ZERO,
+            trade_id: None,
+            timestamp_ms: 1_006_000,
+        }
+    }
+
+    /// ACK 迟到 6 秒：截止前不拉单；超时后按 cid 强拉恰好一次并以拉到的状态收敛；
+    /// 迟到的 WS 回报不会重复记账；绝不重新下单
+    #[test]
+    fn ack_timeout_fetches_order_once_and_never_resubmits() {
+        let (session, handle) = mock_session(ExchangeId::Binance);
+        let (clock, now) = mock_clock(1_000_000);
+        let mut gateway = ExchangeGateway::shared(session).unwrap().with_clock(clock);
+        let cid = place_one(&mut gateway, &handle);
+        handle.state().fetch_order_reply = FetchOrderReply::Found(rest_filled_row(cid));
+
+        // 4s：未到截止时刻，不拉单
+        now.store(1_004_000, Ordering::SeqCst);
+        assert!(gateway.poll_ack_timeouts().is_empty());
+        assert_eq!(handle.state().fetch_order_calls.len(), 0);
+
+        // 6s：超时 → 以拉到的终态产出回报（累计量从 0 起，增量即全部成交）
+        now.store(1_006_000, Ordering::SeqCst);
+        let updates = gateway.poll_ack_timeouts();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].order_id.0, cid.0);
+        assert_eq!(
+            updates[0].status,
+            OmsOrderStatus::Filled {
+                filled_qty: Decimal::from(5),
+                avg_price: Decimal::ZERO
+            }
+        );
+        assert_eq!(updates[0].fill_quantity, Decimal::from(5));
+        let calls = handle.state().fetch_order_calls.clone();
+        assert_eq!(calls.len(), 1, "每条待确认记录最多触发一次 fetch_order");
+        assert_eq!(
+            calls[0].client_order_id,
+            Some(cid),
+            "必须按 client order id 精确查单"
+        );
+
+        // 再过 6s 也不会再拉（记录已了结）
+        now.store(1_012_000, Ordering::SeqCst);
+        assert!(gateway.poll_ack_timeouts().is_empty());
+        assert_eq!(handle.state().fetch_order_calls.len(), 1);
+
+        // 迟到 6 秒的 WS 成交回报：累计量未增长 → 增量 0，不二次记账
+        handle.push_message(sample_fill(cid, 5));
+        let updates = gateway.poll_updates().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            updates[0].fill_quantity,
+            Decimal::ZERO,
+            "REST 已收敛的成交不得被迟到回报重复记账"
+        );
+
+        // 铁律：兜底只做状态收敛，绝不重新下单（交易所超时不代表没收到单）
+        assert_eq!(
+            handle.state().sent_orders.len(),
+            1,
+            "不得因 ACK 超时重新下单（防双单）"
+        );
+    }
+
+    /// 时限内（4s）收到状态更新：待确认记录完成，之后即使远超截止也不拉单
+    #[test]
+    fn ack_within_timeout_completes_without_fetch() {
+        let (session, handle) = mock_session(ExchangeId::Binance);
+        let (clock, now) = mock_clock(1_000_000);
+        let mut gateway = ExchangeGateway::shared(session).unwrap().with_clock(clock);
+        let cid = place_one(&mut gateway, &handle);
+
+        now.store(1_004_000, Ordering::SeqCst);
+        handle.push_message(sample_fill(cid, 5));
+        assert_eq!(gateway.poll_updates().unwrap().len(), 1);
+
+        now.store(1_020_000, Ordering::SeqCst);
+        assert!(gateway.poll_ack_timeouts().is_empty());
+        assert_eq!(
+            handle.state().fetch_order_calls.len(),
+            0,
+            "时限内收到状态更新不得调用 fetch_order（正常路径零额外请求）"
+        );
+        assert_eq!(handle.state().sent_orders.len(), 1);
+    }
+
+    /// 超时且交易所查无此单（-2013）：cid 标为悬单、不臆造回报、不重新下单；
+    /// 迟到的回报到达后摘掉悬单标记
+    #[test]
+    fn ack_timeout_unknown_order_marks_dangling_without_resubmitting() {
+        let (session, handle) = mock_session(ExchangeId::Binance);
+        let (clock, now) = mock_clock(1_000_000);
+        let mut gateway = ExchangeGateway::shared(session).unwrap().with_clock(clock);
+        let cid = place_one(&mut gateway, &handle);
+        // mock 默认应答即「订单不存在」（-2013）
+
+        now.store(1_006_000, Ordering::SeqCst);
+        assert!(
+            gateway.poll_ack_timeouts().is_empty(),
+            "查无此单不产出回报（不臆造成功或失败）"
+        );
+        assert_eq!(handle.state().fetch_order_calls.len(), 1);
+        assert_eq!(
+            gateway.dangling_orders(),
+            vec![cid.to_string()],
+            "查无此单的 cid 应被标为悬单"
+        );
+        assert_eq!(handle.state().sent_orders.len(), 1, "悬单不得触发重新下单");
+
+        // 记录已了结：后续 tick 不再反复拉单
+        now.store(1_030_000, Ordering::SeqCst);
+        assert!(gateway.poll_ack_timeouts().is_empty());
+        assert_eq!(handle.state().fetch_order_calls.len(), 1);
+
+        // 交易所迟到的回报到达：悬单标记只反映「查无此单」的最新事实，同步摘除
+        handle.push_message(sample_fill(cid, 5));
+        gateway.poll_updates().unwrap();
+        assert!(gateway.dangling_orders().is_empty());
+    }
+
+    /// 超时但查单遇网络错误：状态未知——不标悬单、不产出回报，记录保留且不重试
+    #[test]
+    fn ack_timeout_fetch_error_keeps_record_without_retry() {
+        let (session, handle) = mock_session(ExchangeId::Binance);
+        let (clock, now) = mock_clock(1_000_000);
+        let mut gateway = ExchangeGateway::shared(session).unwrap().with_clock(clock);
+        let cid = place_one(&mut gateway, &handle);
+        handle.state().fetch_order_reply = FetchOrderReply::NetworkError;
+
+        now.store(1_006_000, Ordering::SeqCst);
+        assert!(gateway.poll_ack_timeouts().is_empty());
+        assert!(
+            gateway.dangling_orders().is_empty(),
+            "网络错误不等于查无此单，不得标悬单"
+        );
+        assert_eq!(handle.state().fetch_order_calls.len(), 1);
+
+        // 记录保留，但已用掉唯一一次强拉机会
+        now.store(1_012_000, Ordering::SeqCst);
+        assert!(gateway.poll_ack_timeouts().is_empty());
+        assert_eq!(
+            handle.state().fetch_order_calls.len(),
+            1,
+            "网络错误后不得反复拉单"
+        );
+        assert_eq!(handle.state().sent_orders.len(), 1);
+
+        // 迟到的回报仍可完成这条被保留的记录
+        handle.push_message(sample_fill(cid, 5));
+        assert_eq!(gateway.poll_updates().unwrap().len(), 1);
     }
 }
