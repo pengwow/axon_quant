@@ -51,14 +51,15 @@ use crate::types::{DepthSnapshot, ExchangeConfig, ExchangeId, Symbol, Ticker, Ws
 pub(crate) use config::BinanceEndpoints;
 
 /// Binance stage1 能力披露表（原 `CapabilitySet::binance_stage1` 迁入：品牌专属
-/// 披露值归位品牌模块，ability 面保持品牌中立）。M2 起披露 amend：cancelReplace
-/// 原子改单已实现（期货专属；现货调用方执行时仍被 require_futures 本地拒绝）。
+/// 披露值归位品牌模块，ability 面保持品牌中立）。M2 起披露 amend + 批撤/全撤/
+/// 精确查单：amend 走 cancelReplace（期货专属），批撤走 batchOrders（10 单上限
+/// 分片），全撤走 DELETE /fapi/v1/allOpenOrders，单查走 /order 双键定位。
 pub(crate) const STAGE1_CAPABILITIES: CapabilitySet = CapabilitySet {
     user_events: true,
     amend: true,
-    cancel_batch: false,
-    cancel_all: false,
-    fetch_order: false,
+    cancel_batch: true,
+    cancel_all: true,
+    fetch_order: true,
     order_book: false,
     mark_price_stream: false,
     derivatives_data: true,
@@ -504,11 +505,11 @@ mod tests {
         // stage1 披露：用户事件 + 推导数据
         assert!(caps.user_events);
         assert!(caps.derivatives_data);
-        // M2 amend 披露到位；其余里程碑逐个翻转
+        // M2 披露到位：amend / 批撤 / 全撤 / 精确查单；其余里程碑逐个翻转
         assert!(caps.amend);
-        assert!(!caps.cancel_batch);
-        assert!(!caps.cancel_all);
-        assert!(!caps.fetch_order);
+        assert!(caps.cancel_batch);
+        assert!(caps.cancel_all);
+        assert!(caps.fetch_order);
         assert!(!caps.order_book);
         assert!(!caps.mark_price_stream);
         assert!(!caps.account_view);

@@ -12,7 +12,7 @@ use crate::session::binance::{
     BinanceSession, binance_rest_symbol, exec::amend_to_binance_params, exec::order_path,
     exec::quantize_to_step, require_futures,
 };
-use crate::session::{cancel_report_from, capability_closed, order_from_spec, submit_ack_from};
+use crate::session::{cancel_report_from, order_from_spec, submit_ack_from};
 use crate::types::{OrderId, OrderStatus, OrderUpdate, Symbol, UserTrade};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
@@ -50,12 +50,14 @@ impl Execution for BinanceSession {
         result.map(|_| report)
     }
 
-    async fn cancel_batch(&self, _locates: Vec<OrderRef>) -> Result<Vec<CancelReport>> {
-        Err(capability_closed("cancel_batch"))
+    async fn cancel_batch(&self, locates: Vec<OrderRef>) -> Result<Vec<CancelReport>> {
+        // 逐单回执与分片逻辑收敛在固有层 cancel_batch_orders（单测可直测）
+        self.cancel_batch_orders(&locates).await
     }
 
-    async fn cancel_all(&self, _symbol: &str) -> Result<u32> {
-        Err(capability_closed("cancel_all"))
+    async fn cancel_all(&self, symbol: &str) -> Result<u32> {
+        // 计数来源：撤前 openOrders 行数；DELETE /fapi/v1/allOpenOrders
+        self.cancel_all_open_orders(symbol).await
     }
 
     async fn amend_order(&self, amend: AmendOrder) -> Result<SubmitAck> {
@@ -127,9 +129,9 @@ impl Execution for BinanceSession {
         })
     }
 
-    async fn fetch_order(&self, _locate: OrderRef) -> Result<OrderUpdate> {
-        // stage1 未披露单查（REST 单查对账面 M2 接入）
-        Err(capability_closed("fetch_order"))
+    async fn fetch_order(&self, locate: OrderRef) -> Result<OrderUpdate> {
+        // 状态行解析复用 parse_binance_order + order_update_from（固有层收口）
+        self.fetch_order_detail(&locate).await
     }
 
     async fn open_orders(&self, symbol: Option<&str>) -> Result<Vec<OrderUpdate>> {

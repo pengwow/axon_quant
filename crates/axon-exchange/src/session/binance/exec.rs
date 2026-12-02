@@ -6,17 +6,22 @@
 //! 归位（Task 0.9 搬运表）。方法体逐行沿用，仅 `&mut self` → `&self`
 //! （BinanceSession 是共享对象，内部可变性由自带锁字段承担）。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rust_decimal::Decimal;
 
-use crate::ability::types::{AmendOrder, WorkingType};
+use crate::ability::types::{AmendOrder, CancelReport, OrderRef, WorkingType};
 use crate::error::ExchangeError;
 use crate::session::binance::{
     BinanceSession, binance_rest_symbol, decimal_field, normalized_futures_trade_id,
     require_futures,
 };
-use crate::types::{ExchangeOrder, Order, OrderId, OrderType, Side, Symbol, UserTrade};
+use crate::session::cancel_report_from;
+use crate::types::{
+    ExchangeOrder, Order, OrderId, OrderType, OrderUpdate, Side, Symbol, UserTrade,
+};
+
+use super::domain::exec::order_update_from;
 
 /// 触发类订单参数（stopPrice / callbackRate / workingType）。
 ///
@@ -308,6 +313,162 @@ impl BinanceSession {
         }
         target
     }
+
+    /// 批量撤单：逐单回执保序返回。is_futures 两路线格式不同（交易所端点
+    /// 形状必然不同）：
+    ///
+    /// - 期货（官方 Cancel Multiple Orders）：`DELETE /fapi/v1/batchOrders`，
+    ///   query 列表参数二选一并按键型分行——client_order_id 首选入
+    ///   `origClientOrderIdList=["cid",...]`（STRING 项），无双键 client 面
+    ///   的单才 fallback 到 `orderIdList=[id,...]`（LONG 项）；symbol 是单值
+    ///   必填参数，分片行按 (symbol, 键型) 重排，同一发只用一种列表（混两种
+    ///   列表时响应项与 locate 的对应顺序交易所未承诺）。仍按
+    ///   BATCH_CANCEL_MAX=10 分片多请求。
+    /// - 现货：v3 无 ID 列表批撤端点，串行逐单复用既有单撤 /api/v3/order。
+    ///
+    /// 双键非法的单不浪费请求位：占位本地失败回执，其余单照常下发。响应
+    /// 项与发送列表按顺序一一对应（batch 端点约定）；不足位（venue 返回
+    /// 缩水）补占位失败回执，多余项忽略。ponytail：暂不区分「venue 缩水」
+    /// 与「通讯截断」，统一按缺项失败回执，升级路径是逐项日志+重试。
+    pub(crate) async fn cancel_batch_orders(
+        &self,
+        locates: &[OrderRef],
+    ) -> Result<Vec<CancelReport>, ExchangeError> {
+        if !*self.connected.lock().await {
+            return Err(ExchangeError::ConnectionFailed("not connected".into()));
+        }
+        let mut reports = if self.is_futures() {
+            self.cancel_batch_futures(locates).await?
+        } else {
+            self.cancel_batch_spot_serial(locates).await
+        };
+        // 成功回执的单出簿记（与 cancel_order 成功路径同口径），防映射泄漏
+        let mut symbols = self.order_symbols.lock().await;
+        for report in reports.iter_mut().filter(|r| r.ok) {
+            if let Some(cid) = &report.locate.client_order_id {
+                symbols.remove(&cid.to_string());
+            }
+        }
+        Ok(reports)
+    }
+
+    /// 期货批量撤单：DELETE /fapi/v1/batchOrders 列表参数形。
+    ///
+    /// 分片行 key = (rest symbol, 是否 client 键)，BTreeMap 行序稳定；每行
+    /// chunks(10) 独立签名请求。响应 = 逐单结果数组，与发送列表逐位 zip
+    /// （成功项 = 完整订单对象，失败项 = {"code","msg"} 占位）。
+    async fn cancel_batch_futures(
+        &self,
+        locates: &[OrderRef],
+    ) -> Result<Vec<CancelReport>, ExchangeError> {
+        let mut reports: Vec<Option<CancelReport>> = locates.iter().map(|_| None).collect();
+        // 重排：入参顺序无关，同 (symbol, 键型) 的单收敛到同一行；行内
+        // (入参下标, id 串)。同 symbol 的双键单按有无 client_order_id 各占
+        // 一行（即「重排进同一发或同行分片」：client 键单进同一发
+        // origClientOrderIdList，venue 键单进同一发 orderIdList，超 10 各自
+        // 进同行下一片）。
+        let mut rows: BTreeMap<(String, bool), Vec<(usize, String)>> = BTreeMap::new();
+        for (idx, locate) in locates.iter().enumerate() {
+            let (client_key, id) = match (&locate.client_order_id, &locate.venue_order_id) {
+                (Some(cid), _) => (true, cid.to_string()),
+                (None, Some(vid)) => (false, vid.to_string()),
+                (None, None) => {
+                    reports[idx] = Some(idless_cancel_report(locate));
+                    continue;
+                }
+            };
+            rows.entry((binance_rest_symbol(&locate.symbol), client_key))
+                .or_default()
+                .push((idx, id));
+        }
+        for ((symbol, client_key), row) in rows {
+            for group in row.chunks(BATCH_CANCEL_MAX) {
+                let ids: Vec<&str> = group.iter().map(|(_, id)| id.as_str()).collect();
+                // 列表值是 JSON 数组串 + 百分号编码（签名覆盖编码后 query 原文）
+                let list = batch_cancel_list_param(&ids, client_key);
+                let key = if client_key {
+                    "origClientOrderIdList"
+                } else {
+                    "orderIdList"
+                };
+                let params = format!("symbol={symbol}&{key}={list}");
+                let body = self.rest_delete(FUTURES_BATCH_CANCEL_PATH, &params).await?;
+                let items = body.as_array().ok_or_else(|| {
+                    ExchangeError::ParseError("batchOrders: response is not an array".into())
+                })?;
+                for ((idx, _), item) in group.iter().zip(items.iter()) {
+                    reports[*idx] = Some(cancel_report_from_batch_item(&locates[*idx], item));
+                }
+            }
+        }
+        Ok(finish_cancel_reports(locates, reports))
+    }
+
+    /// 现货批量撤单：v3 没有 ID 列表批撤端点，串行逐单复用既有单撤
+    /// /api/v3/order 的双键参数构造（client id 优先，cancel_locate_params
+    /// 同一口径）。每单独立 CancelReport，任一失败（网络/交易所拒绝）不
+    /// 终止后续单。ponytail：spot 无批量端点，串行降级语义等价（N 次请求
+    /// 慢于 1 次 batch，但逐单成功/失败结果与批撤一致），升级路径是跟进 v3
+    /// 未来若新增的批量端点。
+    async fn cancel_batch_spot_serial(&self, locates: &[OrderRef]) -> Vec<CancelReport> {
+        let mut reports = Vec::with_capacity(locates.len());
+        for locate in locates {
+            let report = match cancel_locate_params(locate) {
+                Some(params) => match self.rest_delete(order_path(false), &params).await {
+                    // 单撤成功响应是完整订单对象，与 batchItems 同构复用解析
+                    Ok(body) => cancel_report_from_batch_item(locate, &body),
+                    Err(e) => cancel_report_from(locate.clone(), &Err(e)),
+                },
+                None => idless_cancel_report(locate),
+            };
+            reports.push(report);
+        }
+        reports
+    }
+
+    /// 全撤（DELETE /fapi/v1/allOpenOrders）：先查 openOrders 计数再撤，
+    /// 返回撤前挂单数。计数与 DELETE 之间有并发窗口（新挂单可能逃逸本次
+    /// 全撤），需要强一致的清场走逐单 cancel_batch。
+    pub(crate) async fn cancel_all_open_orders(&self, symbol: &str) -> Result<u32, ExchangeError> {
+        if !*self.connected.lock().await {
+            return Err(ExchangeError::ConnectionFailed("not connected".into()));
+        }
+        let symbol = binance_rest_symbol(&Symbol::new(symbol));
+        // 计数走既有 openOrders 查询（内部带 require_futures，allOpenOrders
+        // 同为 /fapi 域端点）；从返回的行数取撤前挂单数
+        let count = self.get_open_orders(Some(&symbol)).await?.len() as u32;
+        self.rest_delete("/fapi/v1/allOpenOrders", &format!("symbol={symbol}"))
+            .await?;
+        Ok(count)
+    }
+
+    /// 精确查单（/fapi/v1/order | /api/v3/order）：双键定位（client id 优先，
+    /// 与 cancel_order 派发口径一致）。订单不存在时交易所返回 -2013，
+    /// do_signed 原样上抛 code+message 原文，供调用方按「未知订单」分支处理；
+    /// 状态行解析复用 parse_binance_order + order_update_from 同一映射。
+    pub(crate) async fn fetch_order_detail(
+        &self,
+        locate: &OrderRef,
+    ) -> Result<OrderUpdate, ExchangeError> {
+        if !*self.connected.lock().await {
+            return Err(ExchangeError::ConnectionFailed("not connected".into()));
+        }
+        let symbol = binance_rest_symbol(&locate.symbol);
+        let params = match (&locate.venue_order_id, locate.client_order_id) {
+            (_, Some(cid)) => format!("symbol={symbol}&origClientOrderId={cid}"),
+            (Some(vid), None) => format!("symbol={symbol}&orderId={vid}"),
+            (None, None) => {
+                return Err(ExchangeError::OrderRejected {
+                    reason: "fetch locate carries neither client nor venue order id".into(),
+                });
+            }
+        };
+        let row = self
+            .rest_get(order_path(self.is_futures()), &params)
+            .await?;
+        let order = parse_binance_order(&row)?;
+        Ok(order_update_from(&order))
+    }
 }
 
 /// 下单 / 撤单端点：合约 `/fapi/v1/order`，现货 `/api/v3/order`
@@ -316,6 +477,136 @@ pub(crate) fn order_path(is_futures: bool) -> &'static str {
         "/fapi/v1/order"
     } else {
         "/api/v3/order"
+    }
+}
+
+/// 批量撤单单笔请求上限：batchOrders 端点一次最多受理 10 单，>10 由
+/// cancel_batch_futures 分片多发（每片独立签名请求）。
+pub(crate) const BATCH_CANCEL_MAX: usize = 10;
+
+/// 期货批量撤单端点（官方 Cancel Multiple Orders）。
+///
+/// 注意与单撤端点不同：现货 v3 **没有** ID 列表批撤端点（学习自 USDⓈ-M
+/// 官方文档；计划稿所写 POST 形状与 /api/v3/batchOrders 均非遗留语义），
+/// 现货路走 cancel_batch_spot_serial 串行降级，本常量只有期货使用。
+pub(crate) const FUTURES_BATCH_CANCEL_PATH: &str = "/fapi/v1/batchOrders";
+
+/// locate → 单笔撤单参数串（client id 优先，与 cancel_order 双键派发同
+/// 口径；无双键返回 None）。现货串行批撤复用单撤参数构造即从这里取串。
+pub(crate) fn cancel_locate_params(locate: &OrderRef) -> Option<String> {
+    let symbol = binance_rest_symbol(&locate.symbol);
+    if let Some(cid) = locate.client_order_id {
+        Some(format!("symbol={symbol}&origClientOrderId={cid}"))
+    } else {
+        locate
+            .venue_order_id
+            .as_ref()
+            .map(|vid| format!("symbol={symbol}&orderId={vid}"))
+    }
+}
+
+/// 批撤列表参数值：id 数组 → JSON 数组串 + 百分号编码（整体 percent-encoded
+/// 后进 query line）。
+///
+/// 两类列表的项形态不同：origClientOrderIdList 项是 STRING（带引号），
+/// orderIdList 项是 LONG（无引号，官方示例 `[1234567,2345678]`）——可解析
+/// 为整数的 venue id 输出数字形式，解析失败退化字符串项交由交易所拒绝
+/// （不本地截断，code/msg 原样回传）。
+pub(crate) fn batch_cancel_list_param(ids: &[&str], quoted: bool) -> String {
+    let items: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| match (quoted, id.parse::<i64>()) {
+            (true, _) => serde_json::Value::String((*id).to_string()),
+            (false, Ok(n)) => serde_json::Value::from(n),
+            // 非数字 venue id：仍发字符串项，由交易所报错并带回原文
+            (false, Err(_)) => serde_json::Value::String((*id).to_string()),
+        })
+        .collect();
+    percent_encode(&serde_json::to_string(&items).expect("array of strings/numbers serializes"))
+}
+
+/// RFC 3986 unreserved 白名单百分号编码。
+///
+/// 手写而非引第三方编码库：只服务本模块产出的 JSON 数组串，字符集封闭，
+/// 白名单外字节统一 `%XX` 大写十六进制。ponytail：生产全局 URL 编码请改用
+/// `url`/`form_urlencoded`，勿复用本函数。
+pub(crate) fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                out.push('%');
+                out.push_str(&format!("{byte:02X}"));
+            }
+        }
+    }
+    out
+}
+
+/// 双键皆无的 locate → 本地失败回执（不占请求位，两路批撤共用同一文案）。
+fn idless_cancel_report(locate: &OrderRef) -> CancelReport {
+    CancelReport {
+        locate: locate.clone(),
+        ok: false,
+        error: Some("cancel locate carries neither client nor venue order id".into()),
+        status: None,
+    }
+}
+
+/// 批撤收尾：无回执位（venue 缩水/通讯截断）补占位失败回执，Option 流收敛
+/// 为与入参等长的保序报告。
+fn finish_cancel_reports(
+    locates: &[OrderRef],
+    reports: Vec<Option<CancelReport>>,
+) -> Vec<CancelReport> {
+    reports
+        .into_iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            r.unwrap_or_else(|| CancelReport {
+                locate: locates[idx].clone(),
+                ok: false,
+                error: Some("batch cancel response missing entry for order position".into()),
+                status: None,
+            })
+        })
+        .collect()
+}
+
+/// batchOrders 逐项响应 → CancelReport：
+/// 错误项按「code < 0 且带 msg」识别（Binance batch 语义：单笔受理失败内联
+/// 返回错误对象而非整请求级失败），error 保留交易所 code+msg 原文；成功项
+/// 撤后状态复用 parse_binance_order + order_update_from 同一映射（解析失败
+/// 不反噬 ok=true，终态以事件流为准）。期货批撤的响应数组项与现货单撤的
+/// 成功响应体同构，两侧共用本函数。
+pub(crate) fn cancel_report_from_batch_item(
+    locate: &OrderRef,
+    item: &serde_json::Value,
+) -> CancelReport {
+    let venue_error = match (item["code"].as_i64(), item["msg"].as_str()) {
+        (Some(code), Some(msg)) if code < 0 => Some((code, msg)),
+        _ => None,
+    };
+    if let Some((code, msg)) = venue_error {
+        return crate::session::cancel_report_from(
+            locate.clone(),
+            &Err(ExchangeError::ApiError {
+                code: code as i32,
+                message: msg.to_string(),
+            }),
+        );
+    }
+    let status = parse_binance_order(item)
+        .ok()
+        .map(|row| order_update_from(&row).status);
+    CancelReport {
+        locate: locate.clone(),
+        ok: true,
+        error: None,
+        status,
     }
 }
 
@@ -550,8 +841,13 @@ mod tests {
     use super::*;
     use crate::ability::types::OrderRef;
     use crate::types::TimeInForce;
+    use crate::types::{ExchangeConfig, OrderStatus, RateLimitConfig, ReconnectConfig};
     use std::str::FromStr;
+    use std::time::Duration;
     use uuid::Uuid;
+
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn base_order(order_type: OrderType) -> Order {
         Order {
@@ -660,5 +956,352 @@ mod tests {
         assert!(!params.contains("origClientOrderId"), "{params}");
         // time_in_force None 在限价类缺省 GTC（与 send 路径 order_from_spec 缺省口径一致）
         assert!(params.contains("timeInForce=GTC"), "{params}");
+    }
+
+    // ============== M2 Task 2.2：批量撤 / 全撤 / 精确查单 ==============
+
+    /// 指向 wiremock 的期货会话配置：ws_url 带 binancefuture 触发 futures_rest
+    /// 推断（config.rs URL 嗅探口径），fapi 基址即 mock server。
+    fn futures_mock_config(server_uri: &str) -> ExchangeConfig {
+        ExchangeConfig {
+            exchange_id: crate::types::ExchangeId::Binance,
+            api_key: "k".into(),
+            api_secret: "s".into(),
+            passphrase: None,
+            testnet: true,
+            rest_base_url: server_uri.to_string(),
+            ws_url: "wss://stream.binancefuture.com/ws".into(),
+            rate_limit: RateLimitConfig {
+                requests_per_second: 1000,
+                orders_per_minute: 6000,
+                ws_messages_per_second: 50,
+            },
+            reconnect: ReconnectConfig {
+                max_retries: 1,
+                initial_backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_millis(100),
+                backoff_multiplier: 2.0,
+                circuit_breaker_threshold: 100,
+                circuit_breaker_reset: Duration::from_secs(60),
+            },
+            proxy: None,
+        }
+    }
+
+    async fn connected_futures_session(uri: &str) -> BinanceSession {
+        let session = BinanceSession::new(futures_mock_config(uri)).await.unwrap();
+        // BinanceSession::new 不做网络连接（懒连接），测试直联标志位即过
+        // connected 门（三方法与单撤同门的守卫一致）
+        *session.connected.lock().await = true;
+        session
+    }
+
+    /// 指向 wiremock 的现货会话配置：ws_url 不带 binancefuture（spot 口径，
+    /// config.rs URL 嗅探），rest_base_url 即现货 REST 基址 = mock server。
+    fn spot_mock_config(server_uri: &str) -> ExchangeConfig {
+        ExchangeConfig {
+            ws_url: "wss://stream.binance.com/ws".into(),
+            ..futures_mock_config(server_uri)
+        }
+    }
+
+    async fn connected_spot_session(uri: &str) -> BinanceSession {
+        let session = BinanceSession::new(spot_mock_config(uri)).await.unwrap();
+        *session.connected.lock().await = true;
+        session
+    }
+
+    /// 列表参数编码 snapshot：origClientOrderIdList 项 STRING 带引号、
+    /// orderIdList 项 LONG 无引号（可解析整数的 venue id 输出数字形式），
+    /// 非数字 venue id 退化字符串项交由交易所拒绝；白名单外字节（含 `/`）
+    /// 一律 %XX 大写十六进制。
+    #[test]
+    fn batch_cancel_list_param_encodes_string_and_number_arrays() {
+        let client = batch_cancel_list_param(&["abc123", "x/y"], true);
+        assert_eq!(client, "%5B%22abc123%22%2C%22x%2Fy%22%5D");
+        let venue = batch_cancel_list_param(&["77", "1234567"], false);
+        assert_eq!(venue, "%5B77%2C1234567%5D");
+        let fallback = batch_cancel_list_param(&["oid-x"], false);
+        assert_eq!(fallback, "%5B%22oid-x%22%5D");
+    }
+
+    /// 期货形状（官方 Cancel Multiple Orders）：DELETE /fapi/v1/batchOrders，
+    /// client 键单与 venue 键单重排进同一 symbol 的两行（各一发独立签名
+    /// 请求）；成功项带回撤后状态；双键皆无的单本地失败回执不占请求位
+    #[tokio::test]
+    async fn batch_cancel_dispatches_client_and_venue_lists_per_symbol() {
+        let server = MockServer::start().await;
+        let cid = Uuid::new_v4();
+        Mock::given(method("DELETE"))
+            .and(path("/fapi/v1/batchOrders"))
+            .and(query_param("symbol", "BTCUSDT"))
+            .and(query_param(
+                "origClientOrderIdList",
+                format!(r#"["{cid}"]"#),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "symbol": "BTCUSDT",
+                    "orderId": 1,
+                    "clientOrderId": cid.to_string(),
+                    "side": "BUY",
+                    "type": "LIMIT",
+                    "status": "CANCELED"
+                }
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/fapi/v1/batchOrders"))
+            .and(query_param("symbol", "BTCUSDT"))
+            .and(query_param("orderIdList", "[77]"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "symbol": "BTCUSDT",
+                    "orderId": 77,
+                    "side": "SELL",
+                    "type": "LIMIT",
+                    "status": "CANCELED"
+                }
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let session = connected_futures_session(&server.uri()).await;
+        let locates = vec![
+            OrderRef::by_client(Symbol::new("BTC/USDT"), OrderId(cid)),
+            OrderRef::by_venue(Symbol::new("BTC/USDT"), "77".into()),
+            OrderRef {
+                symbol: Symbol::new("BTC/USDT"),
+                venue_order_id: None,
+                client_order_id: None,
+            },
+        ];
+        let reports = session.cancel_batch_orders(&locates).await.unwrap();
+
+        assert!(reports[0].ok);
+        assert!(matches!(
+            reports[0].status,
+            Some(OrderStatus::Cancelled { .. })
+        ));
+        assert!(reports[1].ok);
+        // 无双键单：本地失败回执占原位置，合法单合并两发（expect 各 1 校验）
+        assert!(!reports[2].ok);
+        assert_eq!(
+            reports[2].error.as_deref(),
+            Some("cancel locate carries neither client nor venue order id")
+        );
+    }
+
+    /// 分片：11 单（同 symbol 同 venue 键）→ 2 发（BATCH_CANCEL_MAX=10 上限，
+    /// expect(2) 精确校验请求数）；响应与发送列表逐位 zip：第一发 10 项全部
+    /// CANCELED 且 locate 保序，第二发错误项保留 -2011 code+msg 原文
+    #[tokio::test]
+    async fn batch_cancel_chunks_beyond_ten_order_cap() {
+        let server = MockServer::start().await;
+        let first_list = format!(
+            "[{}]",
+            (0..10).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+        );
+        Mock::given(method("DELETE"))
+            .and(path("/fapi/v1/batchOrders"))
+            .and(query_param("orderIdList", first_list))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                (0..10)
+                    .map(|i| serde_json::json!({
+                        "symbol": "BTCUSDT",
+                        "orderId": i,
+                        "side": "BUY",
+                        "type": "LIMIT",
+                        "status": "CANCELED"
+                    }))
+                    .collect::<Vec<_>>()
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/fapi/v1/batchOrders"))
+            .and(query_param("orderIdList", "[10]"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "code": -2011, "msg": "Unknown order sent." }
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let session = connected_futures_session(&server.uri()).await;
+        let locates: Vec<OrderRef> = (0..11)
+            .map(|i| OrderRef::by_venue(Symbol::new("BTC/USDT"), i.to_string()))
+            .collect();
+        let reports = session.cancel_batch_orders(&locates).await.unwrap();
+
+        assert_eq!(reports.len(), 11);
+        // 逐位 zip：第一发 10 项全成功且 locate 保序
+        for (i, report) in reports.iter().take(10).enumerate() {
+            assert!(report.ok, "report {i} should be ok: {:?}", report.error);
+            assert_eq!(
+                report.locate.venue_order_id.as_deref(),
+                Some(i.to_string().as_str())
+            );
+        }
+        // 第二发错误项保留交易所原文
+        assert!(!reports[10].ok);
+        let err = reports[10].error.as_deref().unwrap();
+        assert!(err.contains("-2011"), "{err}");
+        assert!(err.contains("Unknown order sent."), "{err}");
+    }
+
+    /// 现货降级：v3 无 ID 列表批撤端点 → 串行逐单 DELETE /api/v3/order，
+    /// 首单被拒（-2011）不终止后续单，末单成功并带回撤后状态
+    #[tokio::test]
+    async fn spot_batch_cancel_falls_back_to_serial_single_cancels() {
+        let server = MockServer::start().await;
+        let cid = Uuid::new_v4();
+        Mock::given(method("DELETE"))
+            .and(path("/api/v3/order"))
+            .and(query_param("symbol", "BTCUSDT"))
+            .and(query_param("origClientOrderId", cid.to_string()))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "code": -2011,
+                "msg": "Unknown order sent."
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/v3/order"))
+            .and(query_param("symbol", "ETHUSDT"))
+            .and(query_param("orderId", "77"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "symbol": "ETHUSDT",
+                "orderId": 77,
+                "side": "SELL",
+                "type": "LIMIT",
+                "status": "CANCELED"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let session = connected_spot_session(&server.uri()).await;
+        let locates = vec![
+            OrderRef::by_client(Symbol::new("BTC/USDT"), OrderId(cid)),
+            OrderRef::by_venue(Symbol::new("ETH-USDT"), "77".into()),
+        ];
+        let reports = session.cancel_batch_orders(&locates).await.unwrap();
+
+        // 首单失败保留交易所原文（code+msg 不被本地错误吞掉）
+        assert!(!reports[0].ok);
+        let err = reports[0].error.as_deref().unwrap();
+        assert!(err.contains("-2011"), "{err}");
+        assert!(err.contains("Unknown order sent."), "{err}");
+        // 失败不终止后续：末单串行成功
+        assert!(reports[1].ok);
+        assert!(matches!(
+            reports[1].status,
+            Some(OrderStatus::Cancelled { .. })
+        ));
+    }
+
+    /// 全撤：撤前挂单数（openOrders 行数）→ DELETE allOpenOrders → 返回计数
+    #[tokio::test]
+    async fn cancel_all_counts_open_orders_then_deletes_all() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/fapi/v1/openOrders"))
+            .and(query_param("symbol", "BTCUSDT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "symbol": "BTCUSDT", "orderId": 1, "side": "BUY", "status": "NEW" },
+                { "symbol": "BTCUSDT", "orderId": 2, "side": "SELL", "status": "NEW" }
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/fapi/v1/allOpenOrders"))
+            .and(query_param("symbol", "BTCUSDT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 200,
+                "msg": "The operation of cancel all open order is done."
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let session = connected_futures_session(&server.uri()).await;
+        // symbol 归一：BASE/QUOTE 口径传入，query 线应是 BTCUSDT 连写
+        let count = session.cancel_all_open_orders("btc/usdt").await.unwrap();
+        assert_eq!(count, 2);
+    }
+
+    /// 精确查单：client id 优先派发 origClientOrderId，状态行复用既有映射
+    /// （PARTIALLY_FILLED → PartiallyFilled，avg_price 留给事件流）；venue id
+    /// 派发 orderId，订单不存在 -2013 原文上抛
+    #[tokio::test]
+    async fn fetch_order_maps_status_and_passes_venue_2013_through() {
+        let server = MockServer::start().await;
+        let cid = Uuid::new_v4();
+        Mock::given(method("GET"))
+            .and(path("/fapi/v1/order"))
+            .and(query_param("symbol", "BTCUSDT"))
+            .and(query_param("origClientOrderId", cid.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "symbol": "BTCUSDT",
+                "orderId": 42,
+                "clientOrderId": cid.to_string(),
+                "side": "BUY",
+                "type": "LIMIT",
+                "status": "PARTIALLY_FILLED",
+                "executedQty": "0.5"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/fapi/v1/order"))
+            .and(query_param("orderId", "99"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "code": -2013,
+                "msg": "Order does not exist."
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let session = connected_futures_session(&server.uri()).await;
+
+        let update = session
+            .fetch_order_detail(&OrderRef::by_client(Symbol::new("BTC/USDT"), OrderId(cid)))
+            .await
+            .unwrap();
+        assert_eq!(update.client_order_id, OrderId(cid));
+        if let OrderStatus::PartiallyFilled {
+            filled_qty,
+            avg_price,
+        } = update.status
+        {
+            assert_eq!(filled_qty, rust_decimal::Decimal::from_str("0.5").unwrap());
+            // REST 行不带均价（订单流事件为准）
+            assert!(
+                avg_price.is_zero(),
+                "REST 行不带均价，应落 0（终局均价以订单流事件为准）: {avg_price}"
+            );
+        } else {
+            panic!("expected PartiallyFilled, got {:?}", update.status);
+        }
+
+        let missing = session
+            .fetch_order_detail(&OrderRef::by_venue(Symbol::new("BTCUSDT"), "99".into()))
+            .await;
+        match missing {
+            Err(ExchangeError::ApiError { code, message }) => {
+                assert_eq!(code, -2013);
+                assert_eq!(message, "Order does not exist.");
+            }
+            other => panic!("expected ApiError(-2013), got {other:?}"),
+        }
     }
 }
