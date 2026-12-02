@@ -65,6 +65,7 @@ pub mod adapters;
 pub mod error;
 pub mod lifecycle;
 pub mod rate_limiter;
+pub mod session;
 pub mod sign;
 pub mod traits;
 pub mod types;
