@@ -19,6 +19,8 @@
 //! 函数（symbol 归一 / 成交号归一 / decimal 提取 / 合约域守卫）收录于本文件。
 
 pub(crate) mod account;
+/// 订单簿增量装配（WS diff 深度 + REST 快照衔接 + 断链自愈）
+mod book;
 pub(crate) mod config;
 pub(crate) mod derivatives;
 mod domain;
@@ -61,7 +63,7 @@ pub(crate) const STAGE1_CAPABILITIES: CapabilitySet = CapabilitySet {
     cancel_batch: true,
     cancel_all: true,
     fetch_order: true,
-    order_book: false,
+    order_book: true,
     mark_price_stream: false,
     derivatives_data: true,
     account_view: false,
@@ -102,6 +104,10 @@ pub struct BinanceSession {
     event_tx: Sender<ExchangeEvent>,
     /// take_event_rx 的单次配发（Mutex<Option<_>> 支撑 &self 签名）
     event_rx: Mutex<Option<Receiver<ExchangeEvent>>>,
+    /// 订单簿手柄表（symbol → 共享簿）。std Mutex：subscribe_book 临界区内无 await
+    books: std::sync::Mutex<HashMap<String, Arc<tokio::sync::RwLock<axon_book::Book>>>>,
+    /// 订单簿维护任务句柄（disconnect 时统一 abort，避免孤儿任务继续重连）
+    book_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl BinanceSession {
@@ -140,6 +146,8 @@ impl BinanceSession {
             kline_interval: Arc::new(std::sync::Mutex::new("1m".to_string())),
             event_tx,
             event_rx: Mutex::new(Some(event_rx)),
+            books: std::sync::Mutex::new(HashMap::new()),
+            book_handles: Mutex::new(Vec::new()),
         })
     }
 
@@ -331,6 +339,12 @@ impl ExchangeSession for BinanceSession {
         if let Some(handle) = self.user_stream_handle.lock().await.take() {
             handle.abort();
         }
+        // 停掉订单簿维护任务并清空手柄表：遗留簿已无增量来源，重连后重新订阅建簿
+        let book_tasks: Vec<JoinHandle<()>> = self.book_handles.lock().await.drain(..).collect();
+        for handle in book_tasks {
+            handle.abort();
+        }
+        self.books.lock().expect("books poisoned").clear();
         // 释放 listenKey：服务端在停止续期后仍会保留它一段时间，主动 DELETE 才是干净收尾。
         // listenKey 只走内存，任何分支都不打印它的值。
         if self.listen_key.lock().take().is_some() {
@@ -511,7 +525,7 @@ mod tests {
         assert!(caps.cancel_batch);
         assert!(caps.cancel_all);
         assert!(caps.fetch_order);
-        assert!(!caps.order_book);
+        assert!(caps.order_book);
         assert!(!caps.mark_price_stream);
         assert!(!caps.account_view);
         // exchange 在 ExchangeSession / AccountQuery 双 trait 同名，显式消歧。

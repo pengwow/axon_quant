@@ -58,16 +58,18 @@ impl Book {
         }
     }
 
-    /// 增量应用。CRITICAL 校验（Binance 官方语义）：
-    ///   1) delta.u == book.last_update_id + 1（或快照豁免段）；
-    ///   2) 合约流再校验 delta.pu == book.last_update_id；
-    ///   3) 失败 → Stale。
+    /// 增量应用。CRITICAL 校验（Binance 官方衔接规则）：
+    ///   1) 丢弃 `u < lastUpdateId` 的事件（调用方责任，见 replay_buffered）；
+    ///   2) 首个可应用事件允许 `U <= N+1 <= u`（可能横跨快照点，其 pu 是上一事件的
+    ///      u，通常 < N —— 因此**首事件对 pu 豁免**）；
+    ///   3) 其后每个事件必须 `U == 上一事件 u + 1` 且 `pu == 上一事件 u`；
+    ///   4) 事件完全落在快照内（`u == N`）视为已在快照中，直接接受；
+    ///   5) 任一校验失败 → Stale（废簿重建）。
     ///
-    /// Binance depth 流官方衔接规则是 `U <= lastUpdateId + 1 <= u`：
-    /// 首个可应用增量允许覆盖快照尾部，之后每个事件必须紧接上一事件。
-    /// 这里把两者合并成一个窗口判断（`u == last+1` 已被窗口包含）。
+    /// 首事件豁免是必需的：快照落在两条增量之间时，缓存里的首个事件 pu 指向
+    /// 快照之前的 u，若仍强制 `pu == last` 会永久 Stale 重建循环（真实行情常态）。
     ///
-    /// ponytail: spot 流没有 pu 字段（恒为 0，走首事件豁免），窗口两端都宽松；
+    /// ponytail: spot 流没有 pu 字段（恒为 0，走豁免），窗口两端都宽松；
     /// 若上游真的重放重叠事件，会被接受并重复覆盖同价位 —— 结果仍幂等（同价位覆盖
     /// 不产生偏差）。Binance 推送本身有序且不重放，已知上限可接受；要严格对齐
     /// 逐事件递增需接一手游标，等出现重放证据再补。
@@ -75,9 +77,17 @@ impl Book {
     /// 校验全部在前，任一失败直接返回，**簿不被修改**。
     pub fn apply(&mut self, d: &DepthDelta) -> Result<(), ApplyError> {
         let next = self.last_update_id + 1;
-        let contiguous =
-            d.final_update_id == next || (d.first_update_id <= next && d.final_update_id >= next);
-        let pu_ok = d.prev_final_update_id == 0 || d.prev_final_update_id == self.last_update_id;
+        // 仅快照后第一条事件为真（first_usable_update_id 恒为 N+1）
+        let first_after_snapshot = self.last_update_id == self.first_usable_update_id - 1;
+        let contiguous = d.final_update_id == next
+            || (d.first_update_id <= next && d.final_update_id >= next)
+            // 官方步骤 5：事件完全落在快照内（u == N）时无需再套递推约束
+            || (first_after_snapshot
+                && d.first_update_id <= self.last_update_id
+                && d.final_update_id >= self.last_update_id);
+        let pu_ok = first_after_snapshot
+            || d.prev_final_update_id == 0
+            || d.prev_final_update_id == self.last_update_id;
         if !(contiguous && pu_ok) {
             return Err(ApplyError::Stale);
         }
@@ -131,10 +141,11 @@ fn apply_side(side: &mut BookSide, updates: &[(Decimal, Decimal)], is_bid: bool)
 
 /// 维持不变量：bids 按价格降序，asks 按价格升序，best 恒在首位
 fn sort_side(levels: &mut [PriceLevel], is_bid: bool) {
+    use std::cmp::Reverse;
     if is_bid {
-        levels.sort_by(|a, b| b.price.cmp(&a.price));
+        levels.sort_by_key(|l| Reverse(l.price));
     } else {
-        levels.sort_by(|a, b| a.price.cmp(&b.price));
+        levels.sort_by_key(|l| l.price);
     }
 }
 
@@ -210,15 +221,52 @@ mod tests {
     #[test]
     fn wrong_pu_returns_stale() {
         let mut b = snap();
+        // 先建立正常链（last → 101），链条中断（pu 指向 42）必须判废
+        b.apply(&DepthDelta {
+            first_update_id: 101,
+            final_update_id: 101,
+            prev_final_update_id: 100,
+            bids: vec![],
+            asks: vec![],
+        })
+        .unwrap();
         assert_eq!(
             b.apply(&DepthDelta {
-                first_update_id: 101,
-                final_update_id: 101,
+                first_update_id: 102,
+                final_update_id: 102,
                 prev_final_update_id: 42,
                 bids: vec![],
                 asks: vec![],
             }),
             Err(ApplyError::Stale)
         );
+    }
+
+    /// 快照落在增量流中间：首事件 U=99 / u=105 / pu=98（pu < N=100）必须接受，
+    /// 否则真实行情下每次快照都会永久 Stale 重建循环。
+    #[test]
+    fn first_event_bridging_pu_below_snapshot_is_accepted() {
+        let mut b = snap();
+        b.apply(&DepthDelta {
+            first_update_id: 99,
+            final_update_id: 105,
+            prev_final_update_id: 98,
+            bids: vec![(d("100.5"), d("4"))],
+            asks: vec![],
+        })
+        .unwrap();
+        assert_eq!(b.last_update_id, 105);
+        assert_eq!(b.best_bid(), Some(d("100.5")));
+        assert_eq!(b.best_ask(), Some(d("101")));
+        // 首事件之后恢复严格递推：U=106 承接 u=105 才可继续
+        b.apply(&DepthDelta {
+            first_update_id: 106,
+            final_update_id: 106,
+            prev_final_update_id: 105,
+            bids: vec![],
+            asks: vec![],
+        })
+        .unwrap();
+        assert_eq!(b.last_update_id, 106);
     }
 }

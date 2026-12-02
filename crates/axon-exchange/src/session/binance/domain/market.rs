@@ -60,4 +60,12 @@ impl MarketDataStream for BinanceSession {
             message: "instrument_rules not available before M2".into(),
         })
     }
+
+    async fn subscribe_book(
+        &self,
+        symbol: Symbol,
+    ) -> Result<std::sync::Arc<tokio::sync::RwLock<axon_book::Book>>> {
+        // 固有方法优先于 trait 方法解析，与 take_market_rx 同型，不构成递归
+        self.subscribe_book(symbol).await
+    }
 }

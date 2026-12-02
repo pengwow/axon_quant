@@ -290,6 +290,14 @@ impl BinanceSession {
         }
     }
 
+    /// 订单簿订阅（装配逻辑全在 book.rs；此处只做能力面 → 会话固有方法的落点）
+    pub(crate) async fn subscribe_book(
+        &self,
+        symbol: Symbol,
+    ) -> Result<Arc<tokio::sync::RwLock<axon_book::Book>>, ExchangeError> {
+        super::book::subscribe_book(self, symbol).await
+    }
+
     /// 拉 K 线（公开端点；合约域判定收口 endpoints.futures_rest）
     pub(crate) async fn fetch_ohlcv(
         &self,
