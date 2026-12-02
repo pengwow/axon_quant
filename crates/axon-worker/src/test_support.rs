@@ -4,10 +4,10 @@
 //! （崩溃恢复全链路演练）。设计原则是「测试可见的假交易所」：
 //!
 //! - 所有账本状态集中在 [`MockExchange`]，测试经 [`MockHandle`] 直接读写
-//!   （会话/适配器被 move 进网关后不再持有具体类型，state Arc 是测试侧的
+//!   （session 被 move 进网关后不再持有具体类型，state Arc 是测试侧的
 //!   唯一控制通道，这也顺便验证了网关与 REST 快照共享同一装配物）；
 //! - WS 消息由测试经 [`MockHandle::push_message`] 注入，模拟交易所推送；
-//! - `send_order` 只记录不成交——成交必须由测试显式注入 `OrderUpdate`，
+//! - `submit_order` 只记录不成交——成交必须由测试显式注入 `OrderUpdate`，
 //!   时间序完全可预测，方便做崩溃恢复演练。
 
 use std::collections::HashMap;
@@ -20,7 +20,6 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::{Receiver, Sender};
 
 use axon_core::Bar;
-use axon_exchange::ExchangeAdapter;
 use axon_exchange::ability::account::AccountQuery;
 use axon_exchange::ability::derivatives::DerivativesData;
 use axon_exchange::ability::execution::{Execution, SubmitAck};
@@ -32,9 +31,9 @@ use axon_exchange::ability::types::{
 };
 use axon_exchange::error::ExchangeError;
 use axon_exchange::types::{
-    AccountBalance, AccountInfo, DepthSnapshot, ExchangeId, FundingRate, Kline, LeverageBracket,
-    LongShortRatio, MarginType, OpenInterest, Order, OrderId, OrderStatus, OrderUpdate, Position,
-    PositionMode, Symbol, Ticker, TimeInForce, UserTrade, WsMessage,
+    AccountBalance, AccountInfo, ExchangeId, FundingRate, Kline, LeverageBracket, LongShortRatio,
+    MarginType, OpenInterest, Order, OrderStatus, OrderUpdate, Position, PositionMode, Symbol,
+    Ticker, TimeInForce, UserTrade, WsMessage,
 };
 
 /// mock 的全部账本状态（测试经 [`MockHandle`] 直接读写；Task 0.6 由 MockState 更名，
@@ -74,196 +73,12 @@ impl MockHandle {
     }
 }
 
-/// 造一个「adapter Arc + 测试句柄」对
-///
-/// adapter 交给网关（WS 流 + REST 快照都从它走），handle 留在测试里模拟
-/// 交易所侧行为——两者看到的是同一份状态。
-pub(crate) fn mock_exchange(
-    exchange_id: ExchangeId,
-) -> (
-    Arc<tokio::sync::Mutex<Box<dyn ExchangeAdapter>>>,
-    MockHandle,
-) {
-    let (message_tx, rx) = mpsc::channel(256);
-    let state = Arc::new(Mutex::new(MockExchange {
-        positions: Vec::new(),
-        account: AccountInfo {
-            total_balance: Decimal::from(10_000),
-            available_balance: Decimal::from(10_000),
-            unrealized_pnl: Decimal::ZERO,
-            margin_used: Decimal::ZERO,
-            initial_margin: Decimal::ZERO,
-            maintenance_margin: Decimal::ZERO,
-            position_mode: PositionMode::Net,
-            as_of_ms: 0,
-        },
-        trades: Vec::new(),
-        sent_orders: Vec::new(),
-        ohlcv: Vec::new(),
-        message_tx,
-    }));
-    let adapter = MockAdapter {
-        exchange_id,
-        market_data_rx: Mutex::new(Some(rx)),
-        state: Arc::clone(&state),
-    };
-    (
-        Arc::new(tokio::sync::Mutex::new(Box::new(adapter))),
-        MockHandle(state),
-    )
-}
-
-/// 最小可用的交易所适配器 mock
-struct MockAdapter {
-    exchange_id: ExchangeId,
-    /// 行情 / 回报读端（`market_data_rx(&self)` 是借用，单次消费用内部可变性表达）
-    market_data_rx: Mutex<Option<mpsc::Receiver<WsMessage>>>,
-    /// 与 [`MockHandle`] 共享的账本
-    state: Arc<Mutex<MockExchange>>,
-}
-
-#[async_trait]
-impl ExchangeAdapter for MockAdapter {
-    fn exchange_id(&self) -> ExchangeId {
-        self.exchange_id
-    }
-
-    async fn connect(&mut self) -> Result<(), ExchangeError> {
-        Ok(())
-    }
-
-    async fn disconnect(&mut self) -> Result<(), ExchangeError> {
-        Ok(())
-    }
-
-    async fn subscribe(&mut self, _symbols: &[Symbol]) -> Result<(), ExchangeError> {
-        Ok(())
-    }
-
-    async fn send_order(&mut self, order: Order) -> Result<OrderId, ExchangeError> {
-        // 真实 adapter 只透传 client order id（交易所侧 orderId 被吞），mock 同样口径。
-        let client_order_id = order.client_order_id;
-        self.state.lock().unwrap().sent_orders.push(order);
-        Ok(client_order_id)
-    }
-
-    async fn cancel_order(&mut self, _order_id: OrderId) -> Result<(), ExchangeError> {
-        Ok(())
-    }
-
-    async fn get_balance(&self) -> Result<HashMap<String, AccountBalance>, ExchangeError> {
-        Ok(HashMap::new())
-    }
-
-    async fn get_positions(&self) -> Result<Vec<Position>, ExchangeError> {
-        Ok(self.state.lock().unwrap().positions.clone())
-    }
-
-    fn get_depth(&self, _symbol: &Symbol) -> Option<DepthSnapshot> {
-        None
-    }
-
-    fn get_ticker(&self, _symbol: &Symbol) -> Option<Ticker> {
-        None
-    }
-
-    fn market_data_rx(&self) -> mpsc::Receiver<WsMessage> {
-        self.market_data_rx
-            .lock()
-            .unwrap()
-            .take()
-            .expect("market_data_rx 只能取一次（单消费者语义）")
-    }
-
-    // === 未用能力：返回显式错误，被误用到测试里立刻暴露 ===
-
-    async fn set_leverage(&self, _symbol: &str, _leverage: u8) -> Result<(), ExchangeError> {
-        Err(ExchangeError::ApiError {
-            code: -1,
-            message: "mock adapter 不支持杠杆".into(),
-        })
-    }
-
-    async fn set_margin_type(
-        &self,
-        _symbol: &str,
-        _margin_type: MarginType,
-    ) -> Result<(), ExchangeError> {
-        Err(ExchangeError::ApiError {
-            code: -1,
-            message: "mock adapter 不支持保证金模式".into(),
-        })
-    }
-
-    async fn get_leverage_brackets(
-        &self,
-        _symbol: &str,
-    ) -> Result<Vec<LeverageBracket>, ExchangeError> {
-        Err(ExchangeError::ApiError {
-            code: -1,
-            message: "mock adapter 不支持杠杆分层".into(),
-        })
-    }
-
-    async fn set_position_mode(&self, _hedge_mode: bool) -> Result<(), ExchangeError> {
-        Err(ExchangeError::ApiError {
-            code: -1,
-            message: "mock adapter 不支持持仓模式".into(),
-        })
-    }
-
-    async fn get_funding_rate(&self, _symbol: &str) -> Result<FundingRate, ExchangeError> {
-        Err(ExchangeError::ApiError {
-            code: -1,
-            message: "mock adapter 不支持资金费率".into(),
-        })
-    }
-
-    async fn get_account_info(&self) -> Result<AccountInfo, ExchangeError> {
-        Ok(self.state.lock().unwrap().account.clone())
-    }
-
-    async fn get_open_interest(&self, _symbol: &str) -> Result<OpenInterest, ExchangeError> {
-        Err(ExchangeError::ApiError {
-            code: -1,
-            message: "mock adapter 不支持持仓量".into(),
-        })
-    }
-
-    async fn get_long_short_ratio(&self, _symbol: &str) -> Result<LongShortRatio, ExchangeError> {
-        Err(ExchangeError::ApiError {
-            code: -1,
-            message: "mock adapter 不支持多空比".into(),
-        })
-    }
-
-    async fn fetch_ohlcv(
-        &self,
-        _symbol: &Symbol,
-        _interval: &str,
-        _limit: usize,
-    ) -> Result<Vec<Bar>, ExchangeError> {
-        Ok(self.state.lock().unwrap().ohlcv.clone())
-    }
-
-    /// REST 逐笔成交：全量返回（`since` 过滤需要时测试侧再补）
-    async fn fetch_my_trades(
-        &self,
-        _symbol: &Symbol,
-        _since_ms: Option<i64>,
-        _limit: u32,
-    ) -> Result<Vec<UserTrade>, ExchangeError> {
-        Ok(self.state.lock().unwrap().trades.clone())
-    }
-}
-
 // === MockSession：ExchangeSession 装配面（Task 0.6）===
 
 /// Bar → 契约 Kline 的本地转换：与 axon-exchange/session 的 `klines_from_bars`
 /// 同语义（毫秒截断、统一按已收盘标记）。该转换器在 axon-exchange 内是
 /// pub(crate)，跨 crate 不可见，mock 需要一份同语义小镜像；拆桥重写 K 线
 /// 来源后随冻结层一起消失。
-#[allow(dead_code)] // 仅被 MockSession 的 dead trait 实现引用，Task 0.5 翻转后移除
 fn klines_from_bars(symbol: &Symbol, interval: &str, bars: Vec<Bar>) -> Vec<Kline> {
     bars.into_iter()
         .map(|bar| Kline {
@@ -285,7 +100,6 @@ fn klines_from_bars(symbol: &Symbol, interval: &str, bars: Vec<Bar>) -> Vec<Klin
 /// OrderSpec → 冻结层 Order 的本地转换：与 axon-exchange/session 的
 /// `order_from_spec` 同语义（hedge 标志显式拒绝防语义静默漂移、TIF 缺省 Gtc、
 /// meta 空——client id 回填映射由上报方自持）。
-#[allow(dead_code)] // 仅被 MockSession 的 dead trait 实现引用，Task 0.5 翻转后移除
 fn order_from_spec(spec: OrderSpec, exchange: ExchangeId) -> Result<Order, ExchangeError> {
     if spec.reduce_only || spec.post_only {
         return Err(ExchangeError::ApiError {
@@ -310,7 +124,6 @@ fn order_from_spec(spec: OrderSpec, exchange: ExchangeId) -> Result<Order, Excha
 /// 装配面。与旧 adapter 链路的差异只在装配形式——账本行为、通道注入语义与
 /// 旧 mock 完全一致；四域 trait 逐方法委托 inner，事件/行情读端为单次配发
 /// （与 BinanceSession 同模式）。
-#[allow(dead_code)] // Task 0.5 翻转调用点之前暂无消费方（本 commit 为纯加法）
 struct MockSession {
     exchange: ExchangeId,
     /// 原堆存储：状态机原样保留（即旧 MockState，本轮仅更名）
@@ -610,7 +423,6 @@ impl DerivativesData for MockSession {
 ///
 /// session 交给消费方（事件流 + 执行域动作同源），handle 留在测试里模拟
 /// 交易所侧行为——两者看到的是同一份账本状态。
-#[allow(dead_code)] // Task 0.5 翻转调用点之前暂无消费方（本 commit 为纯加法）
 pub(crate) fn mock_session(
     exchange_id: ExchangeId,
 ) -> (

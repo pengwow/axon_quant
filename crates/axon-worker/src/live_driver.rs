@@ -40,7 +40,7 @@ use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use tokio::sync::mpsc;
 
 use axon_core::Instrument;
-use axon_exchange::ExchangeAdapter;
+use axon_exchange::ability::session::ExchangeSession;
 use axon_exchange::types::{Side as ExchangeSide, Symbol as ExchangeSymbol};
 use axon_kernel::{
     InstrumentMode, Journal, Kernel, KernelConfig, KernelError, ManifestPosition, RunManifest,
@@ -100,8 +100,8 @@ pub struct LiveDriver {
     pump: KernelPump,
     /// instrument → 交易所 symbol 反查表，缺口补灌按 `gap.instrument` 找 fetch 入参
     by_instrument: Vec<(Instrument, ExchangeSymbol)>,
-    /// REST 专用网关（断线缺口补灌）：与 sink 内主网关共享 adapter，但不取
-    /// `market_data_rx` 单消费者通道，也从不 poll
+    /// REST 专用网关（断线缺口补灌）：与 sink 内主网关共享 session，但不取
+    /// `take_market_rx` 单消费者通道，也从不 poll
     rest_gateway: ExchangeGateway,
     /// 统一内核；`tick` / `snapshot` / `shutdown` 要求已启动
     kernel: Option<Kernel>,
@@ -121,7 +121,7 @@ impl LiveDriver {
     ///
     /// v1 仅支持永续 + 钱包口径，其余配置直接报错（现货请走原 StrategyLoop）。
     pub fn new(
-        adapter: Arc<tokio::sync::Mutex<Box<dyn ExchangeAdapter>>>,
+        session: Arc<tokio::sync::Mutex<Box<dyn ExchangeSession>>>,
         config: KernelConfig,
         accounting: AccountingMode,
         shadow_cash: f64,
@@ -139,8 +139,9 @@ impl LiveDriver {
         if symbols.is_empty() {
             return Err("至少需要一个交易品种".to_string());
         }
-        // 行情订阅按 config.interval 参数化（见 BinanceAdapter::with_kline_interval），
-        // 非法周期串会被 Binance 静默忽略（订阅成功、零推送），构造期拒绝
+        // 行情订阅按 config.interval 参数化（粒度由装配期
+        // BinanceSession::with_kline_interval 钉进冻结层桥接），非法周期串会被
+        // Binance 静默忽略（订阅成功、零推送），构造期拒绝
         if interval_to_nanos(&config.interval).is_none() {
             return Err(format!(
                 "不支持的 interval 周期串（只认小写 s/m/h/d/w 后缀，如 \"1m\"/\"15m\"/\"1h\"）: {}",
@@ -160,10 +161,24 @@ impl LiveDriver {
         let symbols = symbols.into_iter().map(ExchangeSymbol).collect();
 
         // fan-out 接收端交给 pump（按构造口径解析品种），发送端交给网关；
-        // 另备一个 REST 专用网关，只做断线缺口的历史 bar 补拉
+        // 另备一个 REST 专用网关，只做断线缺口的历史 bar 补拉。
+        // 统一事件通道在装配期单次取走：M0 的回报沿 WsMessage 通路进入 sink，
+        // ExchangeEvent 的消费方是 Task 1.2 的重连循环，这里只挂占位 drain 防堆积。
         let (fanout_tx, fanout_rx) = mpsc::channel(FANOUT_CHANNEL_CAPACITY);
-        let gateway = ExchangeGateway::shared(adapter.clone())?.with_market_data_fanout(fanout_tx);
-        let rest_gateway = ExchangeGateway::shared_rest_only(adapter)?;
+        let event_rx = session.blocking_lock().take_event_rx();
+        if let Some(mut event_rx) = event_rx {
+            // 占位 drain 的 tokio::spawn 需要存在 ambient runtime；LiveDriver 通常
+            // 在无 runtime 的同步线程上构造（pyo3 / 测试），此时跳过——通道无
+            // 生产者（M0 会话不注入 ExchangeEvent），不消费也不会堆积。
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    // ponytail: M0 占位 drain（事件直接丢弃），Task 1.2 重连循环替换
+                    while event_rx.recv().await.is_some() {}
+                });
+            }
+        }
+        let gateway = ExchangeGateway::shared(session.clone())?.with_market_data_fanout(fanout_tx);
+        let rest_gateway = ExchangeGateway::shared_rest_only(session)?;
         let pump = KernelPump::with_instrument_mode(fanout_rx, config.instrument_mode);
         Ok(Self {
             config,
@@ -219,7 +234,7 @@ impl LiveDriver {
         let mut gateway = gateway;
         let outcome = gateway
             .connect_sync()
-            .and_then(|()| gateway.subscribe(&self.symbols));
+            .and_then(|()| gateway.subscribe(&self.symbols, &self.config.interval));
         // 成败都放回：调用方对失败可整体重试
         self.gateway = Some(gateway);
         outcome
@@ -741,7 +756,7 @@ mod tests {
     use axon_oms::Side as OmsSide;
     use chrono::{DateTime, Utc};
 
-    use crate::test_support::{MockHandle, mock_exchange};
+    use crate::test_support::{MockHandle, mock_session};
 
     const START: i64 = 1_700_000_000_000_000_000;
     const ONE_MIN: i64 = 60_000_000_000;
@@ -937,9 +952,9 @@ mod tests {
     /// T1：起跑 → 行情 → 下单 → 成交 → 对账 clean
     #[test]
     fn live_start_roundtrip_reconciles() {
-        let (adapter, handle) = mock_exchange(ExchangeId::Binance);
+        let (session, handle) = mock_session(ExchangeId::Binance);
         let mut driver = LiveDriver::new(
-            adapter,
+            session,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -981,9 +996,9 @@ mod tests {
     #[test]
     fn resume_replays_reconciles_and_wires_gateway() {
         // ── 首跑：bar0 建仓 + 成交，然后硬崩 ──
-        let (adapter_a, handle_a) = mock_exchange(ExchangeId::Binance);
+        let (session_a, handle_a) = mock_session(ExchangeId::Binance);
         let mut driver = LiveDriver::new(
-            adapter_a,
+            session_a,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -1004,8 +1019,8 @@ mod tests {
         // 模拟 kill -9：同步线程，plain drop 即崩溃（无 spawn 任务要泄漏）
         drop(driver);
 
-        // ── 新建 mock：market_data_rx 只能 take 一次，必须换新 adapter ──
-        let (adapter_b, handle_b) = mock_exchange(ExchangeId::Binance);
+        // ── 新建 mock：行情通道只能 take 一次，必须换新 session ──
+        let (session_b, handle_b) = mock_session(ExchangeId::Binance);
         {
             // 搬运交易所持久状态（订单簿记忆不搬：sent_orders 从零开始）
             let src = handle_a.state();
@@ -1017,7 +1032,7 @@ mod tests {
 
         // ── 恢复：重演 + 对账 + 守卫 ──
         let mut driver = LiveDriver::new(
-            adapter_b.clone(),
+            session_b.clone(),
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -1067,11 +1082,11 @@ mod tests {
     /// resume 从 journal manifest 读回同一基线——兜底值错也不影响对账放行
     #[test]
     fn start_pins_shadow_baseline_to_venue_cash() {
-        let (adapter, handle) = mock_exchange(ExchangeId::Binance);
+        let (session, handle) = mock_session(ExchangeId::Binance);
         // 交易所真实余额 4881.9，明显 ≠ 构造传入的兜底 10_000
         handle.state().account.total_balance = Decimal::new(48819, 1);
         let mut driver = LiveDriver::new(
-            adapter,
+            session,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -1101,7 +1116,7 @@ mod tests {
         // 硬崩 → 新驱动（兜底基线仍是错的 10_000）→ resume 从 manifest 首行
         // 读回首跑基线 4881.9 → 对账 clean；若按兜底值重演必然 cash_break
         drop(driver);
-        let (adapter_b, handle_b) = mock_exchange(ExchangeId::Binance);
+        let (session_b, handle_b) = mock_session(ExchangeId::Binance);
         {
             let src = handle.state();
             let mut dst = handle_b.state();
@@ -1110,7 +1125,7 @@ mod tests {
             dst.trades = src.trades.clone();
         }
         let mut driver = LiveDriver::new(
-            adapter_b,
+            session_b,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -1129,7 +1144,7 @@ mod tests {
     /// T4：start 前交易所已有持仓 → 干净起点守卫拒绝，网关放回后清仓可整体重试
     #[test]
     fn start_rejects_leftover_positions() {
-        let (adapter, handle) = mock_exchange(ExchangeId::Binance);
+        let (session, handle) = mock_session(ExchangeId::Binance);
         handle.state().positions.push(Position {
             symbol: ExchangeSymbol(SYMBOL.into()),
             side: ExchangeSide::Buy,
@@ -1143,7 +1158,7 @@ mod tests {
             initial_margin: None,
         });
         let mut driver = LiveDriver::new(
-            adapter,
+            session,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -1170,7 +1185,7 @@ mod tests {
     /// T5：adopt 模式起跑 → 接管交易所残留持仓进影子账本 → manifest 落盘 → 对账 clean
     #[test]
     fn start_adopt_leftover_positions() {
-        let (adapter, handle) = mock_exchange(ExchangeId::Binance);
+        let (session, handle) = mock_session(ExchangeId::Binance);
         handle.state().positions.push(Position {
             symbol: ExchangeSymbol(SYMBOL.into()),
             side: ExchangeSide::Buy,
@@ -1184,7 +1199,7 @@ mod tests {
             initial_margin: None,
         });
         let mut driver = LiveDriver::new(
-            adapter,
+            session,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -1224,7 +1239,7 @@ mod tests {
     #[test]
     fn resume_after_adopt_seeds_initial_positions() {
         // ── 首跑：mock 残留 30 张多头 → adopt 起跑 → bar1 加仓成交 → 硬崩 ──
-        let (adapter_a, handle_a) = mock_exchange(ExchangeId::Binance);
+        let (session_a, handle_a) = mock_session(ExchangeId::Binance);
         handle_a.state().positions.push(Position {
             symbol: ExchangeSymbol(SYMBOL.into()),
             side: ExchangeSide::Buy,
@@ -1238,7 +1253,7 @@ mod tests {
             initial_margin: None,
         });
         let mut driver = LiveDriver::new(
-            adapter_a,
+            session_a,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -1273,7 +1288,7 @@ mod tests {
         drop(driver);
 
         // ── 新建 mock 搬运状态 → resume：重演 manifest 播种 30 + journal 成交 +30 ──
-        let (adapter_b, handle_b) = mock_exchange(ExchangeId::Binance);
+        let (session_b, handle_b) = mock_session(ExchangeId::Binance);
         {
             let src = handle_a.state();
             let mut dst = handle_b.state();
@@ -1282,7 +1297,7 @@ mod tests {
             dst.trades = src.trades.clone();
         }
         let mut driver = LiveDriver::new(
-            adapter_b,
+            session_b,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,

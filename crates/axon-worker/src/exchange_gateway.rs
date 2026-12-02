@@ -1,64 +1,70 @@
-//! async `ExchangeAdapter` → sync [`LiveOrderGateway`] 桥接（M5 testnet 阶段）
+//! 能力会话 `ExchangeSession`（`axon_exchange::ability::session`）→ sync
+//! [`LiveOrderGateway`] 桥接（M0 切换态）
 //!
 //! 内核主回路是同步的（见 [`crate::live_sink`] 模块文档），而
-//! [`axon_exchange::ExchangeAdapter`] 全是 async。本模块用一个内部 tokio
-//! Runtime + `block_on` 把内核需要的三件事桥成同步：下单、撤单、拉回报。
+//! [`axon_exchange::ability::session::ExchangeSession`] 的域接口多为 async。
+//! 本模块用一个内部 tokio Runtime + `block_on` 把内核需要的三件事桥成同步：
+//! 下单、撤单、拉回报。
 //!
 //! # 两条必须知道的约束
 //!
 //! 1. **只在同步上下文使用**：`place` / `cancel` / `poll_updates` 内部走
 //!    `block_on` + `blocking_lock`，在 async 任务里调用会 panic。构造函数同理，
-//!    必须在 runtime 之外调用（它会创建自己的 Runtime，并在此时取走 adapter 的
-//!    单消费者行情通道 —— `market_data_rx` 内部用 `blocking_lock`，放在 async
-//!    的 `connect` 里取会在 runtime 内 panic）。
+//!    必须在 runtime 之外调用（它会创建自己的 Runtime，并在此时取走 session 的
+//!    单消费者行情通道 —— Binance 桥接的 `take_market_rx` 内部用 `blocking_lock`，
+//!    放在 async 的 `connect` 里取会在 runtime 内 panic）。
 //! 2. **累计量要转成增量**：交易所回报的是**累计**成交量，而
 //!    [`VenueUpdate::fill_quantity`] 要求**本次增量**。转换状态存在 `last_filled`
 //!    里，按 OMS 订单号累积；累计量没有增长的回报（重复投递、撤单回报）直接跳过。
 //!
 //! # 已知缺口（testnet 冒烟会暴露，接线前必须补）
 //!
-//! - `ExchangeAdapter::send_order` 只回传 client order id（交易所侧 orderId 被
-//!   adapter 内部日志吞掉），所以 [`GatewayAck::venue_order_id`] 填的是 client
+//! - 桥接期 session 的 `SubmitAck` 拿不到交易所侧 orderId（冻结层把响应里的
+//!   orderId 吞掉了），所以 [`GatewayAck::venue_order_id`] 填的是 client
 //!   order id；
-//! - `axon_exchange::OrderUpdate` 的手续费来自合约回报的 `n` 字段（本笔增量），
+//! - 回报的手续费来自 Binance 合约回报的 `n` 字段（本笔增量），
 //!   [`VenueUpdate::fee`] 直接透传；现货 `executionReport` 因返佣币可能是 BNB，
-//!   adapter 填 0，现货影子账本仍会少记手续费；
+//!   桥接层填 0，现货影子账本仍会少记手续费；
 //! - 「网关独占行情通道」已由 [`ExchangeGateway::with_market_data_fanout`] 解决：live 主
 //!   回路接上 fan-out 通道后，`poll_updates` 把行情类消息转发给 [`crate::KernelPump`]，
 //!   网关只留下回报；未接 fan-out（paper 等独立使用）时行情直接丢弃。
 //!
 //! 崩溃恢复编排（[`crate::live_driver`]）还需要拿 REST 快照对账，本模块把
-//! `get_positions` / `get_account_info` / `fetch_my_trades` 包成了同步方法；
-//! REST 快照与 WS 回报流共享同一个 adapter（[`ExchangeGateway::shared`]），不会多建连接。
+//! `account().positions` / `account().account_view` / `execution().my_trades`
+//! 包成了同步方法；REST 快照与 WS 回报流共享同一个 session
+//! （[`ExchangeGateway::shared`]），不会多建连接。
 //!
-//! Binance 合约的 user data stream（`ORDER_TRADE_UPDATE`）已在 adapter 内实现，
-//! 回报与行情共用同一条通道，因此上面的「单消费者」约束仍然成立。
+//! Binance 合约的 user data stream（`ORDER_TRADE_UPDATE`）已由冻结层 adapter
+//! 桥接实现，回报与行情共用同一条通道，因此上面的「单消费者」约束仍然成立。
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axon_core::{Bar, Timestamp};
-use axon_exchange::ExchangeAdapter;
+use axon_core::{Bar, Price, Quantity, Timestamp};
+use axon_exchange::ability::execution::SubmitAck;
+use axon_exchange::ability::session::ExchangeSession;
+use axon_exchange::ability::types::{OrderRef, OrderSpec};
 use axon_exchange::types::{
-    AccountInfo, ExchangeId, Order as ExchangeOrder, OrderId as ExchangeOrderId,
-    OrderStatus as ExchangeOrderStatus, OrderType as ExchangeOrderType, Position,
-    Side as ExchangeSide, Symbol as ExchangeSymbol, Ticker, TimeInForce, UserTrade, WsMessage,
+    AccountInfo, Kline, OrderId as ExchangeOrderId, OrderStatus as ExchangeOrderStatus,
+    OrderType as ExchangeOrderType, Position, Side as ExchangeSide, Symbol as ExchangeSymbol,
+    Ticker, TimeInForce, UserTrade, WsMessage,
 };
 use axon_oms::{
     Order as OmsOrder, OrderId as OmsOrderId, OrderRecord as OmsOrderRecord,
     OrderStatus as OmsOrderStatus, OrderType as OmsOrderType, Side as OmsSide,
 };
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::live_sink::{GatewayAck, LiveOrderGateway, VenueUpdate};
 
-/// 把 async 交易所适配器桥成内核要的同步网关
+/// 把能力会话（`ExchangeSession`）桥成内核要的同步网关
 pub struct ExchangeGateway {
-    adapter: Arc<Mutex<Box<dyn ExchangeAdapter>>>,
+    session: Arc<Mutex<Box<dyn ExchangeSession>>>,
     runtime: Runtime,
-    /// adapter 唯一的行情 / 回报通道（构造时取走，之后只在这里 drain）
+    /// session 唯一的行情 / 回报通道（构造时取走，之后只在这里 drain）
     updates: Option<mpsc::Receiver<WsMessage>>,
     /// 行情 fan-out 通道（`with_market_data_fanout` 接上；KernelPump 在另一端消费）
     market_data_tx: Option<mpsc::Sender<WsMessage>>,
@@ -69,34 +75,38 @@ pub struct ExchangeGateway {
 impl ExchangeGateway {
     /// 创建网关
     ///
-    /// 必须在 runtime 之外调用：内部会创建 Runtime，并取走 adapter 的
-    /// `market_data_rx`（单消费者通道，且实现里用 `blocking_lock`）。
-    pub fn new(adapter: Box<dyn ExchangeAdapter>) -> Result<Self, String> {
-        Self::shared(Arc::new(Mutex::new(adapter)))
+    /// 必须在 runtime 之外调用：内部会创建 Runtime，并取走 session 的
+    /// `take_market_rx`（单消费者通道，且 Binance 桥接实现里用 `blocking_lock`）。
+    pub fn new(session: Box<dyn ExchangeSession>) -> Result<Self, String> {
+        Self::shared(Arc::new(Mutex::new(session)))
     }
 
-    /// 从已有 adapter Arc 创建网关
+    /// 从已有 session Arc 创建网关
     ///
     /// 崩溃恢复编排（`live_driver`）要同时拿 WS 回报流（本网关）和 REST 快照
-    /// （对账），两者必须共享同一个 adapter，所以支持从外部传入 Arc。
+    /// （对账），两者必须共享同一个 session，所以支持从外部传入 Arc。
     /// 同样必须在 runtime 之外调用（`blocking_lock` + 创建 Runtime）。
-    pub fn shared(adapter: Arc<Mutex<Box<dyn ExchangeAdapter>>>) -> Result<Self, String> {
+    pub fn shared(session: Arc<Mutex<Box<dyn ExchangeSession>>>) -> Result<Self, String> {
         let runtime = Self::build_runtime()?;
-        // 同步上下文取通道：adapter 的 `market_data_rx` 用 `blocking_lock`，
+        // 同步上下文取通道：session 的 `take_market_rx` 桥接实现用 `blocking_lock`，
         // 在 async 任务里调用会 panic，所以只能在这里取一次。
-        let updates = adapter.blocking_lock().market_data_rx();
-        Ok(Self::assemble(adapter, runtime, Some(updates)))
+        let updates = session
+            .blocking_lock()
+            .market_data()
+            .take_market_rx()
+            .map_err(|e| format!("session take_market_rx: {e}"))?;
+        Ok(Self::assemble(session, runtime, Some(updates)))
     }
 
-    /// 从已有 adapter Arc 创建仅 REST 的网关（断线缺口补灌专用）
+    /// 从已存在 session Arc 创建仅 REST 的网关（断线缺口补灌专用）
     ///
-    /// 与 [`Self::shared`] 的差别：不取 adapter 的 `market_data_rx`
-    /// 单消费者通道（主网关已持有它，第二个 `shared` 实例会在此 panic）。
-    /// 本网关只出 REST 请求（如 live_driver 的历史 bar 补拉），
+    /// 与 [`Self::shared`] 的差别：不取 session 的 `take_market_rx`
+    /// 单消费者通道（主网关已持有它，第二个 `shared` 实例会在此把通道取走
+    /// 或失败）。本网关只出 REST 请求（如 live_driver 的历史 bar 补拉），
     /// 从不 `poll_updates`。同样必须在 runtime 之外调用（创建 Runtime）。
-    pub fn shared_rest_only(adapter: Arc<Mutex<Box<dyn ExchangeAdapter>>>) -> Result<Self, String> {
+    pub fn shared_rest_only(session: Arc<Mutex<Box<dyn ExchangeSession>>>) -> Result<Self, String> {
         let runtime = Self::build_runtime()?;
-        Ok(Self::assemble(adapter, runtime, None))
+        Ok(Self::assemble(session, runtime, None))
     }
 
     fn build_runtime() -> Result<Runtime, String> {
@@ -107,12 +117,12 @@ impl ExchangeGateway {
     }
 
     fn assemble(
-        adapter: Arc<Mutex<Box<dyn ExchangeAdapter>>>,
+        session: Arc<Mutex<Box<dyn ExchangeSession>>>,
         runtime: Runtime,
         updates: Option<mpsc::Receiver<WsMessage>>,
     ) -> Self {
         Self {
-            adapter,
+            session,
             runtime,
             updates,
             market_data_tx: None,
@@ -148,14 +158,14 @@ impl ExchangeGateway {
 
     /// 建立交易所连接（REST 探活 + 启动 WS 监督任务）
     ///
-    /// `async` 是为了在已有 runtime 里直接复用 adapter 的连接逻辑；本模块的其它
+    /// `async` 是为了在已有 runtime 里直接复用 session 的连接逻辑；本模块的其它
     /// 方法都是同步的（内部 `block_on`）。
     pub async fn connect(&mut self) -> Result<(), String> {
-        let mut adapter = self.adapter.lock().await;
-        adapter
+        let mut session = self.session.lock().await;
+        session
             .connect()
             .await
-            .map_err(|e| format!("adapter connect: {e}"))
+            .map_err(|e| format!("session connect: {e}"))
     }
 
     /// [`Self::connect`] 的同步包装（LiveDriver 等同步编排器在无 tokio
@@ -165,52 +175,69 @@ impl ExchangeGateway {
     /// 而 `self.runtime` 位于 `&self` 字段上——receiver 双重借用整体冲突。先取
     /// guard 把字段投影抽出来，与 [`Self::subscribe`] 同型。
     pub fn connect_sync(&mut self) -> Result<(), String> {
-        let mut adapter = self.adapter.blocking_lock();
+        let mut session = self.session.blocking_lock();
         self.runtime
-            .block_on(adapter.connect())
-            .map_err(|e| format!("adapter connect: {e}"))
+            .block_on(session.connect())
+            .map_err(|e| format!("session connect: {e}"))
     }
 
     /// 订阅行情（WS 建立后才有实际效果；ticker / 成交推送依赖它）
-    pub fn subscribe(&mut self, symbols: &[ExchangeSymbol]) -> Result<(), String> {
-        let mut adapter = self.adapter.blocking_lock();
-        self.runtime
-            .block_on(adapter.subscribe(symbols))
-            .map_err(|e| format!("adapter subscribe: {e}"))
+    ///
+    /// `interval` 是订阅粒度；Binance 桥接实现忽略该参数（粒度由装配期
+    /// `BinanceSession::with_kline_interval` 钉进冻结层），mock 同样忽略。
+    pub fn subscribe(&mut self, symbols: &[ExchangeSymbol], interval: &str) -> Result<(), String> {
+        let session = self.session.blocking_lock();
+        for symbol in symbols {
+            self.runtime
+                .block_on(session.market_data().subscribe(symbol.clone(), interval))
+                .map_err(|e| format!("session subscribe {symbol}: {e}"))?;
+        }
+        Ok(())
     }
 
-    /// 最新报价（读 adapter 的 WS ticker 缓存；未订阅或尚未收到推送时为 `None`）
+    /// 最新报价（读 session 桥接的 WS ticker 缓存；未订阅或尚未收到推送时为 `None`）
     pub fn ticker(&self, symbol: &ExchangeSymbol) -> Option<Ticker> {
-        self.adapter.blocking_lock().get_ticker(symbol)
+        self.session
+            .blocking_lock()
+            .market_data()
+            .ticker_snapshot(symbol)
     }
 
-    /// 历史 K 线（同步包装 `adapter.fetch_ohlcv`）
+    /// 历史 K 线（同步包装 `market_data().fetch_ohlcv`；契约 Kline 在此转回内核 Bar）
     pub fn fetch_ohlcv(
         &self,
         symbol: &ExchangeSymbol,
         interval: &str,
         limit: usize,
     ) -> Result<Vec<Bar>, String> {
-        let adapter = self.adapter.blocking_lock();
-        self.runtime
-            .block_on(adapter.fetch_ohlcv(symbol, interval, limit))
-            .map_err(|e| format!("adapter fetch_ohlcv: {e}"))
+        let session = self.session.blocking_lock();
+        let klines = self
+            .runtime
+            .block_on(session.market_data().fetch_ohlcv(
+                &symbol.0,
+                interval,
+                limit as u32,
+                None,
+                None,
+            ))
+            .map_err(|e| format!("session fetch_ohlcv: {e}"))?;
+        Ok(klines.iter().map(kline_to_bar).collect())
     }
 
     /// 全部持仓快照（崩溃恢复对账用）
     pub fn positions(&self) -> Result<Vec<Position>, String> {
-        let adapter = self.adapter.blocking_lock();
+        let session = self.session.blocking_lock();
         self.runtime
-            .block_on(adapter.get_positions())
-            .map_err(|e| format!("adapter get_positions: {e}"))
+            .block_on(session.account().positions())
+            .map_err(|e| format!("session positions: {e}"))
     }
 
     /// 账户信息快照（钱包口径现金对账用；`cash = total_balance - unrealized_pnl`）
     pub fn account_info(&self) -> Result<AccountInfo, String> {
-        let adapter = self.adapter.blocking_lock();
+        let session = self.session.blocking_lock();
         self.runtime
-            .block_on(adapter.get_account_info())
-            .map_err(|e| format!("adapter get_account_info: {e}"))
+            .block_on(session.account().account_view())
+            .map_err(|e| format!("session account_view: {e}"))
     }
 
     /// 账户成交明细（成交对账用；对应 `fill_ids` 差异核对）
@@ -220,16 +247,20 @@ impl ExchangeGateway {
         since_ms: Option<i64>,
         limit: u32,
     ) -> Result<Vec<UserTrade>, String> {
-        let adapter = self.adapter.blocking_lock();
+        let session = self.session.blocking_lock();
         self.runtime
-            .block_on(adapter.fetch_my_trades(symbol, since_ms, limit))
-            .map_err(|e| format!("adapter fetch_my_trades: {e}"))
+            .block_on(
+                session
+                    .execution()
+                    .my_trades(&symbol.0, since_ms, None, limit),
+            )
+            .map_err(|e| format!("session my_trades: {e}"))
     }
 
     /// 行情消息转入 fan-out 通道（poll_updates 用）
     ///
     /// 通道满 / 接收端已关闭直接丢弃：行情是时效信息，下一根 bar 会再来，
-    /// 丢消息远好于阻塞 adapter 读循环。未接 fan-out 时不处理（独立网关用法）。
+    /// 丢消息远好于阻塞 session 读循环。未接 fan-out 时不处理（独立网关用法）。
     fn forward_market_data(&mut self, message: WsMessage) {
         if let Some(tx) = self.market_data_tx.as_ref() {
             // Full / Closed 都按丢消息处理（Full = 下游没排空，Closed = 下游已撤）。
@@ -240,27 +271,41 @@ impl ExchangeGateway {
 
 impl LiveOrderGateway for ExchangeGateway {
     fn place(&mut self, order: &OmsOrder) -> Result<GatewayAck, String> {
-        let mut adapter = self.adapter.blocking_lock();
-        let exchange = adapter.exchange_id();
-        let request = to_exchange_order(order, exchange)?;
-        let accepted = self
+        let spec = to_order_spec(order)?;
+        let session = self.session.blocking_lock();
+        let ack: SubmitAck = self
             .runtime
-            .block_on(adapter.send_order(request))
-            .map_err(|e| format!("adapter send_order: {e}"))?;
+            .block_on(session.execution().submit_order(spec))
+            .map_err(|e| format!("session submit_order: {e}"))?;
         Ok(GatewayAck {
-            // adapter 只回传 client order id（交易所侧 orderId 未透出），见模块文档。
-            venue_order_id: accepted.to_string(),
-            // REST 已受理，但 adapter 丢掉了响应里的初始状态，只能按「已确认」记账。
+            // 桥接期 session 拿不到交易所侧 orderId（冻结层把响应吞了），见模块文档。
+            venue_order_id: ack.client_order_id.to_string(),
+            // REST 已受理，但桥接丢掉了响应里的初始状态，只能按「已确认」记账。
             status: OmsOrderStatus::Acknowledged,
         })
     }
 
     fn cancel(&mut self, id: &OmsOrderId) -> Result<(), String> {
         // OMS 订单号就是下单时用的 client order id，撤单直接按它反查。
-        let mut adapter = self.adapter.blocking_lock();
-        self.runtime
-            .block_on(adapter.cancel_order(ExchangeOrderId(id.0)))
-            .map_err(|e| format!("adapter cancel_order: {e}"))
+        // locate.symbol 沿 client-id 委托路径的交易所（Binance 桥 / mock）都不
+        // 消费它（冻结层内部维护 client→symbol 映射），用空 symbol 占位；将来
+        // 接 venue-id 反查型交易所时必须携带真实 symbol（ability 契约）。
+        let session = self.session.blocking_lock();
+        let report = self
+            .runtime
+            .block_on(session.execution().cancel_order(OrderRef::by_client(
+                ExchangeSymbol::new(String::new()),
+                ExchangeOrderId(id.0),
+            )))
+            .map_err(|e| format!("session cancel_order: {e}"))?;
+        if report.ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "session cancel_order: {}",
+                report.error.unwrap_or_else(|| "unknown error".into())
+            ))
+        }
     }
 
     fn poll_updates(&mut self) -> Result<Vec<VenueUpdate>, String> {
@@ -288,10 +333,10 @@ impl LiveOrderGateway for ExchangeGateway {
     }
 
     fn disconnect(&mut self) -> Result<(), String> {
-        let mut adapter = self.adapter.blocking_lock();
+        let mut session = self.session.blocking_lock();
         self.runtime
-            .block_on(adapter.disconnect())
-            .map_err(|e| format!("adapter disconnect: {e}"))
+            .block_on(session.disconnect())
+            .map_err(|e| format!("session disconnect: {e}"))
     }
 }
 
@@ -355,11 +400,11 @@ fn convert(
     })
 }
 
-/// OMS 订单 → 交易所订单
+/// OMS 订单 → 能力会话 OrderSpec
 ///
 /// 现货口径：`instrument_id` 是 `"BTC/USDT"`，去掉 `/` 得到 Binance 的
 /// `"BTCUSDT"`；合约 / OKX 的 symbol 口径不同，等接第二个交易所时再抽象。
-fn to_exchange_order(order: &OmsOrder, exchange: ExchangeId) -> Result<ExchangeOrder, String> {
+fn to_order_spec(order: &OmsOrder) -> Result<OrderSpec, String> {
     let symbol = order.instrument_id.replace('/', "");
     if symbol.is_empty() {
         return Err(format!("订单 {} 缺 instrument_id", order.id));
@@ -379,18 +424,31 @@ fn to_exchange_order(order: &OmsOrder, exchange: ExchangeId) -> Result<ExchangeO
         OmsOrderType::Market => None,
         _ => Some(order.price),
     };
-    Ok(ExchangeOrder {
+    Ok(OrderSpec {
         // OMS 订单号直接当 client order id：撤单 / 回报归因都靠它。
         client_order_id: ExchangeOrderId(order.id.0),
         symbol: ExchangeSymbol::new(symbol),
         side,
         order_type,
-        price,
         quantity: order.quantity,
-        time_in_force: TimeInForce::Gtc,
-        exchange,
-        meta: HashMap::new(),
+        price,
+        // M5 口径延续：只挂不撤（GTC），post-only / reduce-only 未启用
+        time_in_force: Some(TimeInForce::Gtc),
+        reduce_only: false,
+        post_only: false,
     })
+}
+
+/// 契约 Kline → 内核 Bar（session 域返回 Decimal + UTC 时间，内核要 f64 + Bar）
+fn kline_to_bar(kline: &Kline) -> Bar {
+    Bar {
+        timestamp: Timestamp::from_datetime(&kline.timestamp),
+        open: Price::from_f64(kline.open.to_f64().unwrap_or_default()),
+        high: Price::from_f64(kline.high.to_f64().unwrap_or_default()),
+        low: Price::from_f64(kline.low.to_f64().unwrap_or_default()),
+        close: Price::from_f64(kline.close.to_f64().unwrap_or_default()),
+        volume: Quantity::from_f64(kline.volume.to_f64().unwrap_or_default()),
+    }
 }
 
 /// 交易所订单状态 → OMS 订单状态
@@ -421,8 +479,8 @@ fn map_status(status: ExchangeOrderStatus) -> OmsOrderStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::mock_exchange;
-    use axon_exchange::types::{Kline, OrderUpdate as ExchangeOrderUpdate};
+    use crate::test_support::mock_session;
+    use axon_exchange::types::{ExchangeId, Kline, OrderUpdate as ExchangeOrderUpdate};
     use chrono::Utc;
 
     fn sample_kline() -> WsMessage {
@@ -457,9 +515,9 @@ mod tests {
 
     #[test]
     fn fanout_gives_market_data_to_pump_keeps_fills() {
-        let (adapter, handle) = mock_exchange(ExchangeId::Binance);
+        let (session, handle) = mock_session(ExchangeId::Binance);
         let (tx, mut rx) = mpsc::channel(16);
-        let mut gateway = ExchangeGateway::shared(adapter)
+        let mut gateway = ExchangeGateway::shared(session)
             .unwrap()
             .with_market_data_fanout(tx);
 
@@ -477,8 +535,8 @@ mod tests {
 
     #[test]
     fn without_fanout_market_data_is_dropped() {
-        let (adapter, handle) = mock_exchange(ExchangeId::Binance);
-        let mut gateway = ExchangeGateway::shared(adapter).unwrap();
+        let (session, handle) = mock_session(ExchangeId::Binance);
+        let mut gateway = ExchangeGateway::shared(session).unwrap();
 
         handle.push_message(sample_kline());
         handle.push_message(sample_fill(ExchangeOrderId::new(), 1));
@@ -490,9 +548,9 @@ mod tests {
     }
 
     #[test]
-    fn rest_snapshots_read_shared_adapter() {
-        let (adapter, handle) = mock_exchange(ExchangeId::Binance);
-        let gateway = ExchangeGateway::shared(adapter).unwrap();
+    fn rest_snapshots_read_shared_session() {
+        let (session, handle) = mock_session(ExchangeId::Binance);
+        let gateway = ExchangeGateway::shared(session).unwrap();
         let symbol = ExchangeSymbol::new("BTCUSDT");
 
         {
@@ -547,8 +605,8 @@ mod tests {
         // 40 − 30 = 10，而不是空状态算出的 40（把重演部分重复记账）。
         use axon_oms::Fill as OmsFill;
 
-        let (adapter, handle) = mock_exchange(ExchangeId::Binance);
-        let mut gateway = ExchangeGateway::shared(adapter).unwrap();
+        let (session, handle) = mock_session(ExchangeId::Binance);
+        let mut gateway = ExchangeGateway::shared(session).unwrap();
 
         let order = OmsOrder::new(
             "BTC-USDT".into(),

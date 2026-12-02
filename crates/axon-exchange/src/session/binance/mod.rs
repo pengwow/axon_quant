@@ -44,6 +44,20 @@ impl BinanceSession {
             event_rx: tokio::sync::Mutex::new(Some(event_rx)),
         })
     }
+
+    /// python 装配期专用：把 K 线订阅粒度钉进冻结层 adapter（语义等同
+    /// `BinanceAdapter::with_kline_interval`）。
+    ///
+    /// 消费式 builder 是 `mut self -> Self`，无法在 tokio Mutex 锁内对 `&mut`
+    /// 直接调用，故先换出 adapter 走原 builder 再换回：构造期一次性调用、
+    /// 无并发窗口，占位重建的活在函数栈内不会外泄。
+    pub async fn with_kline_interval(self, interval: &str) -> Result<Self> {
+        let mut guard = self.inner.lock().await;
+        let adapter = std::mem::replace(&mut *guard, BinanceAdapter::new(self.config.clone()));
+        *guard = adapter.with_kline_interval(interval);
+        drop(guard);
+        Ok(self)
+    }
 }
 
 #[async_trait]

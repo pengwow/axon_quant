@@ -6,9 +6,9 @@
 //!
 //! # 两种行情通道
 //!
-//! - `new(adapter = Some)`：接交易所 adapter（testnet 实测用），`connect` 走
+//! - `new(session = Some)`：接能力会话（testnet 实测用），`connect` 走
 //!   WS 握手 + 订阅，`tick` 泵实时行情；
-//! - `new(adapter = None)`：无网关，上层用 [`PaperDriver::feed_bar`] 直接构造
+//! - `new(session = None)`：无网关，上层用 [`PaperDriver::feed_bar`] 直接构造
 //!   收市 bar 事件灌入内核（pytest / 自动化验证用）。品种全集写进
 //!   `KernelConfig::expected_instruments`——正好落在栅栏「手工灌事件的全局
 //!   兜底」的设计用途上。
@@ -31,7 +31,7 @@ use axon_core::portfolio::{FillRecord, TradeRecord};
 use axon_core::{
     Bar, Event, Instrument, MarketDataEvent, MarketDataPayload, Price, Quantity, Timestamp,
 };
-use axon_exchange::ExchangeAdapter;
+use axon_exchange::ability::session::ExchangeSession;
 use axon_exchange::types::Symbol as ExchangeSymbol;
 use axon_kernel::{
     Kernel, KernelConfig, KernelError, PaperSink, RunManifest, StrategyHost, close_time,
@@ -91,9 +91,9 @@ pub struct PaperDriver {
 impl PaperDriver {
     /// 构造驱动器：解析品种口径，gateway 模式接好行情 fan-out
     ///
-    /// adapter 传 `None` 进入 feed_bar 驱动模式（`connect` 直接 Ok）。
+    /// session 传 `None` 进入 feed_bar 驱动模式（`connect` 直接 Ok）。
     pub fn new(
-        adapter: Option<Arc<tokio::sync::Mutex<Box<dyn ExchangeAdapter>>>>,
+        session: Option<Arc<tokio::sync::Mutex<Box<dyn ExchangeSession>>>>,
         mut config: KernelConfig,
         symbols: Vec<String>,
     ) -> Result<Self, String> {
@@ -115,11 +115,11 @@ impl PaperDriver {
         }
         config.expected_instruments = expected;
 
-        let (gateway, pump) = match adapter {
-            Some(adapter) => {
+        let (gateway, pump) = match session {
+            Some(session) => {
                 // fan-out 接收端交给 pump，发送端交给网关（与 LiveDriver 同构）
                 let (fanout_tx, fanout_rx) = mpsc::channel(FANOUT_CHANNEL_CAPACITY);
-                let gateway = ExchangeGateway::shared(adapter)?.with_market_data_fanout(fanout_tx);
+                let gateway = ExchangeGateway::shared(session)?.with_market_data_fanout(fanout_tx);
                 let pump = KernelPump::with_instrument_mode(fanout_rx, config.instrument_mode);
                 (Some(gateway), Some(pump))
             }
@@ -163,7 +163,7 @@ impl PaperDriver {
         match self.gateway.as_mut() {
             Some(gateway) => gateway
                 .connect_sync()
-                .and_then(|()| gateway.subscribe(&self.symbols)),
+                .and_then(|()| gateway.subscribe(&self.symbols, &self.config.interval)),
             // feed_bar 模式无外部资源
             None => Ok(()),
         }
@@ -653,8 +653,8 @@ mod tests {
             })
         }
 
-        let (adapter, handle) = crate::test_support::mock_exchange(ExchangeId::Binance);
-        let mut driver = PaperDriver::new(Some(adapter), paper_config(), vec!["BTCUSDT".into()])
+        let (session, handle) = crate::test_support::mock_session(ExchangeId::Binance);
+        let mut driver = PaperDriver::new(Some(session), paper_config(), vec!["BTCUSDT".into()])
             .expect("构造成功");
         driver.connect().expect("mock connect 成功");
         let host = CountHost::default();

@@ -27,9 +27,9 @@ use axon_core::market::bar::Bar;
 use axon_core::portfolio::{FillRecord, TradeRecord};
 use axon_core::time::Timestamp;
 use axon_core::types::{Instrument, Price, Quantity, SwapSettle};
-use axon_exchange::ExchangeAdapter;
-use axon_exchange::adapters::binance::BinanceAdapter;
+use axon_exchange::ability::session::ExchangeSession;
 use axon_exchange::python::config::PyExchangeConfig;
+use axon_exchange::session::binance::BinanceSession;
 use axon_kernel::{
     BacktestSink, InferenceBackend, InstrumentMode, Journal, Kernel, KernelConfig, KernelResult,
     ProgressCb, RLStrategyHost, RunManifest, StrategyHost, build_frames,
@@ -1541,14 +1541,26 @@ impl PyLiveDriver {
             ..KernelConfig::default()
         };
         // kline 订阅粒度必须与内核 config.interval 一致（同一个 interval 字符串），
-        // 否则 1h 策略会每分钟收到 1m bar 触发 on_bar（历史踩坑：订阅硬编码 1m）
-        let adapter: Arc<tokio::sync::Mutex<Box<dyn ExchangeAdapter>>> =
-            Arc::new(tokio::sync::Mutex::new(Box::new(
-                BinanceAdapter::new(config.inner).with_kline_interval(&interval),
-            )));
+        // 否则 1h 策略会每分钟收到 1m bar 触发 on_bar（历史踩坑：订阅硬编码 1m）。
+        // BinanceSession::new 是 async 契约（内部纯同步、无网络副作用），而本
+        // 构造线程无 ambient runtime，用下面的 runtime block_on 完成装配；
+        // runtime 随后就是 Self::runtime（GC 生命周期覆盖驱动器的全部 use）。
+        let runtime = tokio::runtime::Runtime::new().map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("创建 tokio runtime 失败: {e}"))
+        })?;
+        let session = runtime
+            .block_on(async {
+                let session = BinanceSession::new(config.inner).await?;
+                session.with_kline_interval(&interval).await
+            })
+            .map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!("构建 binance session 失败: {e}"))
+            })?;
         // LiveDriver::new 会校验 v1 边界（Spot / Cash / 空品种在此报错），不放行坏配置
         let mut live = LiveDriver::new(
-            adapter,
+            Arc::new(tokio::sync::Mutex::new(
+                Box::new(session) as Box<dyn ExchangeSession>
+            )),
             kernel_config,
             accounting_mode,
             shadow_cash,
@@ -1563,9 +1575,7 @@ impl PyLiveDriver {
             strategies: Mutex::new(Vec::new()),
             rl_strategies: Mutex::new(Vec::new()),
             inner: Mutex::new(live),
-            runtime: tokio::runtime::Runtime::new().map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("创建 tokio runtime 失败: {e}"))
-            })?,
+            runtime,
         })
     }
 

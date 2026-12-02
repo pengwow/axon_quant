@@ -53,6 +53,7 @@ use axon_core::types::{Instrument, Price, Quantity, SpotInstrument, Symbol};
 use axon_core::{Event, OrderAction};
 use axon_exchange::ExchangeAdapter;
 use axon_exchange::adapters::binance::BinanceAdapter;
+use axon_exchange::session::binance::BinanceSession;
 use axon_exchange::types::{
     ExchangeConfig, ExchangeId, Order as AdapterOrder, OrderId as AdapterOrderId,
     OrderType as AdapterOrderType, RateLimitConfig, ReconnectConfig, Side as ExchangeSide,
@@ -116,9 +117,13 @@ fn testnet_smoke_limit_cancel_market_reconcile() {
         flatten_position(&runtime, &config);
     }
 
-    // 构造网关必须在 runtime 之外（内部取走 adapter 的单消费者行情通道）。
-    let mut gateway = ExchangeGateway::new(Box::new(BinanceAdapter::new(config.clone())))
-        .expect("构造 ExchangeGateway 失败");
+    // 构造网关必须在 runtime 之外（内部取走 session 的单消费者行情通道）。
+    // BinanceSession::new 是 async 契约（内部纯同步、无网络副作用），用上面
+    // 建好的 runtime 驱动。
+    let session = runtime
+        .block_on(BinanceSession::new(config.clone()))
+        .expect("构建 BinanceSession 失败");
+    let mut gateway = ExchangeGateway::new(Box::new(session)).expect("构造 ExchangeGateway 失败");
     // connect 里的 REST ping 也可能被 testnet 丢连接，重试几次（失败时 WS 还没起，重试安全）
     let mut connected = false;
     let mut connect_err = String::new();
@@ -143,7 +148,7 @@ fn testnet_smoke_limit_cancel_market_reconcile() {
 
     // ── 行情：WS ticker + 合约 klines ────────────────────────────────────
     gateway
-        .subscribe(&[ExchangeSymbol::new(SYMBOL)])
+        .subscribe(&[ExchangeSymbol::new(SYMBOL)], "1m")
         .expect("订阅 BTCUSDT 行情失败");
     let ticker = wait_ticker(&gateway, TICKER_TIMEOUT);
     println!(
