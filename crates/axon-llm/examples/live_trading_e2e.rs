@@ -5,7 +5,7 @@
 //! 2. 构造 `OpenAICompatBackend`
 //! 3. 选 `TradingBackend`:
 //!    - `AXON_DEMO_DRY_RUN=1` → `MockTradingBackend`(无网络,CI / 离线体验)
-//!    - 否则 → `ExchangeTradingBackend` + `BinanceAdapter` (testnet creds)
+//!    - 否则 → `ExchangeTradingBackend` + `BinanceSession` (testnet creds)
 //! 4. 桥接 `axon-risk::CircuitBreaker` → axon-llm `RiskGate`
 //! 5. 构造 `ReActAgent` + `PlaceOrderTool` (TwoPhase 模式) + `QueryPortfolioTool`
 //! 6. 跑一次 ReAct 推理(LLM 看行情 → 决定下单 → 触发 TwoPhase 第一次 →
@@ -117,12 +117,22 @@ fn select_backend() -> Result<Arc<dyn TradingBackend>, String> {
         let secret = std::env::var("AXON_BINANCE_TESTNET_API_SECRET")
             .map_err(|_| "未设置 AXON_BINANCE_TESTNET_API_SECRET".to_string())?;
         let cfg = build_testnet_config(key, secret);
-        // ExchangeTradingBackend::new 接收 `Box<dyn ExchangeAdapter>`,需要 Box 化
-        let adapter = Box::new(axon_exchange::adapters::binance::BinanceAdapter::new(cfg));
+        // ExchangeTradingBackend::new 接收 `Box<dyn ExchangeSession>`;构造无网络
+        // 副作用(WS 监督在 connect() 启动),select_backend 此时还没有外层
+        // runtime,用临时 current-thread runtime block_on 完成异步构造
+        let session = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?
+            .block_on(axon_exchange::session::binance::BinanceSession::new(cfg))
+            .map_err(|e| format!("BinanceSession::new: {e}"))?;
         let mut symbol_map = SymbolMap::new();
         symbol_map.register("BTC-USDT", "BTCUSDT");
         info!("→ 走 ExchangeTradingBackend + Binance testnet");
-        Ok(Arc::new(ExchangeTradingBackend::new(adapter, symbol_map)))
+        Ok(Arc::new(ExchangeTradingBackend::new(
+            Box::new(session),
+            symbol_map,
+        )))
     }
 }
 
@@ -154,6 +164,8 @@ fn build_testnet_config(key: String, secret: String) -> axon_exchange::ExchangeC
         proxy: None,
         position_endpoint: String::new(),
         fapi_base_url: None,
+        // None → 按 testnet 标志推断默认现货基址(与 session 装配口径一致)
+        spot_base_url: None,
     }
 }
 

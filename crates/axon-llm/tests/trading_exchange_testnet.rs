@@ -17,10 +17,9 @@
 use std::env;
 use std::time::Duration;
 
-use axon_exchange::adapters::binance::BinanceAdapter;
-use axon_exchange::{
-    ExchangeAdapter, ExchangeConfig, ExchangeId, RateLimitConfig, ReconnectConfig,
-};
+use axon_exchange::{ExchangeConfig, ExchangeId, RateLimitConfig, ReconnectConfig};
+// `connect()` 在 ability trait 上（trait method，必须引入 trait 才可见）
+use axon_exchange::ability::ExchangeSession as _;
 use axon_llm::trading::{
     ExchangeTradingBackend, OrderKind, OrderSide, PlaceOrderArgs, SymbolMap, TimeInForce,
     TradingBackend,
@@ -63,6 +62,8 @@ fn build_testnet_config(base_url: String, key: String, secret: String) -> Exchan
         proxy: None,
         position_endpoint: String::new(), // 现货不查持仓
         fapi_base_url: None,
+        // None → 按 testnet 标志推断默认现货基址(与 session 装配口径一致)
+        spot_base_url: None,
     }
 }
 
@@ -79,14 +80,17 @@ async fn place_then_verify_testnet_binance() {
     let (base, key, secret) = testnet_credentials().expect("missing testnet creds");
     let config = build_testnet_config(base, key, secret);
 
-    // 3. 构造 adapter + 鉴权
-    let mut adapter = BinanceAdapter::new(config);
-    adapter.connect().await.expect("connect testnet failed");
+    // 3. 构造 Session + 鉴权(`BinanceSession::new` 异步、无网络副作用,
+    //    WS 监督在 connect() 内启动)
+    let mut session = axon_exchange::session::binance::BinanceSession::new(config)
+        .await
+        .expect("new testnet session failed");
+    session.connect().await.expect("connect testnet failed");
 
     // 4. 包成 ExchangeTradingBackend
     let mut map = SymbolMap::new();
     map.register("BTC-USDT", "BTCUSDT");
-    let backend = ExchangeTradingBackend::new(Box::new(adapter), map);
+    let backend = ExchangeTradingBackend::new(Box::new(session), map);
 
     // 5. 查初始余额,验证 USDT 存在(testnet 注册会送)
     let initial = backend.get_balance().await.expect("get_balance");
