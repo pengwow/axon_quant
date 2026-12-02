@@ -17,9 +17,11 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::time::{Duration, interval_at};
 use tokio_tungstenite::tungstenite::Message;
 
+use super::user_events::{self, UserEvent};
+use crate::ability::types::ExchangeEvent;
 use crate::error::ExchangeError;
 use crate::session::binance::BinanceSession;
-use crate::types::{ExchangeConfig, OrderId, OrderStatus, WsMessage};
+use crate::types::{ExchangeConfig, OrderId, OrderStatus, OrderUpdate, WsMessage};
 
 /// listenKey 续期周期：Binance 要求 60 分钟内至少续期一次，25 分钟留足抖动余量
 const LISTEN_KEY_KEEPALIVE: Duration = Duration::from_secs(25 * 60);
@@ -36,16 +38,6 @@ const USER_STREAM_STABLE_AFTER: Duration = Duration::from_secs(60);
 /// 超过 15s，且监督任务自带指数退避重试。5s 的旧值在正常网络下刚好卡住，
 /// 慢网络下必然误报。30s 覆盖「一次退避重试 + 慢 REST + 慢握手」的最坏常规路径。
 pub(crate) const USER_STREAM_READY_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// user data stream 事件
-enum UserStreamEvent {
-    /// 已归一到 `WsMessage::OrderUpdate` 的订单回报
-    Order(WsMessage),
-    /// 服务端通知 listenKey 过期：必须重新 POST 并重连
-    ListenKeyExpired,
-    /// 我们不关心的推送（ACCOUNT_UPDATE / MARGIN_CALL / 非 Uuid client id 等）
-    Ignored,
-}
 
 fn user_stream_api_error(status: reqwest::StatusCode, body: &serde_json::Value) -> ExchangeError {
     ExchangeError::ApiError {
@@ -138,7 +130,7 @@ async fn ensure_listen_key(
 }
 
 /// user data stream 监督任务：拿 key → 连 WS → 读回报 → 25 分钟续期 → 断线退避重连
-// 10 个参数为监督任务需要的并行上下文，打包 struct 属于纯样板
+// 11 个参数为监督任务需要的并行上下文，打包 struct 属于纯样板
 #[allow(clippy::too_many_arguments)]
 async fn run_user_stream(
     config: ExchangeConfig,
@@ -147,6 +139,7 @@ async fn run_user_stream(
     fapi_base: String,
     listen_key: Arc<PkMutex<Option<String>>>,
     tx: mpsc::Sender<WsMessage>,
+    event_tx: mpsc::Sender<ExchangeEvent>,
     connected: Arc<Mutex<bool>>,
     shutdown: Arc<Notify>,
     ready: watch::Sender<bool>,
@@ -259,20 +252,42 @@ async fn run_user_stream(
                 message = read.next() => {
                     match message {
                         Some(Ok(Message::Text(text))) => {
-                            match parse_user_stream_event(&text) {
-                                Ok(UserStreamEvent::Order(message)) => {
-                                    // 与行情共用同一条通道：网关从里面筛 OrderUpdate。
-                                    if tx.send(message).await.is_err() {
-                                        // 消费端已销毁 = 进程在收尾，直接退出并释放 key
-                                        break 'supervisor;
+                            match serde_json::from_str::<serde_json::Value>(&text) {
+                                Ok(v) => match user_events::classify_user_event(&v) {
+                                    Some(UserEvent::Order(update)) => {
+                                        // 订单域事件走原有 WsMessage 通道：网关从里面筛 OrderUpdate。
+                                        // 顺序铁律：manager 消费订单事件先于账户域事件，监督循环
+                                        // 单线程处理，天然保持到达序。
+                                        if tx.send(WsMessage::OrderUpdate(update)).await.is_err() {
+                                            // 消费端已销毁 = 进程在收尾，直接退出并释放 key
+                                            break 'supervisor;
+                                        }
                                     }
-                                }
-                                Ok(UserStreamEvent::ListenKeyExpired) => {
-                                    tracing::warn!("Binance user data stream: listenKey 过期，重建并重连");
-                                    need_new_key = true;
-                                    break;
-                                }
-                                Ok(UserStreamEvent::Ignored) => {}
+                                    Some(UserEvent::Account(update)) => {
+                                        // 账户域事件走统一事件口（余额/持仓逐条化）
+                                        for event in user_events::map_account_update(&update) {
+                                            if event_tx.send(event).await.is_err() {
+                                                break 'supervisor;
+                                            }
+                                        }
+                                    }
+                                    Some(UserEvent::MarginCall(raw)) => {
+                                        if let Some(event) = user_events::map_margin_call(&raw)
+                                            && event_tx.send(event).await.is_err()
+                                        {
+                                            break 'supervisor;
+                                        }
+                                    }
+                                    Some(UserEvent::ListenKeyExpired) => {
+                                        tracing::warn!(
+                                            "Binance user data stream: listenKey 过期，重建并重连"
+                                        );
+                                        need_new_key = true;
+                                        break;
+                                    }
+                                    // 非账户域事件（行情心跳等）直接忽略
+                                    None => {}
+                                },
                                 Err(err) => {
                                     tracing::warn!(error = %err, "Binance user data stream: 收到非 JSON 消息");
                                 }
@@ -351,6 +366,7 @@ impl BinanceSession {
         let fapi_base = self.endpoints.fapi_base_url.clone();
         let listen_key = self.listen_key.clone();
         let tx = self.market_tx.clone();
+        let event_tx = self.event_tx.clone();
         let connected = self.connected.clone();
         let shutdown = self.shutdown.clone();
         let ready = self.user_stream_ready.clone();
@@ -361,8 +377,8 @@ impl BinanceSession {
 
         let handle = tokio::spawn(async move {
             run_user_stream(
-                config, client, ws_base, fapi_base, listen_key, tx, connected, shutdown, ready,
-                last_error,
+                config, client, ws_base, fapi_base, listen_key, tx, event_tx, connected, shutdown,
+                ready, last_error,
             )
             .await;
         });
@@ -371,89 +387,81 @@ impl BinanceSession {
     }
 }
 
-/// 解析 user data stream 推送
+/// ORDER_TRADE_UPDATE 裸事件 → 统一订单回报（分类器的 Order 分支）。
 ///
-/// 只处理 `ORDER_TRADE_UPDATE` 与 `listenKeyExpired`：`ACCOUNT_UPDATE` /
-/// `MARGIN_CALL` 等当前没有消费方，按 `Ignored` 丢掉，不制造空事件。
-fn parse_user_stream_event(text: &str) -> Result<UserStreamEvent, serde_json::Error> {
-    let v: serde_json::Value = serde_json::from_str(text)?;
-    match v.get("e").and_then(|e| e.as_str()).unwrap_or("") {
-        "listenKeyExpired" => Ok(UserStreamEvent::ListenKeyExpired),
-        "ORDER_TRADE_UPDATE" => {
-            let o = v.get("o").unwrap_or(&serde_json::Value::Null);
-            let raw_client_id = o.get("c").and_then(|c| c.as_str()).unwrap_or("");
-            // 我们的 client order id 就是 Uuid；解析不出来就无法归因到 OMS 订单，跳过。
-            let Ok(client_uuid) = uuid::Uuid::parse_str(raw_client_id) else {
-                tracing::warn!(
-                    client_order_id = tail6(raw_client_id),
-                    "Binance user stream: client order id 不是 Uuid，跳过该条回报"
-                );
-                return Ok(UserStreamEvent::Ignored);
-            };
+/// 其余事件（ACCOUNT_UPDATE / MARGIN_CALL / listenKeyExpired）由
+/// user_events.rs 分类处理；`ACCOUNT_UPDATE` / `MARGIN_CALL` 此前无消费方，
+/// M1 Task 1.1 起随本函数同层挂接进统一事件口。
+pub(crate) fn order_update_from_raw(v: &serde_json::Value) -> Option<OrderUpdate> {
+    let o = v.get("o").unwrap_or(&serde_json::Value::Null);
+    let raw_client_id = o.get("c").and_then(|c| c.as_str()).unwrap_or("");
+    // 我们的 client order id 就是 Uuid；解析不出来就无法归因到 OMS 订单，跳过。
+    let Ok(client_uuid) = uuid::Uuid::parse_str(raw_client_id) else {
+        tracing::warn!(
+            client_order_id = tail6(raw_client_id),
+            "Binance user stream: client order id 不是 Uuid，跳过该条回报"
+        );
+        return None;
+    };
 
-            // `z` 是累计成交量，`ap` 是累计均价（未成交时为空串 → 0）
-            let filled_qty = super::decimal_field(o, "z");
-            let avg_price = super::decimal_field(o, "ap");
-            // `t` 是撮合引擎成交号（与 REST userTrades 的 `id` 同源）。成交号归一
-            // 后透传给 gateway，成交对账两侧才会得到同一个键；无成交的事件
-            // （NEW / CANCELED 等 `t=0`）或 symbol 缺失都归 None，走合成路径兜底。
-            let trade_id = match (
-                o.get("s").and_then(|s| s.as_str()),
-                o.get("t").and_then(|t| t.as_i64()),
-            ) {
-                (Some(symbol), Some(native_id)) if native_id > 0 => {
-                    Some(super::normalized_futures_trade_id(symbol, native_id))
-                }
-                _ => None,
-            };
-            let status = match o.get("X").and_then(|x| x.as_str()).unwrap_or("") {
-                "NEW" => OrderStatus::Acknowledged,
-                "PARTIALLY_FILLED" => OrderStatus::PartiallyFilled {
-                    filled_qty,
-                    avg_price,
-                },
-                "FILLED" => OrderStatus::Filled {
-                    filled_qty,
-                    avg_price,
-                },
-                "CANCELED" | "EXPIRED" => OrderStatus::Cancelled { filled_qty },
-                "REJECTED" => OrderStatus::Rejected {
-                    reason: o
-                        .get("r")
-                        .and_then(|r| r.as_str())
-                        .filter(|r| !r.is_empty() && *r != "NONE")
-                        .unwrap_or("rejected")
-                        .to_string(),
-                },
-                _ => OrderStatus::Pending,
-            };
-            // `E` 是事件时间（毫秒）；缺失退回当前时间，保证不 panic
-            let timestamp = v
-                .get("E")
-                .and_then(|e| e.as_i64())
-                .unwrap_or_else(crate::types::now_ms);
-
-            Ok(UserStreamEvent::Order(WsMessage::OrderUpdate(
-                crate::types::OrderUpdate {
-                    order_id: o
-                        .get("i")
-                        .and_then(|i| i.as_i64())
-                        .map(|i| i.to_string())
-                        .unwrap_or_default(),
-                    client_order_id: OrderId(client_uuid),
-                    status,
-                    filled_qty,
-                    // 只在真正成交后带均价；NEW / CANCELED 的 `ap` 是 0
-                    avg_price: (avg_price > Decimal::ZERO).then_some(avg_price),
-                    // `n` 是本笔增量成交的手续费（USDT-M 结算币为 USDT）
-                    fee: super::decimal_field(o, "n"),
-                    trade_id,
-                    timestamp_ms: timestamp,
-                },
-            )))
+    // `z` 是累计成交量，`ap` 是累计均价（未成交时为空串 → 0）
+    let filled_qty = super::decimal_field(o, "z");
+    let avg_price = super::decimal_field(o, "ap");
+    // `t` 是撮合引擎成交号（与 REST userTrades 的 `id` 同源）。成交号归一
+    // 后透传给 gateway，成交对账两侧才会得到同一个键；无成交的事件
+    // （NEW / CANCELED 等 `t=0`）或 symbol 缺失都归 None，走合成路径兜底。
+    let trade_id = match (
+        o.get("s").and_then(|s| s.as_str()),
+        o.get("t").and_then(|t| t.as_i64()),
+    ) {
+        (Some(symbol), Some(native_id)) if native_id > 0 => {
+            Some(super::normalized_futures_trade_id(symbol, native_id))
         }
-        _ => Ok(UserStreamEvent::Ignored),
-    }
+        _ => None,
+    };
+    let status = match o.get("X").and_then(|x| x.as_str()).unwrap_or("") {
+        "NEW" => OrderStatus::Acknowledged,
+        "PARTIALLY_FILLED" => OrderStatus::PartiallyFilled {
+            filled_qty,
+            avg_price,
+        },
+        "FILLED" => OrderStatus::Filled {
+            filled_qty,
+            avg_price,
+        },
+        "CANCELED" | "EXPIRED" => OrderStatus::Cancelled { filled_qty },
+        "REJECTED" => OrderStatus::Rejected {
+            reason: o
+                .get("r")
+                .and_then(|r| r.as_str())
+                .filter(|r| !r.is_empty() && *r != "NONE")
+                .unwrap_or("rejected")
+                .to_string(),
+        },
+        _ => OrderStatus::Pending,
+    };
+    // `E` 是事件时间（毫秒）；缺失退回当前时间，保证不 panic
+    let timestamp = v
+        .get("E")
+        .and_then(|e| e.as_i64())
+        .unwrap_or_else(crate::types::now_ms);
+
+    Some(OrderUpdate {
+        order_id: o
+            .get("i")
+            .and_then(|i| i.as_i64())
+            .map(|i| i.to_string())
+            .unwrap_or_default(),
+        client_order_id: OrderId(client_uuid),
+        status,
+        filled_qty,
+        // 只在真正成交后带均价；NEW / CANCELED 的 `ap` 是 0
+        avg_price: (avg_price > Decimal::ZERO).then_some(avg_price),
+        // `n` 是本笔增量成交的手续费（USDT-M 结算币为 USDT）
+        fee: super::decimal_field(o, "n"),
+        trade_id,
+        timestamp_ms: timestamp,
+    })
 }
 
 /// 只留尾部 6 位，日志里不出现完整订单号

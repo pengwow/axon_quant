@@ -8,6 +8,7 @@
 //! - `config.rs`      `BinanceEndpoints`：品牌端点下沉（fapi/现货基址、user-stream WS 等）
 //! - `market.rs`      行情 WSS 监督（重连/退避/ping 保活）+ 解析器 + 订阅 / K 线拉取
 //! - `user.rs`        user data stream（listenKey 生命周期、ORDER_TRADE_UPDATE 解析）
+//! - `user_events.rs` 用户事件分类：ACCOUNT_UPDATE / MARGIN_CALL → 统一事件
 //! - `exec.rs`        下单 / 撤单 / 成交查询 / LOT_SIZE 量化
 //! - `account.rs`     资产 / 持仓 / 账户信息 / income 流水
 //! - `derivatives.rs` 杠杆 / 保证金模式 / 持仓模式 / 资金费 / OI / 多空比
@@ -25,6 +26,7 @@ pub(crate) mod exec;
 pub(crate) mod market;
 pub(crate) mod rest;
 pub(crate) mod user;
+mod user_events;
 
 use std::collections::HashMap;
 use std::sync::Arc;

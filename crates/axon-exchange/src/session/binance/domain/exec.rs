@@ -109,7 +109,7 @@ impl Execution for BinanceSession {
 
 /// ExchangeOrder（交易所原词状态）→ 契约 OrderUpdate。REST 行不含均价/手续费/
 /// 成交号字段：均价以事件流（Task 0.5 桥接）为准，fee 恒 0、trade_id None。
-/// 状态串分支对齐 user.rs parse_user_stream_event 的映射口径。
+/// 状态串分支对齐 user.rs order_update_from_raw 的映射口径。
 pub(crate) fn order_update_from(row: &crate::types::ExchangeOrder) -> OrderUpdate {
     let filled_qty = row.filled_qty;
     let avg_price = Decimal::ZERO;
