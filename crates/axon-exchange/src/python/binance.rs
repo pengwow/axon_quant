@@ -9,9 +9,9 @@
 //!   `market_data()`、下单/撤单走 `execution()`、账户走 `account()`、
 //!   派生数据走 `derivatives()`；不再直连冻结层品牌 API。
 //! - **同步包装**：tokio current-thread Runtime + `py.detach`（同旧实现）。
-//! - **能力缺口如实报错**：`get_income`（资金流水）/ `get_depth`（盘口缓存读）
-//!   在四域契约中尚无对应能力，M0 桥接期保留方法名并返回 `ExchangeError`
-//!   （不伪造数据）；对应能力置位（M2/M3）后接回。
+//! - **能力缺口过桥**：`get_income`（资金流水）/ `get_depth`（盘口缓存读）
+//!   在四域契约中尚无对应能力，M0 桥接期经 `BinanceSession` 过桥方法委托
+//!   冻结层实现（行为与 0.7 前旧 py 面 1:1）；能力置位（M2/M3）后归位。
 //! - **输出面收窄**：`get_open_orders` / `fetch_order_history` 走四域
 //!   `OrderUpdate`（无 symbol/side/order_type/price 等订单行字段），py dict
 //!   只输出可得字段；依赖全行字段的调用方本期留在旧链路。
@@ -36,8 +36,9 @@ use axon_core::{dict_field, parse_py_enum};
 
 use crate::ability::ExchangeSession;
 use crate::ability::types::{ExchangeEvent, OrderRef, OrderSpec};
-use crate::error::ExchangeError as RustExchangeError;
 use crate::session::binance::BinanceSession;
+// 过桥深度读：冻结层 get_depth 定义在 ExchangeAdapter trait 上，方法调用需 trait 在作用域
+use crate::traits::ExchangeAdapter;
 use crate::types::{
     AccountBalance, AccountInfo, Kline, MarginType as RustMarginType, OrderId as RustOrderId,
     OrderStatus as RustOrderStatus, OrderType as RustOrderType, OrderUpdate, Position,
@@ -228,16 +229,26 @@ impl PyBinanceSession {
         Ok(list)
     }
 
-    /// 同步读盘口深度缓存 —— 四域 M0 无对应能力（order_book 未披露）。
+    /// 同步读深度缓存(WebSocket 收到 Depth 时更新)。
     ///
-    /// 保留旧方法名，显式报错不伪造数据；M3 置位 order_book 后接回。
+    /// `None` 表示该 symbol 还没有深度数据。
     fn get_depth<'py>(
         &self,
-        _py: Python<'py>,
+        py: Python<'py>,
         symbol: &str,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let _ = symbol;
-        Err(closing_gap_error("get_depth", "order_book"))
+        // 过桥读法与 0.7 前旧 py 面等价：冻结层 get_depth 内部是 tokio
+        // Mutex::blocking_lock，只能在 runtime 上下文之外调用（async ctx 内
+        // 直呼会 panic）。故 block_on 段只过桥锁取守卫，出 runtime 后同步读。
+        let rust_symbol = RustSymbol::new(symbol);
+        let snap = py.detach(|| {
+            let adapter = self.rt.block_on(self.session.frozen_adapter());
+            adapter.get_depth(&rust_symbol)
+        });
+        match snap {
+            Some(s) => Ok(Some(depth_snapshot_to_dict(py, &s)?)),
+            None => Ok(None),
+        }
     }
 
     /// 同步读 Ticker 快照(会话内最后一次成交/盘口快照)。
@@ -514,22 +525,41 @@ impl PyBinanceSession {
         Ok(())
     }
 
-    /// 资金流水（REALIZED_PNL / FUNDING_FEE / COMMISSION 等）——
-    /// 四域契约 M0 无对应能力（资金账本未纳入）。
-    ///
-    /// 保留旧方法名，显式报错不伪造数据；backend 对账链路（reconciliation）
-    /// 本期留在旧注入点，能力域补齐（M2+）后统一切换。
+    /// 查询资金流水(/fapi/v1/income,合约专用),参数均可选。
     fn get_income<'py>(
         &self,
-        _py: Python<'py>,
+        py: Python<'py>,
         symbol: Option<String>,
         income_type: Option<String>,
         start_ms: Option<i64>,
         end_ms: Option<i64>,
         limit: Option<u32>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let _ = (symbol, income_type, start_ms, end_ms, limit);
-        Err(closing_gap_error("get_income", "income ledger"))
+        // 过桥通道：经 session 过桥锁直通冻结层 REST 查询，行为与 0.7 前旧
+        // py 面 1:1；Task 0.9 拆桥后随能力域归位
+        let records = py.detach(|| {
+            self.rt
+                .block_on(self.session.income_ledger(
+                    symbol.as_deref(),
+                    income_type.as_deref(),
+                    start_ms,
+                    end_ms,
+                    limit.unwrap_or(1000),
+                ))
+                .map_err(to_py_err)
+        })?;
+        let list = PyList::empty(py);
+        for r in &records {
+            let d = PyDict::new(py);
+            d.set_item("symbol", &r.symbol)?;
+            d.set_item("income_type", &r.income_type)?;
+            d.set_item("income", r.income.to_string())?;
+            d.set_item("asset", &r.asset)?;
+            d.set_item("time_ms", r.time_ms)?;
+            d.set_item("tran_id", &r.tran_id)?;
+            list.append(d)?;
+        }
+        Ok(list)
     }
 
     /// 现货伞型余额。
@@ -596,20 +626,6 @@ impl PyBinanceSession {
     fn __repr__(&self) -> String {
         "BinanceSession(...)".to_string()
     }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// 能力缺口 helper
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// 四域 M0 未覆盖的旧方法统一报错（ApiError code=-1，交易所无关）。
-fn closing_gap_error(method: &str, capability: &str) -> PyErr {
-    to_py_err(RustExchangeError::ApiError {
-        code: -1,
-        message: format!(
-            "{method} not available on the unified session face (M0): capability '{capability}' not disclosed"
-        ),
-    })
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -753,6 +769,34 @@ fn ticker_to_dict<'py>(py: Python<'py>, t: &Ticker) -> PyResult<Bound<'py, PyDic
     d.set_item("volume_24h", t.volume_24h.to_string())?;
     d.set_item("timestamp", t.timestamp.to_rfc3339())?;
     Ok(d)
+}
+
+/// Rust `DepthSnapshot` → Python dict
+fn depth_snapshot_to_dict<'py>(
+    py: Python<'py>,
+    s: &crate::types::DepthSnapshot,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("symbol", s.symbol.to_string())?;
+    d.set_item("bids", depth_levels_to_list(py, &s.bids)?)?;
+    d.set_item("asks", depth_levels_to_list(py, &s.asks)?)?;
+    d.set_item("timestamp", s.timestamp.to_rfc3339())?;
+    Ok(d)
+}
+
+/// 深度层 `Vec<(Decimal, Decimal)>` → Python `list[[price, qty]]`
+fn depth_levels_to_list<'py>(
+    py: Python<'py>,
+    levels: &[(Decimal, Decimal)],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for (price, qty) in levels {
+        let pair = PyList::empty(py);
+        pair.append(price.to_string())?;
+        pair.append(qty.to_string())?;
+        list.append(pair)?;
+    }
+    Ok(list)
 }
 
 /// `AccountBalance` → dict（Decimal→str）。

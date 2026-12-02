@@ -16,7 +16,7 @@ use crate::ability::stream::MarketDataStream;
 use crate::ability::types::{ExchangeEvent, Result};
 use crate::adapters::binance::BinanceAdapter;
 use crate::traits::ExchangeAdapter;
-use crate::types::{ExchangeConfig, ExchangeId};
+use crate::types::{ExchangeConfig, ExchangeId, IncomeRecord};
 use async_trait::async_trait;
 use tokio::sync::mpsc::{Receiver, Sender};
 
@@ -57,6 +57,43 @@ impl BinanceSession {
         *guard = adapter.with_kline_interval(interval);
         drop(guard);
         Ok(self)
+    }
+
+    /// 过桥期旧 py 面专用：过桥锁守卫（语义等同直接操作 `BinanceAdapter`）。
+    ///
+    /// 这是旧 py 面（`PyBinanceAdapter` 同步方法）的过桥通道，行为与 0.7 前
+    /// 1:1；命名有意避开四域能力 trait 名，不属于 `ExchangeSession` 能力契约，
+    /// Task 0.9 拆桥归位时随桥删除。
+    ///
+    /// 暴露守卫而非逐方法包装的原因：冻结层 `get_depth` 内部是 tokio
+    /// `Mutex::blocking_lock`，在 async 上下文内直呼会 panic
+    /// （"Cannot block the current thread from within a runtime"，已被
+    /// `depth_sync_read_delegates_frozen_layer` 回归测试实证）。调用方须先经
+    /// 本方法（`block_on` 段内）取得守卫，**出 runtime 上下文后**再做同步缓存
+    /// 读 —— 调用位置与 0.7 前旧 py 面一致。禁用 `try_lock` 替代：并发争用下
+    /// try_lock 失败会把"有深度数据"误报成 `None`（调用方语义是"无数据"）。
+    pub async fn frozen_adapter(&self) -> tokio::sync::MutexGuard<'_, BinanceAdapter> {
+        self.inner.lock().await
+    }
+
+    /// 过桥期旧 py 面专用：查询资金流水（语义等同 `BinanceAdapter::get_income`）。
+    ///
+    /// 同 `frozen_adapter`：旧 py 面（`PyBinanceAdapter::get_income`）的过桥通道，
+    /// 行为与 0.7 前 1:1；资金账本能力未纳入四域契约，命名避开能力 trait 名，
+    /// Task 0.9 拆桥归位时随桥删除。
+    pub async fn income_ledger(
+        &self,
+        symbol: Option<&str>,
+        income_type: Option<&str>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<IncomeRecord>> {
+        self.inner
+            .lock()
+            .await
+            .get_income(symbol, income_type, start_ms, end_ms, limit)
+            .await
     }
 }
 
@@ -195,5 +232,24 @@ mod tests {
             sink.try_send(ExchangeEvent::SessionRebuilt { timestamp_ms: 0 })
                 .is_ok()
         );
+    }
+
+    /// 过桥委托回归：复刻 py 面真实调用链 —— current-thread runtime 只包住
+    /// 取守卫段（`block_on(frozen_adapter())`），冻结层 `get_depth` 的同步缓存
+    /// 读在 runtime 上下文**之外**执行（其内部 tokio `Mutex::blocking_lock`
+    /// 在 async ctx 内直呼会 panic，见 `frozen_adapter` 文档注释）。
+    /// 未连接时空缓存返回 None 即委托通路正常。
+    #[test]
+    fn depth_sync_read_delegates_frozen_layer() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let session = rt.block_on(async { BinanceSession::new(base_config()).await.unwrap() });
+        let snap = {
+            let adapter = rt.block_on(session.frozen_adapter());
+            adapter.get_depth(&crate::types::Symbol("BTCUSDT".to_string()))
+        };
+        assert!(snap.is_none());
     }
 }
