@@ -64,13 +64,21 @@ impl Execution for BinanceSession {
         if !*self.connected.lock().await {
             return Err(ExchangeError::ConnectionFailed("not connected".into()));
         }
-        // cancelReplace 仅 USDⓈ-M 合约端点支持（现货 /api/v3 无 PUT order），
+        // 改单仅 USDⓈ-M 合约端点支持（PUT /fapi/v1/order；现货 /api/v3 无此端点），
         // 本地拒绝省一次注定 404 的签名往返。
         require_futures(self.is_futures(), "amend_order")?;
         // 双键定位（同 cancel_order 口径）：缺省本地拒绝，不裸发
         if amend.locate.client_order_id.is_none() && amend.locate.venue_order_id.is_none() {
             return Err(ExchangeError::OrderRejected {
                 reason: "amend locate carries neither client nor venue order id".into(),
+            });
+        }
+        // 官方 Modify Order 要求 quantity 与 price 必须同时提供（缺一 -1106）；
+        // price 缺省在本地拒绝，不发注定失败的请求。
+        if amend.price.is_none() {
+            return Err(ExchangeError::OrderRejected {
+                reason: "futures amend requires price (both quantity and price must be sent)"
+                    .into(),
             });
         }
         // 数量沿用 send 路径的 LOT_SIZE 量化防线：长尾数量直发必被 -1111 拒，
@@ -94,36 +102,51 @@ impl Execution for BinanceSession {
                 });
             }
         };
-        // cancelReplace 原子语义：一笔请求内「撤旧单 + 挂新单」。新 client id 当场
-        // 生成并经 SubmitAck 回流。lifecycle 通道约定——网关侧应对这次动作一记
-        // manager.on_cancel(origin) + manager.on_submit(new)（不许拆成独立两段）；
-        // worker 侧 lifecycle 接线属后续任务，本处只保证类型通道（新 cid）正确回流。
-        let new_client_order_id = OrderId::new();
-        let params = amend_to_binance_params(&amend, &new_client_order_id, quantity);
+        // 原位改单：订单保持同一 orderId / clientOrderId（官方语义，改后重新
+        // 入撮合队列），lifecycle 侧是一次「同单属性更新」，不是 cancel+submit。
+        let params = amend_to_binance_params(&amend, quantity);
         let resp = self
             .rest_put(order_path(self.is_futures()), &params)
             .await?;
         let venue_order_id = resp["orderId"].as_i64().map(|v| v.to_string());
+        // 原位改单不换标识：优先沿用原定位 cid；仅当按 venue id 定位时才从
+        // 回执 clientOrderId 还原（Modify Order 响应模型带该字段），两者恒等。
+        let client_order_id = match amend.locate.client_order_id {
+            Some(cid) => cid,
+            None => {
+                let raw = resp["clientOrderId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ExchangeError::ParseError(
+                            "amend response missing clientOrderId (locate by venue id)".into(),
+                        )
+                    })?;
+                let uuid = uuid::Uuid::parse_str(raw).map_err(|e| {
+                    ExchangeError::ParseError(format!(
+                        "amend response clientOrderId {raw:?} is not a uuid: {e}"
+                    ))
+                })?;
+                OrderId(uuid)
+            }
+        };
 
-        // 簿记跟随原子语义：新 cid 接管 symbol 映射、原 cid 出簿（响应成功后执行，
-        // 失败路径不动物簿）
+        // 簿记：symbol 映射仍挂在同一个 cid 上（原位语义不换键）；按 venue id
+        // 定位的改单把回执 cid 补进映射，后续 WS 回报即可按 cid 关联。
         {
             let mut symbols = self.order_symbols.lock().await;
-            symbols.insert(new_client_order_id.to_string(), symbol_key.to_string());
-            if let Some(orig) = amend.locate.client_order_id {
-                symbols.remove(&orig.to_string());
-            }
+            symbols.insert(client_order_id.to_string(), symbol_key.to_string());
         }
         tracing::info!(
-            "Order amended: orig_cid={:?} -> new_cid={}, exchange_id={:?}, symbol={}, qty={}",
-            amend.locate.client_order_id,
-            new_client_order_id,
+            "Order amended in place: cid={}, exchange_id={:?}, symbol={}, qty={}, price={:?}",
+            client_order_id,
             venue_order_id,
             symbol_key,
-            quantity
+            quantity,
+            amend.price
         );
         Ok(SubmitAck {
-            client_order_id: new_client_order_id,
+            client_order_id,
             venue_order_id,
             timestamp_ms: crate::types::now_ms(),
         })

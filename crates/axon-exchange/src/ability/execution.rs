@@ -26,7 +26,8 @@ pub trait Execution: Send + Sync {
     async fn cancel_batch(&self, locates: Vec<OrderRef>) -> Result<Vec<CancelReport>>;
     /// 撤该品种全部未结订单
     async fn cancel_all(&self, symbol: &str) -> Result<u32>;
-    /// 原子改单（cancelReplace 语义；不适合的平台在适配器返回 Unsupported）
+    /// 改单（原位修改价格/数量，订单标识不变；各平台语义差异由适配器收口，
+    /// 不支持改单的平台返回 Unsupported）
     async fn amend_order(&self, amend: AmendOrder) -> Result<SubmitAck>;
     /// 精确查单（撤单/对账用）
     async fn fetch_order(&self, locate: OrderRef) -> Result<OrderUpdate>;

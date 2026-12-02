@@ -1014,7 +1014,7 @@ mod tests {
             caps.derivatives_data,
             "stage1 必须披露 derivatives_data（funding/OI/多空比）"
         );
-        assert!(caps.amend, "M2 起 amend 披露（cancelReplace 原子改单）");
+        assert!(caps.amend, "M2 起 amend 披露（期货原位改单）");
     }
 
     #[test]

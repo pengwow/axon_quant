@@ -192,7 +192,7 @@ impl BinanceSession {
         .await
     }
 
-    /// REST PUT 请求（cancelReplace 原子改单）
+    /// REST PUT 请求（期货原位改单）
     ///
     /// 签名口径与 rest_post 相同：参数全量进 query string（仅合约 /fapi/v1/order）。
     pub(crate) async fn rest_put(

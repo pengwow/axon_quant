@@ -52,8 +52,9 @@ pub(crate) use config::BinanceEndpoints;
 
 /// Binance stage1 能力披露表（原 `CapabilitySet::binance_stage1` 迁入：品牌专属
 /// 披露值归位品牌模块，ability 面保持品牌中立）。M2 起披露 amend + 批撤/全撤/
-/// 精确查单：amend 走 cancelReplace（期货专属），批撤走 batchOrders（10 单上限
-/// 分片），全撤走 DELETE /fapi/v1/allOpenOrders，单查走 /order 双键定位。
+/// 精确查单：amend 走 PUT /fapi/v1/order 原位改单（期货专属，同单改价/改量），
+/// 批撤走 DELETE batchOrders（10 单上限分片），全撤走 DELETE /fapi/v1/allOpenOrders，
+/// 单查走 /order 双键定位。
 pub(crate) const STAGE1_CAPABILITIES: CapabilitySet = CapabilitySet {
     user_events: true,
     amend: true,

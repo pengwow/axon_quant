@@ -81,7 +81,10 @@ impl OrderRef {
     }
 }
 
-/// 改单意图：取消原单并以新参数补挂（原子语义见 Execution::amend）
+/// 改单意图：在**同一笔订单**上修改价格/数量（订单保持原 order/venue id）
+///
+/// 各平台语义由适配器收口：Binance 期货走 `PUT /fapi/v1/order`（原位改单，
+/// 仅 LIMIT，quantity 与 price 必须同时提供）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AmendOrder {
     pub locate: OrderRef,

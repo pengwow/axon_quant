@@ -297,8 +297,35 @@ impl BinanceSession {
             "/api/v3/exchangeInfo"
         };
         let url = format!("{}{path}", self.trading_base_url());
-        let resp = self.client.get(&url).send().await.ok()?;
-        let body: serde_json::Value = resp.json().await.ok()?;
+        // exchangeInfo 全量约 900KB（合约），抖动网络下单次下载常破全局 10s
+        // 客户端超时；该端点只是元数据下载，单独放宽到 30s（下单等热路径不变）。
+        // 整包超时偶发（代理链路抖动时更明显），失败再试一次；两轮都失败才返回
+        // None 由调用方本地拒绝——绝不裸发未量化数量。
+        let mut body: Option<serde_json::Value> = None;
+        for attempt in 0..2 {
+            match self
+                .client
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(30))
+                .send()
+                .await
+            {
+                Ok(resp) => match resp.json().await {
+                    Ok(value) => {
+                        body = Some(value);
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(attempt, error = %err, "exchangeInfo 响应非法 JSON，重试")
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(attempt, error = %err, "exchangeInfo 拉取失败，重试")
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let body = body?;
         let steps = parse_lot_steps(&body);
         if steps.is_empty() {
             return None;
@@ -655,7 +682,7 @@ pub(crate) fn parse_lot_steps(body: &serde_json::Value) -> HashMap<String, Decim
     steps
 }
 
-/// OrderType → Binance wire 订单类型串（send 与 cancelReplace 共用同一映射）
+/// OrderType → Binance wire 订单类型串（下单参数构造用）
 pub(crate) fn order_type_code(t: OrderType) -> &'static str {
     match t {
         OrderType::Market => "MARKET",
@@ -668,7 +695,7 @@ pub(crate) fn order_type_code(t: OrderType) -> &'static str {
     }
 }
 
-/// Side → Binance wire 串（send 与 cancelReplace 共用）
+/// Side → Binance wire 串（下单与改单参数构造共用）
 fn side_code(s: Side) -> &'static str {
     match s {
         Side::Buy => "BUY",
@@ -739,45 +766,24 @@ pub(crate) fn order_to_binance_params(
     params
 }
 
-/// 原子改单（PUT /fapi/v1/order cancelReplace）请求参数表
+/// 改单（期货 `PUT /fapi/v1/order`，官方 Modify Order）请求参数表
 ///
-/// 纯函数：new_client_order_id 由调用方生成后传入（解耦 uuid），单测可直接断言。
-/// type/price/qty 口径与 send 路径同一映射（order_type_code/side_code）；
-/// 触发参数不在本通道（AmendOrder 契约未携带触发字段，改触发单需扩展契约后再入）。
+/// 官方语义是**原位修改**：目前只支持 LIMIT 单改价/改量，订单保持同一
+/// orderId / clientOrderId（改后重新进撮合队列），不存在「撤旧单 + 新 cid」。
+/// 因此不携带 `cancelReplace` / `newClientOrderId`（那是现货
+/// `POST /api/v3/order/cancelReplace` 的参数），也不带 `type`/`timeInForce`
+/// （改单端点不接受这两项，订单类型与 TIF 沿用原单）。
 ///
-/// lifecycle 通道约定：cancelReplace 原子语义下网关侧应一记
-/// `manager.on_cancel(origin) + manager.on_submit(new)`——原单取消与新单挂出
-/// 是同一笔交易动作，不允许拆成两段独立记账；worker 侧接线属后续任务。
-pub(crate) fn amend_to_binance_params(
-    amend: &AmendOrder,
-    new_client_order_id: &OrderId,
-    quantity: Decimal,
-) -> String {
+/// `quantity` 与 `price` 必须同时提供（官方要求，缺一即 -1106）——price 缺省
+/// 由调用方本地拒绝，这里直接取 `amend.price` 的期望值。
+pub(crate) fn amend_to_binance_params(amend: &AmendOrder, quantity: Decimal) -> String {
     let symbol = binance_rest_symbol(&amend.locate.symbol);
     let side = side_code(amend.side);
-    let order_type = order_type_code(amend.order_type);
+    // price 的 Some 由调用方（amend_order）本地保证；这里用空串兜底只为
+    // 纯函数不引入 unwrap 恐慌，真实请求不会走到缺省分支。
+    let price = amend.price.map(|p| p.to_string()).unwrap_or_default();
 
-    let mut params = format!(
-        "symbol={symbol}&side={side}&type={order_type}&quantity={quantity}\
-         &cancelReplace=true&newClientOrderId={new_client_order_id}"
-    );
-
-    if let Some(price) = amend.price {
-        params.push_str(&format!("&price={price}"));
-    }
-
-    // 限价类改单带 timeInForce（缺省 GTC，与 send 路径 order_from_spec 缺省口径一致）
-    if matches!(amend.order_type, OrderType::Limit | OrderType::StopLimit) {
-        let tif = amend
-            .time_in_force
-            .unwrap_or(crate::types::TimeInForce::Gtc);
-        let tif = match tif {
-            crate::types::TimeInForce::Gtc => "GTC",
-            crate::types::TimeInForce::Ioc => "IOC",
-            crate::types::TimeInForce::Fok => "FOK",
-        };
-        params.push_str(&format!("&timeInForce={tif}"));
-    }
+    let mut params = format!("symbol={symbol}&side={side}&quantity={quantity}&price={price}");
 
     // 定位键：client id → origClientOrderId；纯 venue id → orderId。
     // 双键派发与 cancel_order 同口径，至少其一（契约保证，缺省由调用方本地拒绝）。
@@ -908,7 +914,7 @@ mod tests {
     }
 
     #[test]
-    fn amend_maps_client_ids_and_cancel_replace() {
+    fn amend_maps_in_place_params_without_cancel_replace() {
         let orig_cid = OrderId::new();
         let amend = AmendOrder {
             locate: OrderRef::by_client(Symbol::new("BTC/USDT"), orig_cid),
@@ -918,25 +924,22 @@ mod tests {
             price: Some(Decimal::from_str("51000").unwrap()),
             time_in_force: Some(TimeInForce::Gtc),
         };
-        // 新 client id 当场生成（UUID，且与原 cid 不同），注入参数面可精确断言
-        let new_cid = OrderId::new();
-        assert_ne!(new_cid, orig_cid);
-        let params = amend_to_binance_params(&amend, &new_cid, amend.quantity);
+        let params = amend_to_binance_params(&amend, amend.quantity);
+        // 原位改单：用原 cid 定位，绝不发 cancelReplace / newClientOrderId
         assert!(
             params.contains(&format!("origClientOrderId={orig_cid}")),
             "{params}"
         );
-        assert!(
-            params.contains(&format!("newClientOrderId={new_cid}")),
-            "{params}"
-        );
-        assert!(params.contains("cancelReplace=true"), "{params}");
-        // 下单参数与 send 路径同一映射口径
+        assert!(!params.contains("cancelReplace"), "{params}");
+        assert!(!params.contains("newClientOrderId"), "{params}");
+        // 官方 Modify Order 参数面：symbol/side/quantity/price（quantity 与
+        // price 必须同时下发）；不接受 type/timeInForce（沿用原单）
         assert!(params.contains("symbol=BTCUSDT"), "{params}");
-        assert!(params.contains("type=LIMIT"), "{params}");
         assert!(params.contains("side=SELL"), "{params}");
+        assert!(params.contains("quantity=0.02"), "{params}");
         assert!(params.contains("price=51000"), "{params}");
-        assert!(params.contains("timeInForce=GTC"), "{params}");
+        assert!(!params.contains("type="), "{params}");
+        assert!(!params.contains("timeInForce"), "{params}");
     }
 
     #[test]
@@ -949,13 +952,10 @@ mod tests {
             price: Some(Decimal::from_str("51000").unwrap()),
             time_in_force: None,
         };
-        let params =
-            amend_to_binance_params(&amend, &OrderId::new(), Decimal::from_str("0.02").unwrap());
+        let params = amend_to_binance_params(&amend, Decimal::from_str("0.02").unwrap());
         // 纯 venue id 定位走 orderId 键（origClientOrderId 不出现）
         assert!(params.contains("orderId=123456"), "{params}");
         assert!(!params.contains("origClientOrderId"), "{params}");
-        // time_in_force None 在限价类缺省 GTC（与 send 路径 order_from_spec 缺省口径一致）
-        assert!(params.contains("timeInForce=GTC"), "{params}");
     }
 
     // ============== M2 Task 2.2：批量撤 / 全撤 / 精确查单 ==============
