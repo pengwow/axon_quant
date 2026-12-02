@@ -1695,6 +1695,36 @@ impl PyLiveDriver {
         local_snapshot_dict(py, &snap)
     }
 
+    /// M5 衍生数据最近值（独立通道，不并入对账快照）：
+    /// `{open_interest: {symbol: {contracts, notional, timestamp_ms}},
+    ///   funding: {symbol: {rate, next_funding_ms, ts_ms}}}`
+    ///
+    /// OI 来自 5min 定期轮询池、funding 来自 markPrice 推流事件（均仅受管
+    /// 品种）；未拍到的品种不在字典内，与账务无关只供前端表格列与诊断。
+    fn deri_view<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let (open_interest, funding) = kernel_lock(&self.inner, "live driver")?.deri_view();
+        let d = PyDict::new(py);
+        let oi_d = PyDict::new(py);
+        for (sym, oi) in open_interest.iter() {
+            let item = PyDict::new(py);
+            item.set_item("contracts", oi.contracts)?;
+            item.set_item("notional", oi.notional)?;
+            item.set_item("timestamp_ms", oi.timestamp_ms)?;
+            oi_d.set_item(sym, item)?;
+        }
+        d.set_item("open_interest", oi_d)?;
+        let fr_d = PyDict::new(py);
+        for (sym, fr) in funding.iter() {
+            let item = PyDict::new(py);
+            item.set_item("rate", fr.rate)?;
+            item.set_item("next_funding_ms", fr.next_funding_ms)?;
+            item.set_item("ts_ms", fr.ts_ms)?;
+            fr_d.set_item(sym, item)?;
+        }
+        d.set_item("funding", fr_d)?;
+        Ok(d)
+    }
+
     /// 收尾：请求 sink 终止（.flush 状态下的持仓/订单收口由内核编排决定）
     fn shutdown(&mut self, py: Python<'_>) -> PyResult<()> {
         // 同 tick：运行状态封在 inner Mutex 内，纯 Rust 段 detach 释放 GIL

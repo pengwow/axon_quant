@@ -22,6 +22,8 @@ pub(crate) mod account;
 /// 订单簿增量装配（WS diff 深度 + REST 快照衔接 + 断链自愈）
 mod book;
 pub(crate) mod config;
+/// 衍生数据推流（M5：全市场标记价/资金费，markPriceUpdate 原样透传）
+pub(crate) mod deri_stream;
 pub(crate) mod derivatives;
 mod domain;
 pub(crate) mod exec;
@@ -64,7 +66,8 @@ pub(crate) const STAGE1_CAPABILITIES: CapabilitySet = CapabilitySet {
     cancel_all: true,
     fetch_order: true,
     order_book: true,
-    mark_price_stream: false,
+    // M5 起披露标记价推流：!markPrice@arr@1s 随行情 WS 一并订阅，事件原样透传
+    mark_price_stream: true,
     derivatives_data: true,
     account_view: true,
 };
@@ -520,13 +523,13 @@ mod tests {
         // stage1 披露：用户事件 + 推导数据
         assert!(caps.user_events);
         assert!(caps.derivatives_data);
-        // M2 披露到位：amend / 批撤 / 全撤 / 精确查单；其余里程碑逐个翻转
+        // M2 披露到位：amend / 批撤 / 全撤 / 精确查单；M5 起标记价推流翻位
         assert!(caps.amend);
         assert!(caps.cancel_batch);
         assert!(caps.cancel_all);
         assert!(caps.fetch_order);
         assert!(caps.order_book);
-        assert!(!caps.mark_price_stream);
+        assert!(caps.mark_price_stream);
         assert!(caps.account_view);
         // exchange 在 ExchangeSession / AccountQuery 双 trait 同名，显式消歧。
         assert_eq!(

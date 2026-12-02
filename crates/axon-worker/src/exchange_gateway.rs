@@ -54,9 +54,9 @@ use axon_exchange::ability::session::ExchangeSession;
 use axon_exchange::ability::types::{AccountView, OrderRef, OrderSpec};
 use axon_exchange::error::ExchangeError;
 use axon_exchange::types::{
-    AccountInfo, Kline, OrderId as ExchangeOrderId, OrderStatus as ExchangeOrderStatus,
-    OrderType as ExchangeOrderType, Position, Side as ExchangeSide, Symbol as ExchangeSymbol,
-    Ticker, TimeInForce, UserTrade, WsMessage,
+    AccountInfo, Kline, OpenInterest, OrderId as ExchangeOrderId,
+    OrderStatus as ExchangeOrderStatus, OrderType as ExchangeOrderType, Position,
+    Side as ExchangeSide, Symbol as ExchangeSymbol, Ticker, TimeInForce, UserTrade, WsMessage,
 };
 use axon_oms::{
     Order as OmsOrder, OrderId as OmsOrderId, OrderRecord as OmsOrderRecord,
@@ -321,6 +321,14 @@ impl ExchangeGateway {
                     .my_trades(&symbol.0, since_ms, None, limit),
             )
             .map_err(|e| format!("session my_trades: {e}"))
+    }
+
+    /// 未平仓合约量（M5 OI 轮询池的 REST 单点拉取）
+    pub fn open_interest(&self, symbol: &ExchangeSymbol) -> Result<OpenInterest, String> {
+        let session = self.session.blocking_lock();
+        self.runtime
+            .block_on(session.derivatives().open_interest(&symbol.0))
+            .map_err(|e| format!("session open_interest: {e}"))
     }
 
     /// 行情消息转入 fan-out 通道（poll_updates 用）

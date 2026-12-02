@@ -44,7 +44,7 @@ use axon_exchange::ability::session::ExchangeSession;
 use axon_exchange::ability::types::{
     BalanceUpdate, ExchangeEvent, MarginCallAlert, PositionUpdate,
 };
-use axon_exchange::types::{Side as ExchangeSide, Symbol as ExchangeSymbol};
+use axon_exchange::types::{OpenInterest, Side as ExchangeSide, Symbol as ExchangeSymbol};
 use axon_kernel::{
     InstrumentMode, Journal, Kernel, KernelConfig, KernelError, ManifestPosition, RunManifest,
     StrategyHost, interval_to_nanos,
@@ -527,6 +527,14 @@ impl LiveDriver {
             self.reconcile_since_ms,
             &mut self.events,
         );
+        // 3.75 衍生数据轮询（M5）：OI 定期拉取，funding 从推流事件落缓存
+        //    （自由函数：同 3.5 的借用拆分模式）
+        poll_open_interest(
+            &self.rest_gateway,
+            &self.symbols,
+            Utc::now().timestamp_millis(),
+            &mut self.events,
+        );
         // 4. 尾部拉取：WS 回报入 OMS 簿记 + 行情转 fanout
         kernel.poll_external().map_err(kerr)
     }
@@ -538,6 +546,18 @@ impl LiveDriver {
             .as_ref()
             .ok_or_else(|| "内核未启动，请先 start/resume".to_string())?;
         Self::local_snapshot(kernel)
+    }
+
+    /// M5 衍生数据最近值视图（独立通道，不并入 reconcile 快照）：
+    /// OI 轮询池 + 推流资金费（仅受管品种）。QuantCell 经 py `deri_view()`
+    /// 读取；两缓存都与账务无关，只作前端表格列与诊断。
+    pub fn deri_view(
+        &self,
+    ) -> (
+        &BTreeMap<String, OpenInterest>,
+        &BTreeMap<String, FundingRecord>,
+    ) {
+        (&self.events.open_interest, &self.events.funding)
     }
 
     fn local_snapshot(kernel: &Kernel) -> Result<LocalSnapshot, String> {
@@ -812,6 +832,24 @@ struct SessionEventState {
     reconcile_count: usize,
     /// 最近一次重建对账报告（诊断可读；None = 尚未对账）
     last_reconcile: Option<ReconcileReport>,
+    /// M5 OI 轮询池（symbol → 最近一次 REST 拉到的未平仓量;tick 第 3.75 步
+    /// 按 5min 间隔刷新,轮询失败的品种保留上一轮值）
+    open_interest: BTreeMap<String, OpenInterest>,
+    /// M5 推流资金费最近值（仅受管品种;MarkPrice 消费分支从 payload 的
+    /// r/T 字段提取。FundingRate 变体同源不产出,信息已在 payload 内）
+    funding: BTreeMap<String, FundingRecord>,
+    /// M5 上次 OI 轮询时刻（Unix 毫秒;0 = 起跑后首拍即拉）
+    last_oi_poll_ms: i64,
+}
+
+/// 推流资金费快照（M5,funding 记录）：symbol 为 Map 键不再重复存字段。
+/// rate/next_funding_ms 取自 markPriceUpdate 报文的 r/T 字段,ts_ms 为观测
+/// 时刻（事件进 tick 的 Unix 毫秒）。随 `LiveDriver::deri_view` 对外公布。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FundingRecord {
+    pub rate: Decimal,
+    pub next_funding_ms: i64,
+    pub ts_ms: i64,
 }
 
 /// 悬单并入对账报告的「孤儿本地单」
@@ -963,6 +1001,73 @@ fn consume_session_events(
                     "DepthDepleted 事件（M3 消费，暂不处理）"
                 );
             }
+            ExchangeEvent::MarkPrice {
+                payload,
+                timestamp_ms,
+            } => {
+                // M5 消费：为受管品种从推流水线抽取最新资金费（r/T 字段）。
+                // payload 为数组（全市场流）或对象（单品种流），统一按条目遍历；
+                // 只记受管品种，其他品种的条目过一遍就丢（ponytail: 最近值缓存的
+                // 语义已覆盖诊断/E2E 判据，时序回放需求出现时再上环形缓冲）
+                let items: Vec<&serde_json::Value> = match &payload {
+                    serde_json::Value::Array(arr) => arr.iter().collect(),
+                    v => vec![v],
+                };
+                for item in items {
+                    let Some(sym) = item["s"].as_str() else {
+                        continue;
+                    };
+                    if !symbols.iter().any(|s| s.0 == sym) {
+                        continue;
+                    }
+                    let Some(rate) = item["r"].as_str().and_then(|r| r.parse::<Decimal>().ok())
+                    else {
+                        continue;
+                    };
+                    state.funding.insert(
+                        sym.to_string(),
+                        FundingRecord {
+                            rate,
+                            next_funding_ms: item["T"].as_i64().unwrap_or(0),
+                            ts_ms: timestamp_ms,
+                        },
+                    );
+                }
+            }
+            ExchangeEvent::FundingRate { .. } => {
+                // 与 MarkPrice 同源（markPriceUpdate 的 r 字段），无独立 WS 流，
+                // 当前无产生方；变体为未来独立 funding 流预留
+            }
+        }
+    }
+}
+
+/// OI 轮询间隔（M5,计划口径 5min）:间隔不足时本拍跳过
+const OI_POLL_INTERVAL_MS: i64 = 5 * 60 * 1000;
+
+/// OI 定期轮询池（tick 第 3.75 步的自由函数,借用拆分模式同 `consume_session_events`）
+///
+/// 每 5min 对受管品种逐个拉一次未平仓量,落 `open_interest` 最近值缓存;
+/// 单品种失败仅告警并保留上一轮值（OI 时效粒度为分钟级,丢一轮无碍）。
+/// 间隔容忍 tick 粒度的漂移（1m tick 下实际间隔 5~6min）,不追帧补拉。
+/// 逐品种串行请求。ponytail: 受管品种 v1 为个位数,串行 REST 足够;多品种
+/// 规模化时升级为并发 + 交易所速率门控。
+fn poll_open_interest(
+    rest_gateway: &ExchangeGateway,
+    symbols: &[ExchangeSymbol],
+    now_ms: i64,
+    state: &mut SessionEventState,
+) {
+    if now_ms < state.last_oi_poll_ms + OI_POLL_INTERVAL_MS {
+        return;
+    }
+    state.last_oi_poll_ms = now_ms;
+    for symbol in symbols {
+        match rest_gateway.open_interest(symbol) {
+            Ok(oi) => {
+                state.open_interest.insert(symbol.0.clone(), oi);
+            }
+            Err(e) => tracing::warn!(symbol = %symbol.0, "OI 轮询失败（保留上一轮值）: {e}"),
         }
     }
 }

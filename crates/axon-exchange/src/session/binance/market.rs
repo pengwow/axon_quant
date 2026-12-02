@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use axon_core::{Bar, Price, Quantity, Timestamp};
 
+use crate::ability::types::ExchangeEvent;
 use crate::error::ExchangeError;
 use crate::session::binance::BinanceSession;
 use crate::types::{
@@ -46,6 +47,10 @@ impl BinanceSession {
         // 行情流就绪信号与失败原因：connect 据此等待真正建立（fail-fast 防假活）
         let ready = self.market_stream_ready.clone();
         let last_error = self.market_stream_last_error.clone();
+        // 事件口（M5 deri 流分流用）：监督任务内 clone 一份给读取循环
+        let event_tx = self.event_tx.clone();
+        // 合约域判定在 spawn 前求值（std 字段读取，监督任务闭包内不能用 self）
+        let is_futures = self.is_futures();
 
         // 重连监督任务：负责建立连接、启动读写任务、断线后指数退避重连
         let handle = tokio::spawn(async move {
@@ -78,7 +83,7 @@ impl BinanceSession {
                                     .lock()
                                     .expect("kline interval poisoned")
                                     .clone();
-                                let streams = Self::build_streams(&symbols, &interval);
+                                let streams = Self::build_streams(&symbols, &interval, is_futures);
                                 if let Err(e) = Self::send_subscribe_msg(&writer, streams).await {
                                     tracing::warn!("subscribe on (re)connect failed: {}", e);
                                 }
@@ -92,6 +97,7 @@ impl BinanceSession {
                         Self::run_read_loop(
                             ws_read,
                             tx.clone(),
+                            event_tx.clone(),
                             writer.clone(),
                             depth_cache.clone(),
                             ticker_cache.clone(),
@@ -162,9 +168,14 @@ impl BinanceSession {
 
     /// 读取循环：解析消息后更新缓存并通过 market_tx 转发；
     /// 断线（读取或写入失败）或收到 shutdown 信号后返回。
+    ///
+    /// M5：文本消息先经 deri 分流（markPrice 推流 → 事件口），未命中才走
+    /// 行情解析。deri 事件走 try_send——时效性信息，事件通道满时丢弃本条
+    /// 绝不背压阻塞 WS 读循环（与行情通道丢帧同哲学）。
     async fn run_read_loop(
         mut ws_read: super::rest::WsRead,
         tx: mpsc::Sender<WsMessage>,
+        event_tx: mpsc::Sender<ExchangeEvent>,
         writer: Arc<Mutex<super::rest::WsSink>>,
         depth_cache: Arc<std::sync::Mutex<HashMap<String, DepthSnapshot>>>,
         ticker_cache: Arc<std::sync::Mutex<HashMap<String, Ticker>>>,
@@ -177,7 +188,16 @@ impl BinanceSession {
                     let Some(msg) = msg else { return; };
                     match msg {
                         Ok(Message::Text(text)) => {
-                            if let Ok(parsed) = parse_ws_message(&text) {
+                            if let Some(deri_event) = super::deri_stream::parse_deri_event(&text) {
+                                // 事件通道满 = 消费方落后，丢最廉价的推流帧（下一秒就有新的）
+                                match event_tx.try_send(deri_event) {
+                                    Err(mpsc::error::TrySendError::Closed(_)) => return,
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        tracing::debug!("deri 推流事件被丢弃（事件通道满）")
+                                    }
+                                    Ok(()) => {}
+                                }
+                            } else if let Ok(parsed) = parse_ws_message(&text) {
                                 // 缓存：深度 / Ticker（std Mutex 临界区内无 await，无死锁面）
                                 match &parsed {
                                     WsMessage::Depth(d) => {
@@ -243,8 +263,11 @@ impl BinanceSession {
     /// `kline_interval` 必须是 Binance 合法周期串（如 "1m"/"15m"/"1h"/"1d"）。
     /// 非法值会被 Binance 静默忽略（订阅成功、零推送），与带斜杠 symbol 同陷阱，
     /// 因此由调用方（LiveDriver::new）在构造期校验合法性。
-    fn build_streams(symbols: &[Symbol], kline_interval: &str) -> Vec<String> {
-        symbols
+    ///
+    /// `include_deri`：M5 起合约域附带全市场标记价流（!markPrice@arr@1s，1 条/秒），
+    /// 唯一一条与品种无关的附加流；现货域无此流（调用方传 is_futures 判定）。
+    fn build_streams(symbols: &[Symbol], kline_interval: &str, include_deri: bool) -> Vec<String> {
+        let mut streams: Vec<String> = symbols
             .iter()
             .flat_map(|s| {
                 let lower = super::binance_stream_symbol(s);
@@ -255,7 +278,11 @@ impl BinanceSession {
                     format!("{lower}@kline_{kline_interval}"),
                 ]
             })
-            .collect()
+            .collect();
+        if include_deri {
+            streams.push(super::deri_stream::MARK_PRICE_STREAM.to_string());
+        }
+        streams
     }
 
     /// 记录已订阅的 symbol，重连时用于重新订阅（trait 方法体自冻结壳 subscribe 归位）
@@ -275,7 +302,7 @@ impl BinanceSession {
             .lock()
             .expect("kline interval poisoned")
             .clone();
-        let streams = Self::build_streams(symbols, &interval);
+        let streams = Self::build_streams(symbols, &interval, self.is_futures());
         tracing::info!("Subscribing to {} streams", streams.len());
 
         // 通过共享 writer 发送订阅消息
