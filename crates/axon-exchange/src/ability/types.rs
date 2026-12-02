@@ -2,8 +2,10 @@
 //! 时间统一 i64 毫秒（UTC epoch，见计划 §0.5）。
 
 use crate::types::{
-    AccountInfo, OrderId, OrderStatus, OrderType, OrderUpdate, Position, Side, Symbol, TimeInForce,
+    OrderId, OrderStatus, OrderType, OrderUpdate, Position, Side, Symbol, TimeInForce,
 };
+// AccountInfo 需对下游可命名（AccountView.info 字段类型），pub use 而非私有导入
+pub use crate::types::AccountInfo;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -148,9 +150,31 @@ pub struct MarginCallAlert {
     pub timestamp_ms: i64,
 }
 
-/// 账户总览。M0 沿用 AccountInfo 字段面；M4 升级为三源合一富集结构
-/// （此时本 alias 替换为实体 struct，调用点不动）。
-pub type AccountView = AccountInfo;
+/// 逐品种保证金占用明细（品种级保证金视图，解决"只看全账户"的品种盲区）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolMarginView {
+    /// 合约品种
+    pub symbol: Symbol,
+    /// 该品种名义价值 = |qty × mark_price|（positionRisk 报文同为绝对口径）
+    pub notional: Decimal,
+    /// 该品种初始保证金（Binance positionRisk initialMargin；未披露为 None）
+    pub initial_margin: Option<Decimal>,
+    /// 交易所披露的该品种保证金占用比率（0~1）；未披露为 None
+    /// （positionRisk 不逐品种回报比率，消费方可自行用 initial_margin/notional 估算）
+    pub margin_ratio: Option<Decimal>,
+}
+
+/// 账户富集视图：REST 三源合一快照（全账户余额面 + 持仓保证金占用 + 品种明细）。
+///
+/// `info` 语义与 AccountInfo 完全一致（total_balance 含未实现盈亏）；
+/// `symbol_margins` 逐品种保证金占用（合约域来自 positionRisk，现货域为空）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountView {
+    /// 全账户信息
+    pub info: AccountInfo,
+    /// 逐品种保证金占用明细（仅合约域非空）
+    pub symbol_margins: Vec<SymbolMarginView>,
+}
 
 /// 交易对合约规则（tickSize/stepSize/minNotional 的中立表达）
 #[derive(Debug, Clone, Serialize, Deserialize)]

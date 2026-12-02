@@ -264,7 +264,12 @@ impl AccountQuery for OkxSession {
     }
 
     async fn account_view(&self) -> Result<crate::ability::types::AccountView> {
-        self.inner.lock().await.get_account_info().await
+        // OKX 品种级保证金聚合待补（M4 仅 Binance 落地），symbol_margins 恒空
+        let info = self.inner.lock().await.get_account_info().await?;
+        Ok(crate::ability::types::AccountView {
+            info,
+            symbol_margins: Vec::new(),
+        })
     }
 
     async fn set_margin_type(

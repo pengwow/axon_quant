@@ -391,7 +391,10 @@ impl AccountQuery for MockSession {
     }
 
     async fn account_view(&self) -> Result<AccountView, ExchangeError> {
-        Ok(self.inner.lock().unwrap().account.clone())
+        Ok(AccountView {
+            info: self.inner.lock().unwrap().account.clone(),
+            symbol_margins: Vec::new(),
+        })
     }
 
     async fn set_margin_type(

@@ -339,12 +339,33 @@ impl PyBinanceSession {
 
     /// 获取完整账户信息(余额 + 盈亏 + 保证金 + 持仓模式)。
     fn get_account_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let info = py.detach(|| {
+        let view = py.detach(|| {
             self.rt
                 .block_on(self.session.account().account_view())
                 .map_err(to_py_err)
         })?;
-        account_info_to_dict(py, &info)
+        account_info_to_dict(py, &view.info)
+    }
+
+    /// 账户富集视图(M4 三源合一)：全账户面 + 逐品种保证金占用明细。
+    fn get_account_view<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let view = py.detach(|| {
+            self.rt
+                .block_on(self.session.account().account_view())
+                .map_err(to_py_err)
+        })?;
+        let d = account_info_to_dict(py, &view.info)?;
+        let rows = PyList::empty(py);
+        for m in &view.symbol_margins {
+            let row = PyDict::new(py);
+            row.set_item("symbol", m.symbol.0.as_str())?;
+            row.set_item("notional", m.notional.to_string())?;
+            row.set_item("initial_margin", m.initial_margin.map(|v| v.to_string()))?;
+            row.set_item("margin_ratio", m.margin_ratio.map(|v| v.to_string()))?;
+            rows.append(row)?;
+        }
+        d.set_item("symbol_margins", rows)?;
+        Ok(d)
     }
 
     /// 获取未平仓合约数。

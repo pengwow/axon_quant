@@ -343,12 +343,12 @@ impl PyOkxSession {
     /// 获取完整账户信息(余额 + 盈亏 + 保证金 + 持仓模式)。
     fn get_account_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         // 同 get_balance：block_on REST 查询，detach 释放 GIL；dict 构造持 GIL
-        let info = py.detach(|| {
+        let view = py.detach(|| {
             self.rt
                 .block_on(self.session.account().account_view())
                 .map_err(to_py_err)
         })?;
-        account_info_to_dict(py, &info)
+        account_info_to_dict(py, &view.info)
     }
 
     /// 获取未平仓合约数。

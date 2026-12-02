@@ -425,10 +425,11 @@ pub enum MarginType {
 }
 
 /// 持仓模式(对冲 vs 单向)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PositionMode {
     /// 单向模式(一个 symbol 一个净持仓)
+    #[default]
     Net,
     /// 对冲模式(多空分别持仓)
     Hedge,
@@ -465,7 +466,7 @@ pub struct FundingRate {
 }
 
 /// 全账户信息(余额 + 盈亏 + 保证金)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AccountInfo {
     /// 总余额(含未实现盈亏)
     pub total_balance: Decimal,

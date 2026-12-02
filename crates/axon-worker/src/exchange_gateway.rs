@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 use axon_core::{Bar, Price, Quantity, Timestamp};
 use axon_exchange::ability::session::ExchangeSession;
-use axon_exchange::ability::types::{OrderRef, OrderSpec};
+use axon_exchange::ability::types::{AccountView, OrderRef, OrderSpec};
 use axon_exchange::error::ExchangeError;
 use axon_exchange::types::{
     AccountInfo, Kline, OrderId as ExchangeOrderId, OrderStatus as ExchangeOrderStatus,
@@ -295,6 +295,11 @@ impl ExchangeGateway {
 
     /// 账户信息快照（钱包口径现金对账用；`cash = total_balance - unrealized_pnl`）
     pub fn account_info(&self) -> Result<AccountInfo, String> {
+        Ok(self.account_view()?.info)
+    }
+
+    /// 账户富集快照（M4 三源合一：余额面 + 逐品种保证金占用明细）
+    pub fn account_view(&self) -> Result<AccountView, String> {
         let session = self.session.blocking_lock();
         self.runtime
             .block_on(session.account().account_view())

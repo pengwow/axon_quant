@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::ability::account::AccountQuery;
-use crate::ability::types::{AccountView, Result};
+use crate::ability::types::{AccountView, Result, SymbolMarginView};
 use crate::error::ExchangeError;
 use crate::session::binance::BinanceSession;
 use crate::types::{AccountBalance, ExchangeId, LeverageBracket, MarginType, Position};
@@ -34,8 +34,33 @@ impl AccountQuery for BinanceSession {
     }
 
     async fn account_view(&self) -> Result<AccountView> {
-        // M4 前等价会话 get_account_info 读面；capability 账户视图置位随之演进。
-        self.get_account_info().await
+        // 三源合一：余额面（/fapi/v2/account）+ 逐品种保证金占用（positionRisk）。
+        // WS 增量状态（Balance/Position 事件）归属 worker 侧缓存（live_driver
+        // AccountEventCache），本方法只出最新一次 REST 聚合快照，不把 WS 状态
+        // 塞进 exchange crate。
+        let info = self.get_account_info().await?;
+        // 现货域 get_positions 内部兜底返回空 vec，symbol_margins 随之为空
+        let positions = self.get_positions().await?;
+        let symbol_margins = positions
+            .into_iter()
+            .map(|p| {
+                // notional = |qty × mark_price|（quantity 已是绝对值，方向由 side 表达）；
+                // mark_price 缺失（旧版终端未回报）时按 0 兜底，字段本身不设 None，
+                // 与 positionRisk notional 的绝对值口径一致
+                let notional = p.quantity * p.mark_price.unwrap_or_default();
+                // positionRisk 不逐品种披露保证金占用比率，恒 None=未披露
+                SymbolMarginView {
+                    symbol: p.symbol,
+                    notional,
+                    initial_margin: p.initial_margin,
+                    margin_ratio: None,
+                }
+            })
+            .collect();
+        Ok(AccountView {
+            info,
+            symbol_margins,
+        })
     }
 
     async fn set_margin_type(&self, symbol: &str, margin_type: MarginType) -> Result<()> {

@@ -66,7 +66,7 @@ pub(crate) const STAGE1_CAPABILITIES: CapabilitySet = CapabilitySet {
     order_book: true,
     mark_price_stream: false,
     derivatives_data: true,
-    account_view: false,
+    account_view: true,
 };
 
 /// Binance 会话（USDⓈ-M 合约 / 现货由 config 路由决定）。
@@ -527,7 +527,7 @@ mod tests {
         assert!(caps.fetch_order);
         assert!(caps.order_book);
         assert!(!caps.mark_price_stream);
-        assert!(!caps.account_view);
+        assert!(caps.account_view);
         // exchange 在 ExchangeSession / AccountQuery 双 trait 同名，显式消歧。
         assert_eq!(
             <BinanceSession as ExchangeSession>::exchange(&session),
