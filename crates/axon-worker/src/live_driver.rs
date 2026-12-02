@@ -139,8 +139,8 @@ impl LiveDriver {
         if symbols.is_empty() {
             return Err("至少需要一个交易品种".to_string());
         }
-        // 行情订阅按 config.interval 参数化（粒度由装配期
-        // BinanceSession::with_kline_interval 钉进冻结层桥接），非法周期串会被
+        // 行情订阅按 config.interval 参数化（装配期经
+        // BinanceSession::set_kline_interval 归入会话），非法周期串会被
         // Binance 静默忽略（订阅成功、零推送），构造期拒绝
         if interval_to_nanos(&config.interval).is_none() {
             return Err(format!(
@@ -754,7 +754,6 @@ mod tests {
     };
     use axon_kernel::{BarClosedEvent, HostCtx, OrderIntent};
     use axon_oms::Side as OmsSide;
-    use chrono::{DateTime, Utc};
 
     use crate::test_support::{MockHandle, mock_session};
 
@@ -776,7 +775,7 @@ mod tests {
         }
     }
 
-    /// 收市 K 线消息（pump 契约：timestamp 为 bar 起始时间）
+    /// 收市 K 线消息（pump 契约：timestamp_ms 为 bar 起始时间）
     fn kline_closed(idx: i64) -> WsMessage {
         WsMessage::Kline(Kline {
             symbol: ExchangeSymbol(SYMBOL.into()),
@@ -786,14 +785,15 @@ mod tests {
             low: Decimal::from(99),
             close: Decimal::from(100),
             volume: Decimal::from(10),
-            timestamp: DateTime::from_timestamp_nanos(START + idx * ONE_MIN),
+            // 测试常量按纳秒书写（内核口径），wire 契约是毫秒，换算后直填
+            timestamp_ms: (START + idx * ONE_MIN) / 1_000_000,
             is_closed: true,
         })
     }
 
-    /// 第 idx 根 bar 的收市后时刻（回报时间戳用）
-    fn bar_close_ts(idx: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp_nanos(START + (idx + 1) * ONE_MIN + ONE_MIN / 2)
+    /// 第 idx 根 bar 的收市后时刻（毫秒，回报时间戳用）
+    fn bar_close_ms(idx: i64) -> i64 {
+        (START + (idx + 1) * ONE_MIN + ONE_MIN / 2) / 1_000_000
     }
 
     /// 推两拍：第一拍尾部 poll 才把 WS 消息拉进来，第二拍消化
@@ -843,7 +843,7 @@ mod tests {
             .last()
             .expect("已下单")
             .clone();
-        let timestamp = bar_close_ts(bar_idx);
+        let timestamp_ms = bar_close_ms(bar_idx);
         let (side, quantity) = match record.order.side {
             OmsSide::Buy => (ExchangeSide::Buy, record.order.quantity),
             OmsSide::Sell => (ExchangeSide::Sell, record.order.quantity),
@@ -861,7 +861,7 @@ mod tests {
             fee: Decimal::from(1),
             // WS 回报与 REST 流水用同一个 trade id：对账按 fill_id 对齐
             trade_id: Some(trade_id.into()),
-            timestamp,
+            timestamp_ms,
         }));
 
         // 同步 mock 的交易所真相（钱包口径只扣手续费）
@@ -881,7 +881,7 @@ mod tests {
             client_order_id: String::new(),
             position_side: None,
             order_type: None,
-            time_ms: timestamp.timestamp_millis(),
+            time_ms: timestamp_ms,
         });
 
         // 单向持仓：现有净额 + 本笔带符号数量，归零即清空

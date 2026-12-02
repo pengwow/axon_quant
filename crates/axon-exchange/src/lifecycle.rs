@@ -96,7 +96,7 @@ impl Default for OrderLifecycleManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ExchangeId, Side, Symbol, TimeInForce};
+    use crate::types::{Side, Symbol, TimeInForce};
     use rust_decimal::Decimal;
 
     fn make_order() -> Order {
@@ -108,7 +108,6 @@ mod tests {
             price: Some(Decimal::from(50000)),
             quantity: Decimal::new(1, 3),
             time_in_force: TimeInForce::Gtc,
-            exchange: ExchangeId::Binance,
             meta: HashMap::new(),
         }
     }

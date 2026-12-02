@@ -15,7 +15,7 @@
 //!
 //! 本模块没有 `fetch_positions` / `fetch_my_trades` / `fetch_open_orders` /
 //! 余额查询的实现，两侧快照都由调用方填入。真实接线（
-//! `axon_exchange::ExchangeAdapter` → 快照）留到 testnet 阶段，与
+//! `axon_exchange::ExchangeSession` → 快照）在 testnet 阶段接通，与
 //! [`crate::live_sink`] 的 gateway 桥接一起做。
 //!
 //! 崩溃恢复的用法：重放 journal 得到本地快照 → 拉交易所快照 → [`reconcile()`] →

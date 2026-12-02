@@ -77,9 +77,6 @@ mod tests {
                     circuit_breaker_reset: std::time::Duration::from_secs(1),
                 },
                 proxy: None,
-                position_endpoint: "/fapi/v2/positionRisk".into(),
-                fapi_base_url: None,
-                spot_base_url: None,
             };
             let session = provider_for(name)
                 .unwrap()

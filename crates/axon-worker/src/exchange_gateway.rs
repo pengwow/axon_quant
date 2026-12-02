@@ -9,18 +9,18 @@
 //! # 两条必须知道的约束
 //!
 //! 1. **只在同步上下文使用**：`place` / `cancel` / `poll_updates` 内部走
-//!    `block_on` + `blocking_lock`，在 async 任务里调用会 panic。构造函数同理，
-//!    必须在 runtime 之外调用（它会创建自己的 Runtime，并在此时取走 session 的
-//!    单消费者行情通道 —— Binance 桥接的 `take_market_rx` 内部用 `blocking_lock`，
-//!    放在 async 的 `connect` 里取会在 runtime 内 panic）。
+//!    `block_on` + 会话对象锁的 `blocking_lock`，在 async 任务里调用会 panic。
+//!    构造函数同理，必须在 runtime 之外调用（它会创建自己的 Runtime，并在此时
+//!    取走 session 的单消费者行情通道 —— 需先 `blocking_lock` 会话对象才能
+//!    调 `market_data().take_market_rx`，放在 async 任务里同样 panic）。
 //! 2. **累计量要转成增量**：交易所回报的是**累计**成交量，而
 //!    [`VenueUpdate::fill_quantity`] 要求**本次增量**。转换状态存在 `last_filled`
 //!    里，按 OMS 订单号累积；累计量没有增长的回报（重复投递、撤单回报）直接跳过。
 //!
 //! # 已知缺口（testnet 冒烟会暴露，接线前必须补）
 //!
-//! - 桥接期 session 的 `SubmitAck` 拿不到交易所侧 orderId（冻结层把响应里的
-//!   orderId 吞掉了），所以 [`GatewayAck::venue_order_id`] 填的是 client
+//! - 桥接期 session 的 `SubmitAck` 拿不到交易所侧 orderId（会话执行域的
+//!   send_order 只回 agent 自生成的 client order id），所以 [`GatewayAck::venue_order_id`] 填的是 client
 //!   order id；
 //! - 回报的手续费来自 Binance 合约回报的 `n` 字段（本笔增量），
 //!   [`VenueUpdate::fee`] 直接透传；现货 `executionReport` 因返佣币可能是 BNB，
@@ -34,8 +34,8 @@
 //! 包成了同步方法；REST 快照与 WS 回报流共享同一个 session
 //! （[`ExchangeGateway::shared`]），不会多建连接。
 //!
-//! Binance 合约的 user data stream（`ORDER_TRADE_UPDATE`）已由冻结层 adapter
-//! 桥接实现，回报与行情共用同一条通道，因此上面的「单消费者」约束仍然成立。
+//! Binance 合约的 user data stream（`ORDER_TRADE_UPDATE`）由 `BinanceSession`
+//! 的 user 域实现并桥接，回报与行情共用同一条通道，因此上面的「单消费者」约束仍然成立。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -76,7 +76,7 @@ impl ExchangeGateway {
     /// 创建网关
     ///
     /// 必须在 runtime 之外调用：内部会创建 Runtime，并取走 session 的
-    /// `take_market_rx`（单消费者通道，且 Binance 桥接实现里用 `blocking_lock`）。
+    /// `take_market_rx`（单消费者通道；取前须 `blocking_lock` 会话对象）。
     pub fn new(session: Box<dyn ExchangeSession>) -> Result<Self, String> {
         Self::shared(Arc::new(Mutex::new(session)))
     }
@@ -88,7 +88,7 @@ impl ExchangeGateway {
     /// 同样必须在 runtime 之外调用（`blocking_lock` + 创建 Runtime）。
     pub fn shared(session: Arc<Mutex<Box<dyn ExchangeSession>>>) -> Result<Self, String> {
         let runtime = Self::build_runtime()?;
-        // 同步上下文取通道：session 的 `take_market_rx` 桥接实现用 `blocking_lock`，
+        // 同步上下文取通道：取通道前要 `blocking_lock` 会话对象，
         // 在 async 任务里调用会 panic，所以只能在这里取一次。
         let updates = session
             .blocking_lock()
@@ -183,8 +183,8 @@ impl ExchangeGateway {
 
     /// 订阅行情（WS 建立后才有实际效果；ticker / 成交推送依赖它）
     ///
-    /// `interval` 是订阅粒度；Binance 桥接实现忽略该参数（粒度由装配期
-    /// `BinanceSession::with_kline_interval` 钉进冻结层），mock 同样忽略。
+    /// `interval` 是订阅粒度；Binance 会话装配期经 `set_kline_interval`
+    /// 归入会话（粒度由装配期参数化），mock 同样忽略。
     pub fn subscribe(&mut self, symbols: &[ExchangeSymbol], interval: &str) -> Result<(), String> {
         let session = self.session.blocking_lock();
         for symbol in symbols {
@@ -367,7 +367,11 @@ fn convert(
     } else {
         Decimal::ZERO
     };
-    let timestamp = Timestamp::from_datetime(&update.timestamp);
+    // types 中立化后 OrderUpdate 不再携带 DateTime<Utc>，直接毫秒→纳秒换算，
+    // 快路径免构造 DateTime
+    let timestamp = Timestamp {
+        nanos: update.timestamp_ms * 1_000_000,
+    };
     let trade_id = (fill_quantity > Decimal::ZERO).then(|| {
         // adapter 透出的原生成交号（如 Binance 合约 `binfut:{symbol}:{id}`）优先：
         // 与 REST userTrades 侧同源，成交对账两侧天然得到同一个键。回报不带
@@ -439,10 +443,13 @@ fn to_order_spec(order: &OmsOrder) -> Result<OrderSpec, String> {
     })
 }
 
-/// 契约 Kline → 内核 Bar（session 域返回 Decimal + UTC 时间，内核要 f64 + Bar）
+/// 契约 Kline → 内核 Bar（session 域返回 Decimal + 毫秒时间戳，内核要 f64 + Bar）
 fn kline_to_bar(kline: &Kline) -> Bar {
     Bar {
-        timestamp: Timestamp::from_datetime(&kline.timestamp),
+        // 契约时间戳已是 i64 毫秒，乘 1e6 提升为纳秒即可
+        timestamp: Timestamp {
+            nanos: kline.timestamp_ms * 1_000_000,
+        },
         open: Price::from_f64(kline.open.to_f64().unwrap_or_default()),
         high: Price::from_f64(kline.high.to_f64().unwrap_or_default()),
         low: Price::from_f64(kline.low.to_f64().unwrap_or_default()),
@@ -481,7 +488,6 @@ mod tests {
     use super::*;
     use crate::test_support::mock_session;
     use axon_exchange::types::{ExchangeId, Kline, OrderUpdate as ExchangeOrderUpdate};
-    use chrono::Utc;
 
     fn sample_kline() -> WsMessage {
         WsMessage::Kline(Kline {
@@ -492,7 +498,8 @@ mod tests {
             low: Decimal::from(99),
             close: Decimal::from(100),
             volume: Decimal::from(1),
-            timestamp: Utc::now(),
+            // 中立化契约：毫秒 i64 直填，不再构造 DateTime
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
             is_closed: true,
         })
     }
@@ -509,7 +516,7 @@ mod tests {
             avg_price: Some(Decimal::from(100)),
             fee: Decimal::ZERO,
             trade_id: Some(format!("binfut:BTCUSDT:{filled_qty}")),
-            timestamp: Utc::now(),
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
         })
     }
 
@@ -624,9 +631,9 @@ mod tests {
                 price: Decimal::from(100),
                 quantity: Decimal::from(-30),
                 fee: Decimal::ZERO,
-                timestamp: Utc::now(),
+                timestamp: chrono::Utc::now(),
             }],
-            created_at: Utc::now(),
+            created_at: chrono::Utc::now(),
             completed_at: None,
         };
         gateway.restore_last_filled(&[record]);

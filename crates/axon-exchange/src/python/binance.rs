@@ -9,16 +9,18 @@
 //!   `market_data()`、下单/撤单走 `execution()`、账户走 `account()`、
 //!   派生数据走 `derivatives()`；不再直连冻结层品牌 API。
 //! - **同步包装**：tokio current-thread Runtime + `py.detach`（同旧实现）。
-//! - **能力缺口过桥**：`get_income`（资金流水）/ `get_depth`（盘口缓存读）
-//!   在四域契约中尚无对应能力，M0 桥接期经 `BinanceSession` 过桥方法委托
-//!   冻结层实现（行为与 0.7 前旧 py 面 1:1）；能力置位（M2/M3）后归位。
+//! - **能力缺口会话内联**：`get_income`（资金流水）/ `get_depth`（盘口缓存读）
+//!   在四域契约中尚无对应能力，直接调 `BinanceSession` 的会话方法
+//!   `get_income` / `sync_read_depth`（行为与旧 py 面 1:1）；
+//!   M2/M3 能力置位后归位四域。
 //! - **输出面收窄**：`get_open_orders` / `fetch_order_history` 走四域
 //!   `OrderUpdate`（无 symbol/side/order_type/price 等订单行字段），py dict
 //!   只输出可得字段；依赖全行字段的调用方本期留在旧链路。
 //!
 //! 下单 dict 协议：`{symbol, side, type, quantity, tif, price?, client_order_id?, meta?}`
-//! → `OrderSpec` 同名字段搬运（`meta`/`exchange` 不入 spec：前者冻结层自管，
-//! 后者由会话身份决定；`reduce_only`/`post_only` 旧面本就不读，保持忽略）。
+//! → `OrderSpec` 同名字段搬运（`meta` 不入 spec 由会话自管；旧 py 面的
+//! `exchange` 参数已随中立化删除——会话身份即交易所；`reduce_only`/`post_only`
+//! 旧面本就不读，保持忽略）。
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -34,19 +36,17 @@ use uuid::Uuid;
 
 use axon_core::{dict_field, parse_py_enum};
 
+use super::config::PyExchangeConfig;
+use super::error::to_py_err;
+use super::ms_to_rfc3339;
 use crate::ability::ExchangeSession;
 use crate::ability::types::{ExchangeEvent, OrderRef, OrderSpec};
 use crate::session::binance::BinanceSession;
-// 过桥深度读：冻结层 get_depth 定义在 ExchangeAdapter trait 上，方法调用需 trait 在作用域
-use crate::traits::ExchangeAdapter;
 use crate::types::{
     AccountBalance, AccountInfo, Kline, MarginType as RustMarginType, OrderId as RustOrderId,
     OrderStatus as RustOrderStatus, OrderType as RustOrderType, OrderUpdate, Position,
     Side as RpcSide, Symbol as RustSymbol, Ticker, TimeInForce as RpcTif, UserTrade,
 };
-
-use super::config::PyExchangeConfig;
-use super::error::to_py_err;
 
 parse_py_enum!(parse_side, RpcSide, [Buy => "buy", Sell => "sell"]);
 parse_py_enum!(parse_tif, RpcTif, [Gtc => "GTC", Ioc => "IOC", Fok => "FOK"]);
@@ -237,14 +237,10 @@ impl PyBinanceSession {
         py: Python<'py>,
         symbol: &str,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
-        // 过桥读法与 0.7 前旧 py 面等价：冻结层 get_depth 内部是 tokio
-        // Mutex::blocking_lock，只能在 runtime 上下文之外调用（async ctx 内
-        // 直呼会 panic）。故 block_on 段只过桥锁取守卫，出 runtime 后同步读。
+        // 与 0.7 前旧 py 面等价：session 的 depth 缓存是 std Mutex，同步读
+        // 不能进 tokio runtime，py.detach 段直接读。
         let rust_symbol = RustSymbol::new(symbol);
-        let snap = py.detach(|| {
-            let adapter = self.rt.block_on(self.session.frozen_adapter());
-            adapter.get_depth(&rust_symbol)
-        });
+        let snap = py.detach(|| self.session.sync_read_depth(&rust_symbol));
         match snap {
             Some(s) => Ok(Some(depth_snapshot_to_dict(py, &s)?)),
             None => Ok(None),
@@ -535,13 +531,14 @@ impl PyBinanceSession {
         end_ms: Option<i64>,
         limit: Option<u32>,
     ) -> PyResult<Bound<'py, PyList>> {
-        // 过桥通道：经 session 过桥锁直通冻结层 REST 查询，行为与 0.7 前旧
-        // py 面 1:1；Task 0.9 拆桥后随能力域归位
+        // 拆桥归位：/fapi/v1/income 归位为 account 域能力，行为与 0.7 前旧 py 面 1:1
+        let sym = symbol.as_deref();
+        let itype = income_type.as_deref();
         let records = py.detach(|| {
             self.rt
-                .block_on(self.session.income_ledger(
-                    symbol.as_deref(),
-                    income_type.as_deref(),
+                .block_on(self.session.get_income(
+                    sym,
+                    itype,
                     start_ms,
                     end_ms,
                     limit.unwrap_or(1000),
@@ -750,7 +747,7 @@ fn order_status_str(s: &RustOrderStatus) -> String {
 fn kline_to_dict<'py>(py: Python<'py>, k: &Kline) -> PyResult<Bound<'py, PyDict>> {
     use rust_decimal::prelude::ToPrimitive;
     let d = PyDict::new(py);
-    d.set_item("timestamp", k.timestamp.timestamp_millis())?;
+    d.set_item("timestamp", k.timestamp_ms)?;
     d.set_item("open", k.open.to_f64().unwrap_or(0.0))?;
     d.set_item("high", k.high.to_f64().unwrap_or(0.0))?;
     d.set_item("low", k.low.to_f64().unwrap_or(0.0))?;
@@ -767,7 +764,7 @@ fn ticker_to_dict<'py>(py: Python<'py>, t: &Ticker) -> PyResult<Bound<'py, PyDic
     d.set_item("ask", t.ask.to_string())?;
     d.set_item("last", t.last.to_string())?;
     d.set_item("volume_24h", t.volume_24h.to_string())?;
-    d.set_item("timestamp", t.timestamp.to_rfc3339())?;
+    d.set_item("timestamp", ms_to_rfc3339(t.timestamp_ms))?;
     Ok(d)
 }
 
@@ -780,7 +777,7 @@ fn depth_snapshot_to_dict<'py>(
     d.set_item("symbol", s.symbol.to_string())?;
     d.set_item("bids", depth_levels_to_list(py, &s.bids)?)?;
     d.set_item("asks", depth_levels_to_list(py, &s.asks)?)?;
-    d.set_item("timestamp", s.timestamp.to_rfc3339())?;
+    d.set_item("timestamp", ms_to_rfc3339(s.timestamp_ms))?;
     Ok(d)
 }
 
@@ -857,7 +854,7 @@ fn order_update_to_dict<'py>(py: Python<'py>, u: &OrderUpdate) -> PyResult<Bound
     d.set_item("avg_price", u.avg_price.map(|v| v.to_string()))?;
     d.set_item("fee", u.fee.to_string())?;
     d.set_item("trade_id", &u.trade_id)?;
-    d.set_item("time_ms", u.timestamp.timestamp_millis())?;
+    d.set_item("time_ms", u.timestamp_ms)?;
     Ok(d)
 }
 
@@ -925,9 +922,6 @@ mod tests {
                     circuit_breaker_reset: Duration::from_secs(60),
                 },
                 proxy: None,
-                position_endpoint: "/fapi/v2/positionRisk".to_string(),
-                fapi_base_url: None,
-                spot_base_url: None,
             },
         }
     }

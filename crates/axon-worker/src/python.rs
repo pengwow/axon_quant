@@ -1549,13 +1549,12 @@ impl PyLiveDriver {
             pyo3::exceptions::PyRuntimeError::new_err(format!("创建 tokio runtime 失败: {e}"))
         })?;
         let session = runtime
-            .block_on(async {
-                let session = BinanceSession::new(config.inner).await?;
-                session.with_kline_interval(&interval).await
-            })
+            .block_on(async { BinanceSession::new(config.inner).await })
             .map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("构建 binance session 失败: {e}"))
             })?;
+        // 粒度是会话字段（订阅前必须设置）：与内核 config.interval 保持同一字符串
+        session.set_kline_interval(&interval);
         // LiveDriver::new 会校验 v1 边界（Spot / Cash / 空品种在此报错），不放行坏配置
         let mut live = LiveDriver::new(
             Arc::new(tokio::sync::Mutex::new(

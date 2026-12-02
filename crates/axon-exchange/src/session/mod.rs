@@ -1,8 +1,8 @@
 //! 会话装配层：品牌 Session + Provider 注册项 + 会话间共享的契约转换器。
 //!
-//! 新交易所接入规范：adapters/ 里写裸实现 → 本目录按交易所装配四域能力 trait →
+//! 新交易所接入规范：session/<交易所>/ 里写裸实现（四域能力直调会话）→
 //! ability/provider.rs 的 provider_for 补一行 match arm → PyO3 python/<名>.rs 出绑定。
-//! 全局禁止：在 adapters/ 与 session/<交易所>/ 之外出现品牌词私人类型（审计见 Task 0.8）。
+//! 全局禁止：在 session/<交易所>/ 之外出现品牌词私人类型（审计见 Task 0.8）。
 
 pub mod binance;
 pub mod okx;
@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use crate::ability::execution::SubmitAck;
 use crate::ability::types::{CancelReport, ClientOrderId, OrderRef, OrderSpec, Result};
 use crate::error::ExchangeError;
-use crate::types::{ExchangeId, Kline, Order, Symbol, TimeInForce};
+use crate::types::{Kline, Order, Symbol, TimeInForce};
 
 /// 能力集关闭时动作的统一拒答形态。
 ///
@@ -33,10 +33,10 @@ pub(crate) fn capability_closed(operation: &str) -> ExchangeError {
     }
 }
 
-/// 冻结层 fetch_ohlcv 返回内核 Bar（f64 刻度、无收盘标志）；Bars → 契约 Kline 的统一装配转换。
+/// 会话 fetch_ohlcv 返回内核 Bar（f64 刻度、无收盘标志）；Bars → 契约 Kline 的统一装配转换。
 ///
-/// REST K 线序列最后一根可能未收盘（交易所行为），冻结层面不携带该信息；桥接期统一按
-/// 已收盘标记（与现状一致：预热消费方本就不区分，收口在拆桥时处理）。价格/数量经
+/// REST K 线序列最后一根可能未收盘（交易所行为），会话层面不携带该信息；拆桥期统一按
+/// 已收盘标记（与现状一致：预热消费方本就不区分，收口在后续里程碑处理）。价格/数量经
 /// f64 → Decimal 就近转换，仅用于行情读面，不回写执行域。
 pub(crate) fn klines_from_bars(symbol: &Symbol, interval: &str, bars: Vec<Bar>) -> Vec<Kline> {
     bars.into_iter()
@@ -44,8 +44,7 @@ pub(crate) fn klines_from_bars(symbol: &Symbol, interval: &str, bars: Vec<Bar>) 
             symbol: symbol.clone(),
             interval: interval.to_string(),
             // 内核 Bar 时间为纳秒；K 线来源本身是毫秒精度，截到毫秒不丢信息
-            timestamp: chrono::DateTime::from_timestamp_millis(bar.timestamp.nanos / 1_000_000)
-                .unwrap_or_else(chrono::Utc::now),
+            timestamp_ms: bar.timestamp.nanos / 1_000_000,
             open: Decimal::from_f64(bar.open.as_f64()).unwrap_or_default(),
             high: Decimal::from_f64(bar.high.as_f64()).unwrap_or_default(),
             low: Decimal::from_f64(bar.low.as_f64()).unwrap_or_default(),
@@ -56,15 +55,15 @@ pub(crate) fn klines_from_bars(symbol: &Symbol, interval: &str, bars: Vec<Bar>) 
         .collect()
 }
 
-/// OrderSpec → 冻结层 Order：缺省字段补默认值（TIF 缺省 Gtc）。
+/// OrderSpec → 会话 Order：缺省字段补默认值（TIF 缺省 Gtc）。
 ///
-/// reduce_only / post_only 冻结层参数构造器均不透传（静默丢弃会改变成交语义，
-/// 各交易所同此约束——拆桥重写参数层前先显式拒绝）。meta 由冻结层自行存活
+/// reduce_only / post_only 各交易所参数构造器均不透传（静默丢弃会改变成交语义，
+/// 各交易所同此约束——重写参数层前先显式拒绝）。meta 由会话自行存活
 /// （client id 回填映射），桥接期不预置。
 ///
 /// ponytail: 该函数是对完全受限面的守门检查（hedge 标志）+ 默认值填充，不裁剪校验——
 /// 拆桥归位发货路径后由真实下单校验收编。
-pub(crate) fn order_from_spec(spec: OrderSpec, exchange: ExchangeId) -> Result<Order> {
+pub(crate) fn order_from_spec(spec: OrderSpec) -> Result<Order> {
     if spec.reduce_only || spec.post_only {
         return Err(ExchangeError::ApiError {
             code: -1,
@@ -79,18 +78,17 @@ pub(crate) fn order_from_spec(spec: OrderSpec, exchange: ExchangeId) -> Result<O
         price: spec.price,
         quantity: spec.quantity,
         time_in_force: spec.time_in_force.unwrap_or(TimeInForce::Gtc),
-        exchange,
         meta: HashMap::new(),
     })
 }
 
-/// 下单回执 → SubmitAck：冻结层 send_order 仅回传 client id（venue 号只进日志），
+/// 下单回执 → SubmitAck：会话 send_order 仅回传 client id（venue 号只进日志），
 /// 桥接期 venue_order_id 恒 None，落库口径与旧行为一致。
 pub(crate) fn submit_ack_from(client_order_id: ClientOrderId) -> SubmitAck {
     SubmitAck {
         client_order_id,
         venue_order_id: None,
-        timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        timestamp_ms: crate::types::now_ms(),
     }
 }
 
@@ -161,14 +159,13 @@ mod tests {
         assert!(klines.iter().all(|k| k.is_closed));
         assert_eq!(klines[0].open, Decimal::from(100));
         assert_eq!(klines[1].volume, Decimal::new(325, 2));
-        assert_eq!(klines[0].timestamp.timestamp_millis(), 1_700_000_000_000);
+        assert_eq!(klines[0].timestamp_ms, 1_700_000_000_000);
     }
 
     #[test]
-    fn order_spec_defaults_fill_tif_and_exchange() {
-        let order = order_from_spec(spec(), ExchangeId::Binance).unwrap();
+    fn order_spec_defaults_fill_tif() {
+        let order = order_from_spec(spec()).unwrap();
         assert_eq!(order.time_in_force, TimeInForce::Gtc);
-        assert_eq!(order.exchange, ExchangeId::Binance);
         assert_eq!(order.symbol, Symbol::new("BTC/USDT"));
         assert!(order.meta.is_empty());
         assert_eq!(order.price, spec().price);
@@ -178,10 +175,10 @@ mod tests {
     fn order_spec_hedge_flags_are_rejected_not_silently_dropped() {
         let mut s = spec();
         s.reduce_only = true;
-        assert!(order_from_spec(s, ExchangeId::Binance).is_err());
+        assert!(order_from_spec(s).is_err());
         let mut s = spec();
         s.post_only = true;
-        assert!(order_from_spec(s, ExchangeId::Binance).is_err());
+        assert!(order_from_spec(s).is_err());
     }
 
     #[test]

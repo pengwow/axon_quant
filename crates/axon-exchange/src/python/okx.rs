@@ -472,7 +472,7 @@ fn closing_gap_error(method: &str, capability: &str) -> PyErr {
 fn kline_to_dict<'py>(py: Python<'py>, k: &Kline) -> PyResult<Bound<'py, PyDict>> {
     use rust_decimal::prelude::ToPrimitive;
     let d = PyDict::new(py);
-    d.set_item("timestamp", k.timestamp.timestamp_millis())?;
+    d.set_item("timestamp", k.timestamp_ms)?;
     d.set_item("open", k.open.to_f64().unwrap_or(0.0))?;
     d.set_item("high", k.high.to_f64().unwrap_or(0.0))?;
     d.set_item("low", k.low.to_f64().unwrap_or(0.0))?;
@@ -595,7 +595,7 @@ fn ticker_to_dict<'py>(py: Python<'py>, t: &Ticker) -> PyResult<Bound<'py, PyDic
     d.set_item("ask", t.ask.to_string())?;
     d.set_item("last", t.last.to_string())?;
     d.set_item("volume_24h", t.volume_24h.to_string())?;
-    d.set_item("timestamp", t.timestamp.to_rfc3339())?;
+    d.set_item("timestamp", super::ms_to_rfc3339(t.timestamp_ms))?;
     Ok(d)
 }
 
@@ -701,9 +701,6 @@ mod tests {
                     circuit_breaker_reset: Duration::from_secs(60),
                 },
                 proxy: None,
-                position_endpoint: "/api/v5/account/positions".into(),
-                fapi_base_url: None,
-                spot_base_url: None,
             },
         }
     }

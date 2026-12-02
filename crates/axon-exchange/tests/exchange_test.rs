@@ -426,7 +426,6 @@ fn test_lifecycle_manager_register_order() {
         price: Some(rust_decimal::Decimal::from(50000)),
         quantity: rust_decimal::Decimal::from(1),
         time_in_force: axon_exchange::TimeInForce::Gtc,
-        exchange: axon_exchange::ExchangeId::Binance,
         meta: std::collections::HashMap::new(),
     };
     let id = manager.register_order(order);
@@ -446,7 +445,6 @@ fn test_lifecycle_manager_active_count() {
         price: Some(rust_decimal::Decimal::from(50000)),
         quantity: rust_decimal::Decimal::from(1),
         time_in_force: axon_exchange::TimeInForce::Gtc,
-        exchange: axon_exchange::ExchangeId::Binance,
         meta: std::collections::HashMap::new(),
     };
     manager.register_order(order);
@@ -536,7 +534,6 @@ fn test_order_creation() {
         price: Some(rust_decimal::Decimal::from(50000)),
         quantity: rust_decimal::Decimal::from(1),
         time_in_force: axon_exchange::TimeInForce::Gtc,
-        exchange: axon_exchange::ExchangeId::Binance,
         meta: std::collections::HashMap::new(),
     };
     assert_eq!(order.symbol.0, "BTCUSDT");
@@ -553,7 +550,6 @@ fn test_order_serialization() {
         price: None,
         quantity: rust_decimal::Decimal::from(10),
         time_in_force: axon_exchange::TimeInForce::Ioc,
-        exchange: axon_exchange::ExchangeId::Okx,
         meta: std::collections::HashMap::new(),
     };
     let json = serde_json::to_string(&order).unwrap();
@@ -576,7 +572,6 @@ fn test_order_with_meta() {
         price: Some(rust_decimal::Decimal::from(50000)),
         quantity: rust_decimal::Decimal::from(1),
         time_in_force: axon_exchange::TimeInForce::Gtc,
-        exchange: axon_exchange::ExchangeId::Binance,
         meta,
     };
     assert_eq!(order.meta.get("strategy"), Some(&"momentum".to_string()));

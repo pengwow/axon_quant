@@ -149,7 +149,9 @@ fn lifecycle_dict_to_order(dict: &Bound<'_, PyDict>) -> PyResult<RustOrder> {
     let tif_str: String = require_field(dict, "tif")?;
     let time_in_force = parse_tif(&tif_str)?;
     let exchange_str: String = require_field(dict, "exchange")?;
-    let exchange = parse_exchange_id(&exchange_str)?;
+    // dict 协议仍是跨所形态：exchange 字段必填且校验合法；Rust Order 已脱品牌字段
+    // （order 的 exchange 归属由创建的 session 决定），解析值不再入结构体
+    parse_exchange_id(&exchange_str)?;
 
     // price: 可选
     let price = if let Some(v) = dict.get_item("price")? {
@@ -197,7 +199,6 @@ fn lifecycle_dict_to_order(dict: &Bound<'_, PyDict>) -> PyResult<RustOrder> {
         price,
         quantity,
         time_in_force,
-        exchange,
         meta: std::collections::HashMap::new(),
     })
 }

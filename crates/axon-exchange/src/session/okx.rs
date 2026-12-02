@@ -1,7 +1,8 @@
-//! OKX 会话装配（过桥骨架）。
+//! OKX 会话装配（Task 0.9 后状态：traits 统一壳已拆，能力 trait 直调
+//! `adapters/okx.rs` 固有方法；`inner` 包装到第二批完整归位时消失）。
 //!
 //! M0 只落装配面：字段与 BinanceSession 同形（event 通道空转，用户事件流由
-//! 第二批补齐），域方法委托冻结层 OkxAdapter 既有实现；冻结层缺口
+//! 第二批补齐），域方法委托 OkxAdapter 既有实现；冻结期缺口
 //! （原生撤单 / my_trades / open_orders / order_history / 双余额池）返回现有
 //! 错误变体并待第二批接入。品牌词允许范围：本文件与 adapters/okx.rs。
 
@@ -20,7 +21,6 @@ use crate::error::ExchangeError;
 use crate::session::{
     cancel_report_from, capability_closed, klines_from_bars, order_from_spec, submit_ack_from,
 };
-use crate::traits::ExchangeAdapter;
 use crate::types::{
     ExchangeConfig, ExchangeId, Kline, OrderStatus, Symbol, Ticker, UserTrade, WsMessage,
 };
@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 /// OKX 会话（现货与合约共享 rest_base_url，由 config 决定域）。
 pub struct OkxSession {
     config: ExchangeConfig,
-    /// 过桥锁：Task 0.9 拆桥归位后消失。
+    /// 包装锁：第二批完整归位后消失（能力方法已改为直调固有实现）。
     inner: tokio::sync::Mutex<OkxAdapter>,
     event_tx: tokio::sync::mpsc::Sender<ExchangeEvent>,
     event_rx: tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<ExchangeEvent>>>,
@@ -149,7 +149,7 @@ impl MarketDataStream for OkxSession {
 impl Execution for OkxSession {
     async fn submit_order(&self, spec: OrderSpec) -> Result<SubmitAck> {
         // 转换器与 BinanceSession 共用（OrderSpec→Order 为中性形态）。
-        let order = order_from_spec(spec, ExchangeId::Okx)?;
+        let order = order_from_spec(spec)?;
         let client_order_id = self.inner.lock().await.send_order(order).await?;
         Ok(submit_ack_from(client_order_id))
     }
@@ -243,14 +243,20 @@ impl AccountQuery for OkxSession {
     async fn spot_balances(
         &self,
     ) -> Result<std::collections::HashMap<String, crate::types::AccountBalance>> {
-        // OKX 账户伞型不分现货/合约双池，虚位方法走冻结层默认实现的既有错误。
-        self.inner.lock().await.get_spot_balance().await
+        // OKX 账户伞型不分现货/合约双池：沿用原冻结 trait 默认实现的既有错误口径。
+        Err(ExchangeError::ApiError {
+            code: -1,
+            message: "get_spot_balance not implemented for this adapter".into(),
+        })
     }
 
     async fn futures_balances(
         &self,
     ) -> Result<std::collections::HashMap<String, crate::types::AccountBalance>> {
-        self.inner.lock().await.get_futures_balance().await
+        Err(ExchangeError::ApiError {
+            code: -1,
+            message: "get_futures_balance not implemented for this adapter".into(),
+        })
     }
 
     async fn positions(&self) -> Result<Vec<crate::types::Position>> {
@@ -355,9 +361,6 @@ mod tests {
                 circuit_breaker_reset: Duration::from_secs(1),
             },
             proxy: None,
-            position_endpoint: "/api/v5/account/positions".into(),
-            fapi_base_url: None,
-            spot_base_url: None,
         }
     }
 

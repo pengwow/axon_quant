@@ -77,16 +77,14 @@ impl MockHandle {
 
 /// Bar → 契约 Kline 的本地转换：与 axon-exchange/session 的 `klines_from_bars`
 /// 同语义（毫秒截断、统一按已收盘标记）。该转换器在 axon-exchange 内是
-/// pub(crate)，跨 crate 不可见，mock 需要一份同语义小镜像；拆桥重写 K 线
-/// 来源后随冻结层一起消失。
+/// pub(crate)，跨 crate 不可见，mock 需要一份同语义小镜像。
 fn klines_from_bars(symbol: &Symbol, interval: &str, bars: Vec<Bar>) -> Vec<Kline> {
     bars.into_iter()
         .map(|bar| Kline {
             symbol: symbol.clone(),
             interval: interval.to_string(),
             // 内核 Bar 时间为纳秒；K 线来源本身是毫秒精度，截到毫秒不丢信息
-            timestamp: chrono::DateTime::from_timestamp_millis(bar.timestamp.nanos / 1_000_000)
-                .unwrap_or_else(chrono::Utc::now),
+            timestamp_ms: bar.timestamp.nanos / 1_000_000,
             open: Decimal::from_f64(bar.open.as_f64()).unwrap_or_default(),
             high: Decimal::from_f64(bar.high.as_f64()).unwrap_or_default(),
             low: Decimal::from_f64(bar.low.as_f64()).unwrap_or_default(),
@@ -97,10 +95,10 @@ fn klines_from_bars(symbol: &Symbol, interval: &str, bars: Vec<Bar>) -> Vec<Klin
         .collect()
 }
 
-/// OrderSpec → 冻结层 Order 的本地转换：与 axon-exchange/session 的
-/// `order_from_spec` 同语义（hedge 标志显式拒绝防语义静默漂移、TIF 缺省 Gtc、
+/// OrderSpec → 契约 Order 的本地转换：与会话侧 `order_from_spec` 同语义
+///（hedge 标志显式拒绝防语义静默漂移、TIF 缺省 Gtc、
 /// meta 空——client id 回填映射由上报方自持）。
-fn order_from_spec(spec: OrderSpec, exchange: ExchangeId) -> Result<Order, ExchangeError> {
+fn order_from_spec(spec: OrderSpec) -> Result<Order, ExchangeError> {
     if spec.reduce_only || spec.post_only {
         return Err(ExchangeError::ApiError {
             code: -1,
@@ -115,7 +113,6 @@ fn order_from_spec(spec: OrderSpec, exchange: ExchangeId) -> Result<Order, Excha
         price: spec.price,
         quantity: spec.quantity,
         time_in_force: spec.time_in_force.unwrap_or(TimeInForce::Gtc),
-        exchange,
         meta: HashMap::new(),
     })
 }
@@ -246,7 +243,7 @@ impl MarketDataStream for MockSession {
 impl Execution for MockSession {
     async fn submit_order(&self, spec: OrderSpec) -> Result<SubmitAck, ExchangeError> {
         // 对齐旧 send_order：只记录不成交，回执透传 client id（venue 号恒 None）
-        let order = order_from_spec(spec, self.exchange)?;
+        let order = order_from_spec(spec)?;
         let client_order_id: ClientOrderId = order.client_order_id;
         self.inner.lock().unwrap().sent_orders.push(order);
         Ok(SubmitAck {

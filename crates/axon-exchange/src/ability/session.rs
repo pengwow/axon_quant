@@ -22,30 +22,13 @@ pub struct CapabilitySet {
     pub account_view: bool,
 }
 
-impl CapabilitySet {
-    /// Binance 第一阶段披露集（M1 置 user_events 之类按里程碑演进）
-    pub const fn binance_stage1() -> Self {
-        Self {
-            user_events: true,
-            amend: false,             // M2 置位
-            cancel_batch: false,      // M2 置位
-            cancel_all: false,        // M2 置位
-            fetch_order: false,       // M2 置位
-            order_book: false,        // M3 置位
-            mark_price_stream: false, // M5 置位
-            derivatives_data: true,
-            account_view: false, // M4 置位
-        }
-    }
-}
-
 /// 会话：一个交易所账户进程内全生命周期的门面。
 #[async_trait]
 pub trait ExchangeSession: Send + Sync {
     fn exchange(&self) -> ExchangeId;
     fn capabilities(&self) -> CapabilitySet;
     /// 统一事件流出队（账户/订单域 + 推流）。装配期调用一次；多次调用返回 None。
-    /// M0 的 BinanceSession 内部先偏向"sender 持有 + lifecycle 桥接"，M1 起全量填。
+    /// 会话实现内部先偏向"sender 持有 + lifecycle 桥接"，M1 起全量填。
     fn take_event_rx(&self) -> Option<Receiver<ExchangeEvent>>;
     /// 事件回流口（worker/lifecycle 把终态填入；非品牌实现不适用）
     fn event_sink(&self) -> Sender<ExchangeEvent>;

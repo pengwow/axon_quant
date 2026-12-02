@@ -1,15 +1,16 @@
 //! Live 执行出口：策略意图 → 同步网关 → 交易所回报
 //!
-//! `axon-kernel` 中 `ExecutionSink` 的方法是**同步**的，而 `axon_exchange::ExchangeAdapter` 是
+//! `axon-kernel` 中 `ExecutionSink` 的方法是**同步**的，而
+//! `axon_exchange` 的能力会话（`ExchangeSession` 域接口）是
 //! async 的。内核不允许反过来依赖 exchange / tokio，所以这里只定义一个**最小
-//! 同步网关** [`LiveOrderGateway`]：真实交易所接线（把 async adapter 桥成同步
-//! gateway、WS 回报转 [`VenueUpdate`]）留到有 testnet 时再做。
+//! 同步网关** [`LiveOrderGateway`]：真实交易所接线（把 async 会话桥成同步
+//! gateway、WS 回报转 [`VenueUpdate`]）由 [`crate::exchange_gateway`] 承担。
 //!
 //! # 当前只到 gateway 抽象 + mock 验证
 //!
 //! 本模块**没有**接真实交易所：
 //!
-//! - 没有 `ExchangeAdapter → LiveOrderGateway` 的桥接实现（async → sync 需要
+//! - 没有 `ExchangeSession → LiveOrderGateway` 的桥接实现（async → sync 需要
 //!   独立线程或 `block_on`，与内核主回路的时序还没定）；
 //! - 没有 WS `OrderUpdate` → [`VenueUpdate`] 的转换（`KernelPump` 目前把
 //!   `OrderUpdate` 原样转成系统事件）；

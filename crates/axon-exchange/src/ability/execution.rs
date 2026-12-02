@@ -1,5 +1,5 @@
 //! 执行域：订单生命周期动作。CRITICAL：所有动作必须先走本地 OrderLifecycleManager
-//! （沿用现状 binance.rs 内部路径），保证幂等与状态机一致。
+//! （沿用各品牌 session 的订单执行路径），保证幂等与状态机一致。
 
 use crate::ability::types::{
     AmendOrder, CancelReport, ClientOrderId, OrderRef, OrderSpec, Result, VenueOrderId,

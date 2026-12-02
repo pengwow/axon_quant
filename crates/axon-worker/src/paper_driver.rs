@@ -648,7 +648,8 @@ mod tests {
                 low: Decimal::from(100),
                 close: Decimal::from(100),
                 volume: Decimal::from(10),
-                timestamp: chrono::DateTime::from_timestamp_nanos(start_ns),
+                // 测试常量按纳秒书写（内核口径），wire 契约是毫秒，换算后直填
+                timestamp_ms: start_ns / 1_000_000,
                 is_closed: true,
             })
         }

@@ -11,7 +11,7 @@
 //!
 //! # 时间戳契约
 //!
-//! `WsMessage::Kline.timestamp` 必须是 **bar 的起始时间**（Binance `k.t`），
+//! `WsMessage::Kline.timestamp_ms` 必须是 **bar 的起始时间**（交易所 `k.t`），
 //! 不是消息接收时间：去重、缺口检测、收市时刻推导都以它为准。
 //!
 //! # 边界
@@ -112,9 +112,9 @@ impl KernelPump {
                 WsMessage::Kline(kline) => self.on_kline(&kline, &mut batch.skipped_duplicates),
                 WsMessage::Trade(trade) => vec![Event::MarketData(MarketDataEvent::new(
                     0,
-                    nanos(trade.timestamp),
+                    nanos(trade.timestamp_ms),
                     MarketDataPayload::Tick(Tick::new(
-                        nanos(trade.timestamp),
+                        nanos(trade.timestamp_ms),
                         Price::from_f64(trade.price.as_f64()),
                         Quantity::from_f64(trade.quantity.as_f64()),
                         match trade.side {
@@ -137,7 +137,7 @@ impl KernelPump {
                     });
                     vec![Event::System(SystemEvent::new(
                         0,
-                        nanos(update.timestamp),
+                        nanos(update.timestamp_ms),
                         SystemAction::Custom {
                             key: "exchange_order_update".to_string(),
                             value: value.to_string(),
@@ -329,7 +329,7 @@ impl KernelPump {
             return Vec::new();
         }
         let bar = Bar {
-            timestamp: nanos(kline.timestamp),
+            timestamp: nanos(kline.timestamp_ms),
             open: Price::from_f64(kline.open.as_f64()),
             high: Price::from_f64(kline.high.as_f64()),
             low: Price::from_f64(kline.low.as_f64()),
@@ -358,7 +358,7 @@ impl KernelPump {
             &kline.interval,
             bar,
             kline.is_closed,
-            nanos(kline.timestamp),
+            nanos(kline.timestamp_ms),
         );
         self.track_closed(&events);
         events
@@ -393,9 +393,9 @@ impl KernelPump {
             .collect();
         vec![Event::MarketData(MarketDataEvent::new(
             0,
-            nanos(depth.timestamp),
+            nanos(depth.timestamp_ms),
             MarketDataPayload::OrderBookSnapshot(OrderBookSnapshot {
-                timestamp: nanos(depth.timestamp),
+                timestamp: nanos(depth.timestamp_ms),
                 bids,
                 asks,
             }),
@@ -446,12 +446,12 @@ impl KernelPump {
     }
 }
 
-/// `chrono::DateTime<Utc>` → 纳秒 `Timestamp`
-fn nanos(ts: chrono::DateTime<chrono::Utc>) -> Timestamp {
-    Timestamp::from_nanos(
-        ts.timestamp_nanos_opt()
-            .unwrap_or_else(|| ts.timestamp_millis() * 1_000_000),
-    )
+/// 交易所毫秒时间戳 → 纳秒 `Timestamp`
+///
+/// exchange types 中立化后契约是 `i64` 毫秒：不再构造成 DateTime，直接按
+/// 1e6 提升为纳秒（毫秒精度即 wire 原始精度）。
+fn nanos(ts_ms: i64) -> Timestamp {
+    Timestamp::from_nanos(ts_ms * 1_000_000)
 }
 
 #[cfg(test)]
@@ -475,12 +475,6 @@ mod tests {
         })
     }
 
-    fn rfc3339(ms: i64) -> String {
-        chrono::DateTime::from_timestamp_millis(ms)
-            .expect("测试时间戳合法")
-            .to_rfc3339()
-    }
-
     /// 用交易所原始 JSON 形状构造消息（同时验证 serde 契约）
     fn kline(start_ms: i64, is_closed: bool) -> WsMessage {
         serde_json::from_value(serde_json::json!({
@@ -493,7 +487,7 @@ mod tests {
                 "low": "99.0",
                 "close": "100.5",
                 "volume": "10.0",
-                "timestamp": rfc3339(start_ms),
+                "timestamp_ms": start_ms,
                 "is_closed": is_closed,
             }
         }))
@@ -512,7 +506,7 @@ mod tests {
                 "low": low.to_string(),
                 "close": close.to_string(),
                 "volume": "10.0",
-                "timestamp": rfc3339(start_ms),
+                "timestamp_ms": start_ms,
                 "is_closed": true,
             }
         }))
@@ -763,7 +757,7 @@ mod tests {
                     "price": "100.0",
                     "quantity": "2.0",
                     "side": "buy",
-                    "timestamp": rfc3339(30_000),
+                    "timestamp_ms": 30_000,
                 }
             }))
             .expect("Trade 消息应能反序列化"),
@@ -776,7 +770,7 @@ mod tests {
                     "symbol": "BTCUSDT",
                     "bids": [["100.0", "1.0"]],
                     "asks": [["101.0", "2.0"]],
-                    "timestamp": rfc3339(31_000),
+                    "timestamp_ms": 31_000,
                 }
             }))
             .expect("Depth 消息应能反序列化"),

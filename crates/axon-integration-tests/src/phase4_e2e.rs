@@ -21,7 +21,6 @@ use axon_core::portfolio::{Currency, Portfolio};
 use axon_core::types::{Price, Quantity};
 
 use axon_exchange::lifecycle::OrderLifecycleManager;
-use axon_exchange::types::ExchangeId;
 use axon_monitor::MetricsRegistry;
 use axon_oms::{OrderManager, OrderStatus};
 use axon_risk::{DefaultRiskEngine, RiskConfig, RiskEngine, RiskResult};
@@ -94,7 +93,6 @@ pub fn run_full_trading_flow() {
         price: Some(rust_decimal::Decimal::from(50000)),
         quantity: rust_decimal::Decimal::new(1, 3),
         time_in_force: axon_exchange::types::TimeInForce::Gtc,
-        exchange: ExchangeId::Binance,
         meta: std::collections::HashMap::new(),
     };
     let _exchange_id = exchange_lifecycle.register_order(exchange_order);

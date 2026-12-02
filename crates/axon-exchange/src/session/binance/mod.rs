@@ -1,12 +1,41 @@
-//! Binance 会话装配（过桥形态）。
+//! Binance 会话装配（归位形态，Task 0.9 拆桥完成）。
 //!
-//! 结构性定格（参见 exchange-integration plan Task 0.3 修订框）：本会话持冻结层
-//! `BinanceAdapter`（adapters/binance.rs 零 diff），四域能力 trait 在 `domain/` 下
-//! 以一行委托落地；`inner` 过桥锁是会话唯一的额外锁，Task 0.9 拆桥归位后删除。
-//! 品牌词允许范围：本目录（session/binance/）与 adapters/binance.rs。
+//! 旧过桥形态（持 `BinanceAdapter` 的 `inner` 锁 + `frozen_adapter` /
+//! `income_ledger` 反向通道）已拆除：本模块现在是 Binance 会话的唯一实现点，
+//! 原 `adapters/binance.rs` 冻结壳按域拆入本目录（方法体逐行迁移）：
+//!
+//! - `rest.rs`        REST 请求 / HMAC 签名 / 时钟校准 / 限流归一（`WsSink`/`WsRead` 别名在此）
+//! - `config.rs`      `BinanceEndpoints`：品牌端点下沉（fapi/现货基址、user-stream WS 等）
+//! - `market.rs`      行情 WSS 监督（重连/退避/ping 保活）+ 解析器 + 订阅 / K 线拉取
+//! - `user.rs`        user data stream（listenKey 生命周期、ORDER_TRADE_UPDATE 解析）
+//! - `exec.rs`        下单 / 撤单 / 成交查询 / LOT_SIZE 量化
+//! - `account.rs`     资产 / 持仓 / 账户信息 / income 流水
+//! - `derivatives.rs` 杠杆 / 保证金模式 / 持仓模式 / 资金费 / OI / 多空比
+//! - `domain/`        四域能力 trait 的落地（`ability` 面直调会话方法）
+//!
+//! connect / disconnect / Drop 编排自冻结壳逐行迁移，仅含 Task 0.9 的中立化
+//! 机械适配：时间戳 ms 化、合约域判定改 `endpoints.futures_rest`，共享自由
+//! 函数（symbol 归一 / 成交号归一 / decimal 提取 / 合约域守卫）收录于本文件。
 
+pub(crate) mod account;
 pub(crate) mod config;
+pub(crate) mod derivatives;
 mod domain;
+pub(crate) mod exec;
+pub(crate) mod market;
+pub(crate) mod rest;
+pub(crate) mod user;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicI64;
+
+use futures_util::StreamExt;
+use parking_lot::Mutex as PkMutex;
+use rust_decimal::Decimal;
+use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::{Mutex, Notify, watch};
+use tokio::task::JoinHandle;
 
 use crate::ability::account::AccountQuery;
 use crate::ability::derivatives::DerivativesData;
@@ -14,97 +43,148 @@ use crate::ability::execution::Execution;
 use crate::ability::session::{CapabilitySet, ExchangeSession};
 use crate::ability::stream::MarketDataStream;
 use crate::ability::types::{ExchangeEvent, Result};
-use crate::adapters::binance::BinanceAdapter;
-use crate::traits::ExchangeAdapter;
-use crate::types::{ExchangeConfig, ExchangeId, IncomeRecord};
-use async_trait::async_trait;
-use tokio::sync::mpsc::{Receiver, Sender};
+use crate::error::ExchangeError;
+use crate::types::{DepthSnapshot, ExchangeConfig, ExchangeId, Symbol, Ticker, WsMessage};
+
+pub(crate) use config::BinanceEndpoints;
+
+/// Binance stage1 能力披露表（原 `CapabilitySet::binance_stage1` 迁入：品牌专属
+/// 披露值归位品牌模块，ability 面保持品牌中立）。
+pub(crate) const STAGE1_CAPABILITIES: CapabilitySet = CapabilitySet {
+    user_events: true,
+    amend: false,
+    cancel_batch: false,
+    cancel_all: false,
+    fetch_order: false,
+    order_book: false,
+    mark_price_stream: false,
+    derivatives_data: true,
+    account_view: false,
+};
 
 /// Binance 会话（USDⓈ-M 合约 / 现货由 config 路由决定）。
 pub struct BinanceSession {
     config: ExchangeConfig,
-    /// 过桥锁：Task 0.9 之前一切域操作经此委托冻结层；除本锁外会话不新增任何锁。
-    inner: tokio::sync::Mutex<BinanceAdapter>,
-    /// 统一事件流生产端（用户事件流桥接在 Task 0.5 接线，此前空转）。
+    /// 构造期推断的品牌端点集（fapi / 现货基址、user-stream WS、持仓路径）
+    endpoints: BinanceEndpoints,
+    client: reqwest::Client,
+    market_tx: Sender<WsMessage>,
+    /// 行情帧单次配发（std Mutex：take_market_rx 是 &self 同步方法，
+    /// tokio Mutex 的 blocking_lock 在 async ctx 内是 panic 陷阱）
+    market_rx: std::sync::Mutex<Option<Receiver<WsMessage>>>,
+    /// 深度 / ticker 同步读缓存（std Mutex，临界区内无 await）
+    depth_cache: Arc<std::sync::Mutex<HashMap<String, DepthSnapshot>>>,
+    ticker_cache: Arc<std::sync::Mutex<HashMap<String, Ticker>>>,
+    connected: Arc<Mutex<bool>>,
+    subscribed_symbols: Arc<Mutex<Vec<Symbol>>>,
+    order_symbols: Mutex<HashMap<String, String>>,
+    lot_steps: Mutex<HashMap<String, Decimal>>,
+    ws_writer: Arc<Mutex<Option<Arc<Mutex<rest::WsSink>>>>>,
+    disconnect_notify: Arc<Notify>,
+    shutdown: Arc<Notify>,
+    listen_key: Arc<PkMutex<Option<String>>>,
+    user_stream_handle: Mutex<Option<JoinHandle<()>>>,
+    user_stream_ready: watch::Sender<bool>,
+    user_stream_last_error: Arc<PkMutex<Option<String>>>,
+    market_stream_handle: Mutex<Option<JoinHandle<()>>>,
+    market_stream_ready: watch::Sender<bool>,
+    market_stream_last_error: Arc<PkMutex<Option<String>>>,
+    time_offset_ms: AtomicI64,
+    /// K 线订阅粒度：能力 trait 面在 &self 上设置（domain/market.rs 的
+    /// subscribe），监督任务重连重订阅要读到最新值，故走共享锁
+    kline_interval: Arc<std::sync::Mutex<String>>,
+    /// 统一事件流生产端（用户事件流桥接在 Task 0.5 接线，此前空转）
     event_tx: Sender<ExchangeEvent>,
-    /// take_event_rx 的单次配发（Mutex<Option<_>> 支撑 &self 签名）。
-    event_rx: tokio::sync::Mutex<Option<Receiver<ExchangeEvent>>>,
+    /// take_event_rx 的单次配发（Mutex<Option<_>> 支撑 &self 签名）
+    event_rx: Mutex<Option<Receiver<ExchangeEvent>>>,
 }
 
 impl BinanceSession {
     pub async fn new(config: ExchangeConfig) -> Result<Self> {
-        // 冻结层构造为同步、无网络副作用（http client + 内存映射）；事件通道容量
-        // 与 plan 骨架一致（256）。
+        // 事件通道容量与 plan 骨架一致（256）；行情通道沿用冻结壳的 4096。
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
-        let adapter = BinanceAdapter::new(config.clone());
+        let (market_tx, market_rx) = tokio::sync::mpsc::channel(4096);
+        let client = crate::build_http_client(&config);
+        // endpoints 须在 config 被 move 进结构体字面量之前构造（借用顺序）
+        let endpoints = BinanceEndpoints::from_config(&config);
         Ok(Self {
             config,
-            inner: tokio::sync::Mutex::new(adapter),
+            endpoints,
+            client,
+            market_tx,
+            market_rx: std::sync::Mutex::new(Some(market_rx)),
+            depth_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            ticker_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            connected: Arc::new(Mutex::new(false)),
+            subscribed_symbols: Arc::new(Mutex::new(Vec::new())),
+            order_symbols: Mutex::new(HashMap::new()),
+            lot_steps: Mutex::new(HashMap::new()),
+            ws_writer: Arc::new(Mutex::new(None)),
+            disconnect_notify: Arc::new(Notify::new()),
+            shutdown: Arc::new(Notify::new()),
+            listen_key: Arc::new(PkMutex::new(None)),
+            user_stream_handle: Mutex::new(None),
+            user_stream_ready: watch::Sender::new(false),
+            user_stream_last_error: Arc::new(PkMutex::new(None)),
+            market_stream_handle: Mutex::new(None),
+            market_stream_ready: watch::Sender::new(false),
+            market_stream_last_error: Arc::new(PkMutex::new(None)),
+            time_offset_ms: AtomicI64::new(0),
+            // live 链路须经 set_kline_interval 对齐 KernelConfig.interval，
+            // 否则 1h 策略会每分钟收到 1m bar（信号频率放大约 60 倍）
+            kline_interval: Arc::new(std::sync::Mutex::new("1m".to_string())),
             event_tx,
-            event_rx: tokio::sync::Mutex::new(Some(event_rx)),
+            event_rx: Mutex::new(Some(event_rx)),
         })
     }
 
-    /// python 装配期专用：把 K 线订阅粒度钉进冻结层 adapter（语义等同
-    /// `BinanceAdapter::with_kline_interval`）。
+    /// 会话级 K 线订阅粒度（冻结壳 builder `with_kline_interval` 的运行时形态）。
     ///
-    /// 消费式 builder 是 `mut self -> Self`，无法在 tokio Mutex 锁内对 `&mut`
-    /// 直接调用，故先换出 adapter 走原 builder 再换回：构造期一次性调用、
-    /// 无并发窗口，占位重建的活在函数栈内不会外泄。
-    pub async fn with_kline_interval(self, interval: &str) -> Result<Self> {
-        let mut guard = self.inner.lock().await;
-        let adapter = std::mem::replace(&mut *guard, BinanceAdapter::new(self.config.clone()));
-        *guard = adapter.with_kline_interval(interval);
-        drop(guard);
-        Ok(self)
+    /// 能力 trait 的 subscribe 是 &self 签名，无法再走消费式 builder，因此
+    /// 粒度改为会话字段：同样必须在订阅前设置。py 装配（axon-worker）与
+    /// E2E 冒烟在订阅前调用，故为公开方法。
+    pub fn set_kline_interval(&self, interval: &str) {
+        *self.kline_interval.lock().expect("kline interval poisoned") = interval.to_string();
     }
 
-    /// 过桥期旧 py 面专用：过桥锁守卫（语义等同直接操作 `BinanceAdapter`）。
-    ///
-    /// 这是旧 py 面（`PyBinanceAdapter` 同步方法）的过桥通道，行为与 0.7 前
-    /// 1:1；命名有意避开四域能力 trait 名，不属于 `ExchangeSession` 能力契约，
-    /// Task 0.9 拆桥归位时随桥删除。
-    ///
-    /// 暴露守卫而非逐方法包装的原因：冻结层 `get_depth` 内部是 tokio
-    /// `Mutex::blocking_lock`，在 async 上下文内直呼会 panic
-    /// （"Cannot block the current thread from within a runtime"，已被
-    /// `depth_sync_read_delegates_frozen_layer` 回归测试实证）。调用方须先经
-    /// 本方法（`block_on` 段内）取得守卫，**出 runtime 上下文后**再做同步缓存
-    /// 读 —— 调用位置与 0.7 前旧 py 面一致。禁用 `try_lock` 替代：并发争用下
-    /// try_lock 失败会把"有深度数据"误报成 `None`（调用方语义是"无数据"）。
-    pub async fn frozen_adapter(&self) -> tokio::sync::MutexGuard<'_, BinanceAdapter> {
-        self.inner.lock().await
+    /// 行情帧接收端单次配发（固有能力位：domain/market.rs 的
+    /// `MarketDataStream::take_market_rx` 直呼本方法——固有方法优先于
+    /// trait 方法解析，不构成递归）。
+    pub(crate) fn take_market_rx(&self) -> Option<Receiver<WsMessage>> {
+        self.market_rx.lock().expect("market rx poisoned").take()
     }
 
-    /// 过桥期旧 py 面专用：查询资金流水（语义等同 `BinanceAdapter::get_income`）。
+    /// 同步读最新深度缓存（py 面 get_depth 的会话内归位点：拆桥前经
+    /// frozen_adapter 委托冻结层，现直接读 std Mutex 缓存，无 panic 陷阱）
     ///
-    /// 同 `frozen_adapter`：旧 py 面（`PyBinanceAdapter::get_income`）的过桥通道，
-    /// 行为与 0.7 前 1:1；资金账本能力未纳入四域契约，命名避开能力 trait 名，
-    /// Task 0.9 拆桥归位时随桥删除。
-    pub async fn income_ledger(
-        &self,
-        symbol: Option<&str>,
-        income_type: Option<&str>,
-        start_ms: Option<i64>,
-        end_ms: Option<i64>,
-        limit: u32,
-    ) -> Result<Vec<IncomeRecord>> {
-        self.inner
+    /// 消费者只有 py 绑定（python/binance.rs），纯 Rust 构建下无调用方。
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
+    pub(crate) fn sync_read_depth(&self, symbol: &Symbol) -> Option<DepthSnapshot> {
+        self.depth_cache
             .lock()
-            .await
-            .get_income(symbol, income_type, start_ms, end_ms, limit)
-            .await
+            .expect("depth cache poisoned")
+            .get(&symbol.to_string())
+            .cloned()
+    }
+
+    /// 同步读最新 ticker 缓存（domain/market.rs 的 ticker_snapshot 位）
+    pub(crate) fn sync_read_ticker(&self, symbol: &Symbol) -> Option<Ticker> {
+        self.ticker_cache
+            .lock()
+            .expect("ticker cache poisoned")
+            .get(&symbol.to_string())
+            .cloned()
     }
 }
 
-#[async_trait]
+#[async_trait::async_trait]
 impl ExchangeSession for BinanceSession {
     fn exchange(&self) -> ExchangeId {
         self.config.exchange_id
     }
 
     fn capabilities(&self) -> CapabilitySet {
-        CapabilitySet::binance_stage1()
+        STAGE1_CAPABILITIES
     }
 
     fn take_event_rx(&self) -> Option<Receiver<ExchangeEvent>> {
@@ -118,12 +198,143 @@ impl ExchangeSession for BinanceSession {
     }
 
     async fn connect(&mut self) -> Result<()> {
-        // 过桥：连接编排完整沿用冻结层（行情 WSS 先就行绪等待，用户流随后）。
-        self.inner.lock().await.connect().await
+        // 验证 REST 连接：合约 ping 公开端点无需签名，现货 /api/v3/ping 同理
+        let is_futures = self.is_futures();
+        let url = format!("{}{}", self.trading_base_url(), ping_path(is_futures));
+        let resp = self.client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            return Err(ExchangeError::ConnectionFailed(
+                "Binance REST ping failed".into(),
+            ));
+        }
+
+        // 时间校准：签名时间戳带 offsets，降低本机时钟漂移导致的 -1021 拒单
+        self.calibrate_time_offset().await;
+
+        // 启动 WebSocket（重连逻辑在内部 tokio 任务中循环）
+        // 重入保护：重连场景先停掉上一轮行情监督任务，避免两个任务同抢一条流
+        //（与 start_user_stream 的防双任务模式一致）。
+        self.market_stream_ready.send_replace(false);
+        if let Some(handle) = self.market_stream_handle.lock().await.take() {
+            handle.abort();
+        }
+        // 先订阅再启动：watch 的当前值会被立刻读到，不会丢通知。
+        let mut market_ready = self.market_stream_ready.subscribe();
+        self.start_ws().await?;
+        *self.connected.lock().await = true;
+
+        // 行情流真正建立 connect 才算成功：监督任务连不上时必须 fail-fast，
+        // 否则交易循环拿不到任何 bar，worker 状态 running 却永不动单（假活）。
+        let market_established =
+            tokio::time::timeout(crate::adapters::MARKET_STREAM_READY_TIMEOUT, async {
+                market_ready.wait_for(|value| *value).await.map(|_| ())
+            })
+            .await;
+        let market_failure = match market_established {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(format!("market data stream 任务提前退出: {err}")),
+            Err(_) => {
+                // 超时原因从监督任务里带出来：黑洞场景只在监督任务里有线索
+                let detail = self
+                    .market_stream_last_error
+                    .lock()
+                    .clone()
+                    .map(|e| format!("（最后失败: {e}）"))
+                    .unwrap_or_default();
+                Some(format!(
+                    "market data stream {}s 内未建立{detail}",
+                    crate::adapters::MARKET_STREAM_READY_TIMEOUT.as_secs()
+                ))
+            }
+        };
+        if let Some(reason) = market_failure {
+            *self.connected.lock().await = false;
+            self.shutdown.notify_waiters();
+            if let Some(handle) = self.market_stream_handle.lock().await.take() {
+                handle.abort();
+            }
+            return Err(ExchangeError::ConnectionFailed(reason));
+        }
+
+        // 合约额外接 user data stream：ORDER_TRADE_UPDATE 是成交 / 撤单回报的唯一来源。
+        // 现货不接（见 start_user_stream 注释），行情路径保持不变。
+        if self.is_futures() {
+            // 先订阅再启动：watch 的当前值会被立刻读到，不会丢通知。
+            let mut ready = self.user_stream_ready.subscribe();
+            if let Err(err) = self.start_user_stream().await {
+                // user stream 起不来就等于拿不到成交回报，不能假装连接成功。
+                *self.connected.lock().await = false;
+                self.shutdown.notify_waiters();
+                return Err(err);
+            }
+            // 等回报流真正建立再返回：否则「已连接」之后头几秒的订单回报会静默丢失。
+            let established = tokio::time::timeout(user::USER_STREAM_READY_TIMEOUT, async {
+                ready.wait_for(|value| *value).await.map(|_| ())
+            })
+            .await;
+            let failure = match established {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) => Some(format!("user data stream 任务提前退出: {err}")),
+                Err(_) => {
+                    // 超时原因从监督任务里带出来：wss 握手 / listenKey 的真实失败
+                    // 只在监督任务里，错误信息不带原因时排查全靠猜。
+                    let detail = self
+                        .user_stream_last_error
+                        .lock()
+                        .clone()
+                        .map(|e| format!("（最后失败: {e}）"))
+                        .unwrap_or_default();
+                    Some(format!(
+                        "user data stream {}s 内未建立{detail}",
+                        user::USER_STREAM_READY_TIMEOUT.as_secs()
+                    ))
+                }
+            };
+            if let Some(reason) = failure {
+                *self.connected.lock().await = false;
+                self.shutdown.notify_waiters();
+                // 行情监督任务一并停掉：connect 失败后 Python 侧会重试 connect，
+                // 重入保护虽然会 abort 旧任务，但失败间隔期内不应留孤儿任务重连
+                if let Some(handle) = self.market_stream_handle.lock().await.take() {
+                    handle.abort();
+                }
+                if let Some(handle) = self.user_stream_handle.lock().await.take() {
+                    handle.abort();
+                }
+                return Err(ExchangeError::ConnectionFailed(reason));
+            }
+        }
+
+        // 等待连接建立
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        tracing::info!("Binance adapter connected");
+        Ok(())
     }
 
     async fn disconnect(&mut self) -> Result<()> {
-        self.inner.lock().await.disconnect().await
+        *self.connected.lock().await = false;
+        // 通知重连监督任务退出
+        self.shutdown.notify_waiters();
+        // 停掉行情监督任务（shutdown 只在退避等待时被监听，abort 是确定性收尾）
+        self.market_stream_ready.send_replace(false);
+        if let Some(handle) = self.market_stream_handle.lock().await.take() {
+            handle.abort();
+        }
+        // 停掉 user data stream 监督任务，避免它在 DELETE 之后又续期旧 key
+        self.user_stream_ready.send_replace(false);
+        if let Some(handle) = self.user_stream_handle.lock().await.take() {
+            handle.abort();
+        }
+        // 释放 listenKey：服务端在停止续期后仍会保留它一段时间，主动 DELETE 才是干净收尾。
+        // listenKey 只走内存，任何分支都不打印它的值。
+        if self.listen_key.lock().take().is_some() {
+            let _ =
+                user::delete_listen_key(&self.config, &self.client, &self.endpoints.fapi_base_url)
+                    .await;
+        }
+        tracing::info!("Binance adapter disconnected");
+        Ok(())
     }
 
     fn market_data(&self) -> &dyn MarketDataStream {
@@ -143,6 +354,30 @@ impl ExchangeSession for BinanceSession {
     }
 }
 
+impl Drop for BinanceSession {
+    fn drop(&mut self) {
+        // Drop 是同步的，无法 await：有 tokio 运行时上下文时 fire-and-forget 释放
+        // listenKey；没有运行时（纯结构体析构）就跳过 —— 服务端 60 分钟无续期会
+        // 让 key 自然失效。listenKey 的值绝不进日志。
+        if self.listen_key.lock().take().is_none() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let client = self.client.clone();
+        let url = format!("{}/fapi/v1/listenKey", self.endpoints.fapi_base_url);
+        let api_key = self.config.api_key.clone();
+        handle.spawn(async move {
+            let _ = client
+                .delete(&url)
+                .header("X-MBX-APIKEY", api_key.as_str())
+                .send()
+                .await;
+        });
+    }
+}
+
 /// Provider 注册项：ability::provider 的 "binance" match arm 指向此处。
 pub struct BinanceProvider;
 
@@ -154,6 +389,74 @@ impl crate::ability::provider::AdapterProvider for BinanceProvider {
 
     async fn create_session(&self, config: ExchangeConfig) -> Result<Box<dyn ExchangeSession>> {
         Ok(Box::new(BinanceSession::new(config).await?))
+    }
+}
+
+/// 建立 WS 连接并 split 成读写两端（market.rs / user.rs 共用入口）
+pub(crate) async fn open_ws(
+    url: &str,
+    proxy_url: Option<&str>,
+) -> Result<(rest::WsSink, rest::WsRead)> {
+    let (ws_stream, _) = crate::adapters::connect_wss(url, proxy_url)
+        .await
+        .map_err(|e| ExchangeError::WebSocket(e.to_string()))?;
+    Ok(ws_stream.split())
+}
+
+/// Binance REST symbol 归一：`BTC/USDT`、`ETH-USDT`、`btcusdt` → `BTCUSDT`
+///
+/// REST 参数、缓存 key、回查过滤统一走这里；两边口径不一致会造成订单状态
+/// 静默 miss（冻结壳 12.3 崩溃演练根因）。
+pub(crate) fn binance_rest_symbol(symbol: &Symbol) -> String {
+    let upper = symbol.to_string().to_uppercase();
+    upper.replace(['/', '-'], "")
+}
+
+/// Binance WS stream 名：连写小写（`btcusdt`）
+///
+/// stream 名只认小写连写；带分隔符的订阅会被**静默忽略**（SUBSCRIBE 仍返回
+/// `{"result":null}`，行情零推送且无任何报错）——12.3 崩溃演练 predict 0 次根因。
+pub(crate) fn binance_stream_symbol(symbol: &Symbol) -> String {
+    binance_rest_symbol(symbol).to_lowercase()
+}
+
+/// Binance 合约成交归一编号：`binfut:{symbol}:{成交号}`
+///
+/// user data stream 的 `o.t` 与 REST userTrades 的 `id` 是同一个撮合成交号，
+/// 两侧必须产出完全相同的字符串，成交对账才能做集合差集——因此 WS 解析与
+/// REST 解析共用本函数，格式只此一处。
+pub(crate) fn normalized_futures_trade_id(symbol: &str, trade_id: i64) -> String {
+    format!("binfut:{symbol}:{trade_id}")
+}
+
+/// 从 JSON 字段提取 Decimal（字符串数字；缺失 / 解析失败落 0，由上游语义兜底）
+pub(crate) fn decimal_field(value: &serde_json::Value, key: &str) -> Decimal {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_default()
+}
+
+/// 合约域守卫：非合约配置调用合约专属端点时报明确错误，而不是发出请求被
+/// 交易所拒绝（现货 /api/v3 无对应路径）。
+pub(crate) fn require_futures(is_futures: bool, endpoint: &str) -> Result<()> {
+    if is_futures {
+        Ok(())
+    } else {
+        Err(ExchangeError::ApiError {
+            code: -1,
+            message: format!("{endpoint} only supported for USDⓈ-M futures adapter"),
+        })
+    }
+}
+
+/// REST ping 路径：合约 `/fapi/v1/ping`，现货 `/api/v3/ping`
+fn ping_path(is_futures: bool) -> &'static str {
+    if is_futures {
+        "/fapi/v1/ping"
+    } else {
+        "/api/v3/ping"
     }
 }
 
@@ -187,9 +490,6 @@ mod tests {
                 circuit_breaker_reset: Duration::from_secs(1),
             },
             proxy: None,
-            position_endpoint: "/fapi/v2/positionRisk".into(),
-            fapi_base_url: None,
-            spot_base_url: None,
         }
     }
 
@@ -197,7 +497,7 @@ mod tests {
     async fn capabilities_disclose_stage1_contract() {
         let session = BinanceSession::new(base_config()).await.unwrap();
         let caps = session.capabilities();
-        assert_eq!(caps, CapabilitySet::binance_stage1());
+        assert_eq!(caps, STAGE1_CAPABILITIES);
         // stage1 披露：用户事件 + 推导数据
         assert!(caps.user_events);
         assert!(caps.derivatives_data);
@@ -234,22 +534,55 @@ mod tests {
         );
     }
 
-    /// 过桥委托回归：复刻 py 面真实调用链 —— current-thread runtime 只包住
-    /// 取守卫段（`block_on(frozen_adapter())`），冻结层 `get_depth` 的同步缓存
-    /// 读在 runtime 上下文**之外**执行（其内部 tokio `Mutex::blocking_lock`
-    /// 在 async ctx 内直呼会 panic，见 `frozen_adapter` 文档注释）。
-    /// 未连接时空缓存返回 None 即委托通路正常。
+    /// 会话直读缓存回归（拆桥后 get_depth 不再经冻结层委托）：未连接时空缓存
+    /// 返回 None 即同步读通路正常。
     #[test]
-    fn depth_sync_read_delegates_frozen_layer() {
+    fn depth_sync_read_on_fresh_session_is_none() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let session = rt.block_on(async { BinanceSession::new(base_config()).await.unwrap() });
-        let snap = {
-            let adapter = rt.block_on(session.frozen_adapter());
-            adapter.get_depth(&crate::types::Symbol("BTCUSDT".to_string()))
-        };
+        let snap = session.sync_read_depth(&Symbol::new("BTCUSDT"));
         assert!(snap.is_none());
+    }
+
+    /// K 线粒度覆写：set 后监督任务要读到最新值（live 链路对齐 KernelConfig.interval）
+    #[tokio::test]
+    async fn kline_interval_override_is_visible_on_session() {
+        let session = BinanceSession::new(base_config()).await.unwrap();
+        session.set_kline_interval("1h");
+        assert_eq!(
+            session
+                .kline_interval
+                .lock()
+                .expect("kline interval poisoned")
+                .as_str(),
+            "1h"
+        );
+    }
+
+    #[test]
+    fn rest_symbol_normalization() {
+        assert_eq!(binance_rest_symbol(&Symbol::new("BTC/USDT")), "BTCUSDT");
+        assert_eq!(binance_rest_symbol(&Symbol::new("ETH-USDT")), "ETHUSDT");
+        assert_eq!(binance_rest_symbol(&Symbol::new("btcusdt")), "BTCUSDT");
+        assert_eq!(binance_stream_symbol(&Symbol::new("BTC/USDT")), "btcusdt");
+    }
+
+    #[test]
+    fn futures_trade_id_format_is_shared() {
+        // WS / REST 两侧共用同一格式，对账集合差集才成立
+        assert_eq!(
+            normalized_futures_trade_id("BTCUSDT", 123),
+            "binfut:BTCUSDT:123"
+        );
+    }
+
+    #[test]
+    fn require_futures_guards_spot_configs() {
+        assert!(require_futures(true, "get_open_orders").is_ok());
+        let err = require_futures(false, "get_open_orders").err().unwrap();
+        assert!(matches!(err, ExchangeError::ApiError { code: -1, .. }));
     }
 }

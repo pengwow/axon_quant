@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::stream::SplitStream;
@@ -21,11 +20,10 @@ use axon_core::{Bar, Price, Quantity, Timestamp};
 
 use crate::error::ExchangeError;
 use crate::sign;
-use crate::traits::ExchangeAdapter;
 use crate::types::{
-    AccountBalance, AccountInfo, DepthSnapshot, ExchangeConfig, ExchangeId, FundingRate,
-    LeverageBracket, LongShortRatio, MarginType, OpenInterest, Order, OrderId, OrderStatus,
-    Position, PositionMode, ReconnectConfig, Symbol, Ticker, WsMessage,
+    AccountBalance, AccountInfo, DepthSnapshot, ExchangeConfig, FundingRate, LeverageBracket,
+    LongShortRatio, MarginType, OpenInterest, Order, OrderId, OrderStatus, Position, PositionMode,
+    ReconnectConfig, Symbol, Ticker, WsMessage,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -377,7 +375,7 @@ impl OkxAdapter {
     }
 
     // === 杠杆/合约 helper(Stage 4' D) ===
-    // 这些是私有方法,不属于 ExchangeAdapter trait,放独立 impl 块
+    // 这些是私有方法，不属于四域能力 trait，放独立 impl 块
 
     /// OKX 签名 POST/GET 私有端点,返回 JSON
     pub async fn send_okx_signed(
@@ -520,7 +518,7 @@ fn parse_ws_message(text: &str) -> Result<WsMessage, serde_json::Error> {
                         .unwrap_or("0")
                         .parse()
                         .unwrap_or_default(),
-                    timestamp: chrono::Utc::now(),
+                    timestamp_ms: crate::types::now_ms(),
                 }))
             } else {
                 Ok(WsMessage::Ping)
@@ -538,7 +536,7 @@ fn parse_ws_message(text: &str) -> Result<WsMessage, serde_json::Error> {
                     symbol: Symbol::new(inst_id),
                     bids,
                     asks,
-                    timestamp: chrono::Utc::now(),
+                    timestamp_ms: crate::types::now_ms(),
                 }))
             } else {
                 Ok(WsMessage::Ping)
@@ -570,7 +568,7 @@ fn parse_ws_message(text: &str) -> Result<WsMessage, serde_json::Error> {
                     } else {
                         crate::types::Side::Buy
                     },
-                    timestamp: chrono::Utc::now(),
+                    timestamp_ms: crate::types::now_ms(),
                 }))
             } else {
                 Ok(WsMessage::Ping)
@@ -630,7 +628,7 @@ fn parse_ws_message(text: &str) -> Result<WsMessage, serde_json::Error> {
                     fee: Decimal::ZERO,
                     // OKX 回报的 trade id 归一格式未定义，留 None 走 gateway 合成路径
                     trade_id: None,
-                    timestamp: chrono::Utc::now(),
+                    timestamp_ms: crate::types::now_ms(),
                 }))
             } else {
                 Ok(WsMessage::Ping)
@@ -694,13 +692,12 @@ fn order_to_okx_json(order: &Order) -> String {
     serde_json::to_string(&map).unwrap_or_default()
 }
 
-#[async_trait]
-impl ExchangeAdapter for OkxAdapter {
-    fn exchange_id(&self) -> ExchangeId {
-        ExchangeId::Okx
-    }
-
-    async fn connect(&mut self) -> Result<(), ExchangeError> {
+// Task 0.9 拆桥：原 `impl ExchangeAdapter for OkxAdapter` 固有化——OKX 会话与
+// Binance 同构（session/okx.rs 的能力 trait 落地直调本模块），品牌壳不再经统一 trait。
+// 固有化后无主的方法一并删除：exchange_id 的分派职责已由 ExchangeSession::exchange
+// 走 config.exchange_id；get_depth 在能力面无 depth 快照位且 OKX 无 py 消费方。
+impl OkxAdapter {
+    pub(crate) async fn connect(&mut self) -> Result<(), ExchangeError> {
         // 验证 REST 连接
         let url = format!("{}/api/v5/public/time", self.config.rest_base_url);
         let resp = self.client.get(&url).send().await?;
@@ -756,7 +753,7 @@ impl ExchangeAdapter for OkxAdapter {
         Ok(())
     }
 
-    async fn disconnect(&mut self) -> Result<(), ExchangeError> {
+    pub(crate) async fn disconnect(&mut self) -> Result<(), ExchangeError> {
         *self.connected.lock().await = false;
         // 停掉行情监督任务：abort 是确定性收尾
         self.market_stream_ready.send_replace(false);
@@ -767,7 +764,7 @@ impl ExchangeAdapter for OkxAdapter {
         Ok(())
     }
 
-    async fn subscribe(&mut self, symbols: &[Symbol]) -> Result<(), ExchangeError> {
+    pub(crate) async fn subscribe(&mut self, symbols: &[Symbol]) -> Result<(), ExchangeError> {
         // 去重写入已订阅列表
         {
             let mut sub = self.subscribed_symbols.lock().await;
@@ -794,7 +791,7 @@ impl ExchangeAdapter for OkxAdapter {
         Ok(())
     }
 
-    async fn send_order(&mut self, order: Order) -> Result<OrderId, ExchangeError> {
+    pub(crate) async fn send_order(&mut self, order: Order) -> Result<OrderId, ExchangeError> {
         if !*self.connected.lock().await {
             return Err(ExchangeError::ConnectionFailed("not connected".into()));
         }
@@ -825,7 +822,7 @@ impl ExchangeAdapter for OkxAdapter {
         Ok(order.client_order_id)
     }
 
-    async fn cancel_order(&mut self, order_id: OrderId) -> Result<(), ExchangeError> {
+    pub(crate) async fn cancel_order(&mut self, order_id: OrderId) -> Result<(), ExchangeError> {
         if !*self.connected.lock().await {
             return Err(ExchangeError::ConnectionFailed("not connected".into()));
         }
@@ -863,7 +860,9 @@ impl ExchangeAdapter for OkxAdapter {
         Ok(())
     }
 
-    async fn get_balance(&self) -> Result<HashMap<String, AccountBalance>, ExchangeError> {
+    pub(crate) async fn get_balance(
+        &self,
+    ) -> Result<HashMap<String, AccountBalance>, ExchangeError> {
         let resp = self.rest_get("/api/v5/account/balance").await?;
 
         let details = resp["data"]
@@ -893,14 +892,10 @@ impl ExchangeAdapter for OkxAdapter {
         Ok(balances)
     }
 
-    async fn get_positions(&self) -> Result<Vec<Position>, ExchangeError> {
-        // 端点未配置时回退空（OKX 默认 /api/v5/account/positions，但允许覆盖）
-        let endpoint = if self.config.position_endpoint.is_empty() {
-            "/api/v5/account/positions".to_string()
-        } else {
-            self.config.position_endpoint.clone()
-        };
-        let resp = self.rest_get(&endpoint).await?;
+    pub(crate) async fn get_positions(&self) -> Result<Vec<Position>, ExchangeError> {
+        // OKX 标准持仓端点（此前允许 config 覆盖的 position_endpoint 字段已随
+        // 品牌字段下沉移除，Task 0.9 起端点归会话所有）
+        let resp = self.rest_get("/api/v5/account/positions").await?;
         // OKX 标准响应：`{ "code": "0", "data": [...] }`
         let arr: Vec<serde_json::Value> = resp
             .get("data")
@@ -910,21 +905,14 @@ impl ExchangeAdapter for OkxAdapter {
         Ok(crate::adapters::parse_positions_from_json(&arr))
     }
 
-    fn get_depth(&self, symbol: &Symbol) -> Option<DepthSnapshot> {
-        self.depth_cache
-            .blocking_lock()
-            .get(&symbol.to_string())
-            .cloned()
-    }
-
-    fn get_ticker(&self, symbol: &Symbol) -> Option<Ticker> {
+    pub(crate) fn get_ticker(&self, symbol: &Symbol) -> Option<Ticker> {
         self.ticker_cache
             .blocking_lock()
             .get(&symbol.to_string())
             .cloned()
     }
 
-    fn market_data_rx(&self) -> mpsc::Receiver<WsMessage> {
+    pub(crate) fn market_data_rx(&self) -> mpsc::Receiver<WsMessage> {
         self.market_rx
             .blocking_lock()
             .take()
@@ -932,7 +920,11 @@ impl ExchangeAdapter for OkxAdapter {
     }
 
     // === 杠杆/合约实现(Stage 4' D) ===
-    async fn set_leverage(&self, symbol: &str, leverage: u8) -> Result<(), ExchangeError> {
+    pub(crate) async fn set_leverage(
+        &self,
+        symbol: &str,
+        leverage: u8,
+    ) -> Result<(), ExchangeError> {
         if !(1..=125).contains(&leverage) {
             return Err(ExchangeError::OrderRejected {
                 reason: format!("leverage {leverage} out of range 1..=125"),
@@ -945,7 +937,7 @@ impl ExchangeAdapter for OkxAdapter {
         Ok(())
     }
 
-    async fn set_margin_type(
+    pub(crate) async fn set_margin_type(
         &self,
         symbol: &str,
         margin_type: MarginType,
@@ -960,7 +952,7 @@ impl ExchangeAdapter for OkxAdapter {
         Ok(())
     }
 
-    async fn get_leverage_brackets(
+    pub(crate) async fn get_leverage_brackets(
         &self,
         symbol: &str,
     ) -> Result<Vec<LeverageBracket>, ExchangeError> {
@@ -1002,7 +994,7 @@ impl ExchangeAdapter for OkxAdapter {
         Ok(out)
     }
 
-    async fn set_position_mode(&self, hedge_mode: bool) -> Result<(), ExchangeError> {
+    pub(crate) async fn set_position_mode(&self, hedge_mode: bool) -> Result<(), ExchangeError> {
         let pos_mode = if hedge_mode {
             "long_short_mode"
         } else {
@@ -1014,7 +1006,10 @@ impl ExchangeAdapter for OkxAdapter {
         Ok(())
     }
 
-    async fn get_funding_rate(&self, symbol: &str) -> Result<FundingRate, ExchangeError> {
+    pub(crate) async fn get_funding_rate(
+        &self,
+        symbol: &str,
+    ) -> Result<FundingRate, ExchangeError> {
         let path = format!("/api/v5/public/funding-rate?instId={symbol}");
         let json = self.send_okx_public(&path).await?;
         let entry = json
@@ -1043,7 +1038,7 @@ impl ExchangeAdapter for OkxAdapter {
         })
     }
 
-    async fn get_account_info(&self) -> Result<AccountInfo, ExchangeError> {
+    pub(crate) async fn get_account_info(&self) -> Result<AccountInfo, ExchangeError> {
         // 1) 私有 balance 端点
         let balance_json = self
             .send_okx_signed("GET", "/api/v5/account/balance", None)
@@ -1093,7 +1088,10 @@ impl ExchangeAdapter for OkxAdapter {
         })
     }
 
-    async fn get_open_interest(&self, symbol: &str) -> Result<OpenInterest, ExchangeError> {
+    pub(crate) async fn get_open_interest(
+        &self,
+        symbol: &str,
+    ) -> Result<OpenInterest, ExchangeError> {
         let path = format!("/api/v5/public/open-interest?instType=SWAP&instId={symbol}");
         let json = self.send_okx_public(&path).await?;
         let entry = json
@@ -1118,7 +1116,10 @@ impl ExchangeAdapter for OkxAdapter {
         })
     }
 
-    async fn get_long_short_ratio(&self, symbol: &str) -> Result<LongShortRatio, ExchangeError> {
+    pub(crate) async fn get_long_short_ratio(
+        &self,
+        symbol: &str,
+    ) -> Result<LongShortRatio, ExchangeError> {
         let path =
             format!("/api/v5/rubik/stat/contracts/long-short-account-ratio?ccy={symbol}&period=5m");
         let json = self.send_okx_public(&path).await?;
@@ -1153,7 +1154,7 @@ impl ExchangeAdapter for OkxAdapter {
         })
     }
 
-    async fn fetch_ohlcv(
+    pub(crate) async fn fetch_ohlcv(
         &self,
         symbol: &Symbol,
         interval: &str,
@@ -1203,7 +1204,7 @@ impl ExchangeAdapter for OkxAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ExchangeConfig, RateLimitConfig, ReconnectConfig, TimeInForce};
+    use crate::types::{ExchangeConfig, ExchangeId, RateLimitConfig, ReconnectConfig, TimeInForce};
 
     fn testnet_config() -> ExchangeConfig {
         ExchangeConfig {
@@ -1228,9 +1229,6 @@ mod tests {
                 circuit_breaker_reset: Duration::from_secs(60),
             },
             proxy: None,
-            position_endpoint: "/api/v5/account/positions".into(),
-            fapi_base_url: None,
-            spot_base_url: None,
         }
     }
 
@@ -1282,7 +1280,6 @@ mod tests {
             price: Some("50000.00".parse().unwrap()),
             quantity: "0.001".parse().unwrap(),
             time_in_force: TimeInForce::Gtc,
-            exchange: ExchangeId::Okx,
             meta: HashMap::new(),
         };
         let json = order_to_okx_json(&order);
@@ -1475,9 +1472,6 @@ mod tests {
                 circuit_breaker_reset: Duration::from_secs(60),
             },
             proxy: None,
-            position_endpoint: "/api/v5/account/positions".into(),
-            fapi_base_url: None,
-            spot_base_url: None,
         }
     }
 

@@ -441,9 +441,6 @@ fn testnet_config(api_key: String, api_secret: String) -> ExchangeConfig {
             circuit_breaker_reset: Duration::from_secs(60),
         },
         proxy: None,
-        position_endpoint: "/fapi/v2/positionRisk".into(),
-        fapi_base_url: Some("https://testnet.binancefuture.com".into()),
-        spot_base_url: None,
     }
 }
 
@@ -1112,9 +1109,9 @@ fn testnet_e2e_signed_chain() {
     // ── 5) 资金流水（/fapi/v1/income） ────
     e2e_step!(report, "资金流水", {
         runtime.block_on(async {
-            // income_ledger 是过桥期专用通道（资金账本未纳入四域契约，Task 0.9 归位）
+            // get_income 是会话内联的 py 对账专用通道（资金账本未纳入四域契约）
             let incomes = session
-                .income_ledger(Some(SYMBOL), None, Some(run_start_ms - 3_600_000), None, 50)
+                .get_income(Some(SYMBOL), None, Some(run_start_ms - 3_600_000), None, 50)
                 .await
                 .map_err(|e| e.to_string())?;
             println!("[e2e]   近 1h 流水 {} 笔", incomes.len());
@@ -1501,7 +1498,7 @@ fn testnet_e2e_signed_chain() {
     e2e_step!(report, "流水含手续费", {
         runtime.block_on(async {
             let incomes = session
-                .income_ledger(Some(SYMBOL), None, Some(run_start_ms), None, 200)
+                .get_income(Some(SYMBOL), None, Some(run_start_ms), None, 200)
                 .await
                 .map_err(|e| e.to_string())?;
             let fees: Vec<String> = incomes

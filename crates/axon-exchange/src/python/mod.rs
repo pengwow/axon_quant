@@ -34,6 +34,14 @@ use crate::python::config::PyExchangeConfig;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+/// i64 毫秒 → rfc3339 字符串（py 旧 schema 保形：Ticker/Depth 的 timestamp 键
+/// 历史输出就是 rfc3339 字符串；非法毫秒回退 epoch）。
+pub(crate) fn ms_to_rfc3339(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .unwrap_or_default()
+        .to_rfc3339()
+}
+
 /// 能力披露集：session 面按位上报当前承诺的能力（py 只读展示）。
 ///
 /// M0 阶段位语义与 `ability::session::CapabilitySet` 一一对应，后续批次
