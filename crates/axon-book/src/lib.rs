@@ -58,37 +58,39 @@ impl Book {
         }
     }
 
-    /// 增量应用。CRITICAL 校验（Binance 官方衔接规则）：
-    ///   1) 丢弃 `u < lastUpdateId` 的事件（调用方责任，见 replay_buffered）；
-    ///   2) 首个可应用事件允许 `U <= N+1 <= u`（可能横跨快照点，其 pu 是上一事件的
-    ///      u，通常 < N —— 因此**首事件对 pu 豁免**）；
-    ///   3) 其后每个事件必须 `U == 上一事件 u + 1` 且 `pu == 上一事件 u`；
-    ///   4) 事件完全落在快照内（`u == N`）视为已在快照中，直接接受；
-    ///   5) 任一校验失败 → Stale（废簿重建）。
+    /// 增量应用。CRITICAL 校验（Binance 官方衔接规则 + 合约流实测补强）：
     ///
-    /// 首事件豁免是必需的：快照落在两条增量之间时，缓存里的首个事件 pu 指向
-    /// 快照之前的 u，若仍强制 `pu == last` 会永久 Stale 重建循环（真实行情常态）。
+    /// 现货流（无 pu 字段，哨兵 0）——U/u 链是唯一判据：
+    ///   - 首事件：`U <= N+1 <= u`（官方步骤 5）
+    ///   - 稳态：`u == last+1`（宽容允许事件横跨游标）
     ///
-    /// ponytail: spot 流没有 pu 字段（恒为 0，走豁免），窗口两端都宽松；
-    /// 若上游真的重放重叠事件，会被接受并重复覆盖同价位 —— 结果仍幂等（同价位覆盖
-    /// 不产生偏差）。Binance 推送本身有序且不重放，已知上限可接受；要严格对齐
-    /// 逐事件递增需接一手游标，等出现重放证据再补。
+    /// 合约流（pu > 0）——**pu 链是唯一权威**：官方仅要求「新事件的 pu 等于
+    /// 上一事件的 u」；`depth@100ms` 聚合会空占事务 id，事件 U 可比 pu 大数百
+    /// （2026-12 testnet 实测单事件 U 较 pu 跳 487，且 pu == last 的合法续链
+    /// 被旧 U 链判据误杀 → 永久 Stale 重建循环）。
+    ///   - 首事件：`pu <= N` 且 `u > N`（事件前驱落在快照内且覆盖快照点之后；
+    ///     横跨快照点的改动按绝对量语义重放安全）
+    ///   - 稳态：`pu == last` 且 `u > last`（后者防迟到重放倒退游标）
     ///
-    /// 校验全部在前，任一失败直接返回，**簿不被修改**。
+    /// 校验全部在前，任一失败直接返回 Err（Stale，废簿重建），**簿不被修改**。
     pub fn apply(&mut self, d: &DepthDelta) -> Result<(), ApplyError> {
         let next = self.last_update_id + 1;
         // 仅快照后第一条事件为真（first_usable_update_id 恒为 N+1）
         let first_after_snapshot = self.last_update_id == self.first_usable_update_id - 1;
-        let contiguous = d.final_update_id == next
-            || (d.first_update_id <= next && d.final_update_id >= next)
-            // 官方步骤 5：事件完全落在快照内（u == N）时无需再套递推约束
-            || (first_after_snapshot
-                && d.first_update_id <= self.last_update_id
-                && d.final_update_id >= self.last_update_id);
-        let pu_ok = first_after_snapshot
-            || d.prev_final_update_id == 0
-            || d.prev_final_update_id == self.last_update_id;
-        if !(contiguous && pu_ok) {
+        let futures = d.prev_final_update_id > 0;
+        let ok = if first_after_snapshot {
+            if futures {
+                d.prev_final_update_id <= self.last_update_id
+                    && d.final_update_id > self.last_update_id
+            } else {
+                d.first_update_id <= next && d.final_update_id >= next
+            }
+        } else if futures {
+            d.prev_final_update_id == self.last_update_id && d.final_update_id > self.last_update_id
+        } else {
+            d.final_update_id == next || (d.first_update_id <= next && d.final_update_id >= next)
+        };
+        if !ok {
             return Err(ApplyError::Stale);
         }
         apply_side(&mut self.bids, &d.bids, true);
@@ -268,5 +270,72 @@ mod tests {
         })
         .unwrap();
         assert_eq!(b.last_update_id, 106);
+    }
+
+    /// 合约流 pu 链是唯一权威：pu == last 而 U 较 pu 大幅跳变必须接受。
+    /// testnet 2026-12 实测单事件 U 较 pu 跳 487（depth@100ms 聚合空占事务 id），
+    /// 旧「U 链 && pu 链」双判据会误杀合法续链 → 永久 Stale 重建循环。
+    #[test]
+    fn futures_pu_chain_survives_u_jump() {
+        let mut b = snap();
+        b.apply(&DepthDelta {
+            first_update_id: 101,
+            final_update_id: 101,
+            prev_final_update_id: 100,
+            bids: vec![],
+            asks: vec![],
+        })
+        .unwrap();
+        // pu == last 且 u > last：U 跳到 588 也必须接受
+        b.apply(&DepthDelta {
+            first_update_id: 588,
+            final_update_id: 588,
+            prev_final_update_id: 101,
+            bids: vec![(d("99.8"), d("7"))],
+            asks: vec![],
+        })
+        .unwrap();
+        assert_eq!(b.last_update_id, 588);
+        assert_eq!(b.best_bid(), Some(d("99.8")));
+        // pu 断链依旧判废
+        assert_eq!(
+            b.apply(&DepthDelta {
+                first_update_id: 589,
+                final_update_id: 589,
+                prev_final_update_id: 400,
+                bids: vec![],
+                asks: vec![],
+            }),
+            Err(ApplyError::Stale)
+        );
+    }
+
+    /// 首事件 U 较快照大幅后跳（缓冲里只剩这一条 u >= N 的事件）：
+    /// 合约流按 `pu <= N && u > N` 衔接（快照点前的改动已含于快照，绝对量
+    /// 重放安全）；现货流无 pu，U > N+1 说明中间漏了事件，必须 Stale 重建。
+    #[test]
+    fn first_event_u_jump_bridges_futures_only() {
+        let mut b = snap();
+        b.apply(&DepthDelta {
+            first_update_id: 5000,
+            final_update_id: 5008,
+            prev_final_update_id: 90,
+            bids: vec![],
+            asks: vec![],
+        })
+        .unwrap();
+        assert_eq!(b.last_update_id, 5008);
+
+        let mut b = snap();
+        assert_eq!(
+            b.apply(&DepthDelta {
+                first_update_id: 5000,
+                final_update_id: 5008,
+                prev_final_update_id: 0,
+                bids: vec![],
+                asks: vec![],
+            }),
+            Err(ApplyError::Stale)
+        );
     }
 }
