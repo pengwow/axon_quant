@@ -53,12 +53,12 @@ use axon_core::types::{Instrument, Price, Quantity, SpotInstrument, Symbol};
 use axon_core::{Event, OrderAction};
 // 内核 OrderSpec（OrderIntent 载荷）与四域契约 OrderSpec 同名异型，后者取别名区分
 use axon_exchange::ability::ExchangeSession;
-use axon_exchange::ability::types::{OrderRef, OrderSpec as AbilityOrderSpec};
+use axon_exchange::ability::types::{ExchangeEvent, OrderRef, OrderSpec as AbilityOrderSpec};
 use axon_exchange::session::binance::BinanceSession;
 use axon_exchange::types::{
     ExchangeConfig, ExchangeId, OrderId as AdapterOrderId, OrderStatus as AdapterOrderStatus,
     OrderType as AdapterOrderType, RateLimitConfig, ReconnectConfig, Side as ExchangeSide,
-    Symbol as ExchangeSymbol, Ticker, TimeInForce as AdapterTif,
+    Symbol as ExchangeSymbol, Ticker, TimeInForce as AdapterTif, WsMessage,
 };
 use axon_exchange::{build_http_client, sign_binance};
 use axon_kernel::{ExecutionSink, HostCtx, KernelConfig, KernelCore, OrderIntent, OrderSpec};
@@ -84,6 +84,8 @@ const FILL_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// 等 WS ticker 的上限
 const TICKER_TIMEOUT: Duration = Duration::from_secs(20);
+/// 订单 / 余额事件等待上限（计划 Task 1.3 步骤 19~20）
+const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// 合约 BTCUSDT 的 tickSize 是 0.10
 const PRICE_DP: u32 = 1;
 
@@ -906,15 +908,23 @@ fn tail6(id: &str) -> &str {
 //  15) 市价平仓 FILLED 且数量对齐                submit_order(MARKET SELL)
 //  16) 持仓归零（session + raw 双侧）            account().positions
 //  17) 流水窗口内必有 COMMISSION                income_ledger（过桥通道）
-//  18) 收尾清理 + 断连                           disconnect
+//  18) WS 订单事件：LIMIT 挂单 → OrderUpdate 回报 → 撤单（计划 Task 1.3 步骤 19）
+//  19) WS 余额事件：市价成交 → ExchangeEvent::Balance（计划 Task 1.3 步骤 20）
+//  20) 收尾清理 + 断连                           disconnect
 //
 // 每步记录结果与耗时，全部完成后打报告；失败步数 > 0 则 panic。
 // 凭证仅从 BINANCE_API_KEY / BINANCE_API_SECRET 环境变量读，代码与输出不出现明文。
 // ═══════════════════════════════════════════════════════════════════════
 
-/// E2E 步骤报告：每步（名称 / 结果 / 耗时 / 错误备注），结束时统一打表
+/// E2E 步骤报告：每步（名称 / 结果 / 耗时 / 错误备注），结束时统一打表。
+/// ws_order_evt / ws_balance_evt 是计划 Task 1.3 要求的用户事件流验证位：
+/// 报告无 JSON 序列化（stdout 打表即终局形态），字段落在报告尾部直接打印。
 struct E2eReport {
     entries: Vec<(&'static str, bool, u128, String)>,
+    /// 步骤 18：收到新挂单的 WS 订单事件（WsMessage::OrderUpdate NEW/Acknowledged）
+    ws_order_evt: bool,
+    /// 步骤 19：市价成交后收到账户流余额事件（ExchangeEvent::Balance）
+    ws_balance_evt: bool,
 }
 
 impl E2eReport {
@@ -937,6 +947,10 @@ impl E2eReport {
                 note
             );
         }
+        println!(
+            "----------- 用户事件流：ws_order_evt={} / ws_balance_evt={} -----------",
+            self.ws_order_evt, self.ws_balance_evt
+        );
         println!(
             "----------- 共 {} 步：PASS {} / FAIL {} -----------",
             self.entries.len(),
@@ -1001,15 +1015,20 @@ fn testnet_e2e_signed_chain() {
     let mut session = runtime
         .block_on(BinanceSession::new(e2e_config.clone()))
         .expect("构建 BinanceSession 失败");
-    // 行情通道的唯一消费者必须在 connect 前取走并持有：take_market_rx 是
-    // 单次配发语义（二次调用 panic），且无人消费时 4096 满队后 WS 发送失败
-    let _market_rx = session
+    // 两条事件接收面都必须在 connect 前取走并持有（单次配发语义，无人消费时
+    // 满队后 WS 发送失败）：
+    // - market_rx：WsMessage 通道。订单域事件走这里（网关从里面筛 OrderUpdate）
+    // - event_rx：统一事件口。账户域事件（Balance/Position/MarginCall）走这里
+    let mut market_rx = session
         .market_data()
         .take_market_rx()
         .expect("行情通道装配失败");
+    let mut event_rx = session.take_event_rx().expect("统一事件口装配失败");
 
     let mut report = E2eReport {
         entries: Vec::new(),
+        ws_order_evt: false,
+        ws_balance_evt: false,
     };
 
     // ── 1) connect：REST ping + 双 WS 建立，带重试（链路稳定性） ────
@@ -1521,7 +1540,119 @@ fn testnet_e2e_signed_chain() {
         })
     });
 
-    // ── 18) 收尾：清残留 + 断连（无论前面成败都执行，保证不留仓位/挂单） ────
+    // ── 18) WS 订单事件（计划 Task 1.3 步骤 19）：新 LIMIT 挂单 → 等回报 ────
+    // 订单域回报走 WsMessage 通道（session 内复用 market_tx），接收面即 connect 前
+    // 持有的 market_rx；统一事件口不含 Order。limit_price 复用步骤 7 的 97%
+    // 标记价（远离盘口不会成交），5s 内等 NEW→Acknowledged，随后撤单清理现场。
+    // 通道里积压着步骤 7~15 产生的历史订单回报，按 client_order_id 过滤跳过。
+    let order_event_client = AdapterOrderId::new();
+    let order_event = e2e_step!(report, "订单事件", {
+        runtime.block_on(async {
+            session
+                .execution()
+                .submit_order(AbilityOrderSpec {
+                    client_order_id: order_event_client,
+                    symbol: ExchangeSymbol::new(SYMBOL),
+                    side: ExchangeSide::Buy,
+                    order_type: AdapterOrderType::Limit,
+                    price: Some(limit_price),
+                    quantity: limit_qty,
+                    time_in_force: Some(AdapterTif::Gtc),
+                    reduce_only: false,
+                    post_only: false,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            let wait_ack = async {
+                loop {
+                    match market_rx.recv().await {
+                        Some(WsMessage::OrderUpdate(update))
+                            if update.client_order_id == order_event_client
+                                && matches!(update.status, AdapterOrderStatus::Acknowledged) =>
+                        {
+                            return Ok(update);
+                        }
+                        // 本单的非 ack 回报 / 历史订单回报 / 行情帧：都不是要等的事件
+                        Some(_) => {}
+                        None => return Err("WS 通道已关闭".to_string()),
+                    }
+                }
+            };
+            let update = tokio::time::timeout(EVENT_TIMEOUT, wait_ack)
+                .await
+                .map_err(|_| {
+                    format!(
+                        "{EVENT_TIMEOUT:?} 内未收到新挂单的 Ack 回报（client=…{}）",
+                        tail6(&order_event_client.to_string())
+                    )
+                })??;
+            println!(
+                "[e2e]   订单事件 orderId={} status={:?} filled={}",
+                update.order_id, update.status, update.filled_qty
+            );
+            // 撤单清理现场；撤单终态回报留在通道里由收尾步骤兜底
+            session
+                .execution()
+                .cancel_order(OrderRef::by_client(
+                    ExchangeSymbol::new(SYMBOL),
+                    order_event_client,
+                ))
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    });
+    report.ws_order_evt = order_event.is_some();
+
+    // ── 19) WS 余额事件（计划 Task 1.3 步骤 20）：市价成交 → Balance ────
+    // 账户域事件走统一事件口。先抽干历史缓冲事件，再市价开仓：其后收到的首个
+    // Balance 必然由本步成交驱动，不会误吃步骤 12/15 成交的残留事件。
+    let balance_event = e2e_step!(report, "余额事件", {
+        runtime.block_on(async {
+            let mut drained = 0usize;
+            // 抽干 connect 以来的历史缓冲事件，保证其后首个 Balance 由本步成交驱动
+            while let Ok(event) = event_rx.try_recv() {
+                drained += 1;
+                println!("[e2e]   抽干历史事件：{event:?}");
+            }
+            session
+                .execution()
+                .submit_order(AbilityOrderSpec {
+                    client_order_id: AdapterOrderId::new(),
+                    symbol: ExchangeSymbol::new(SYMBOL),
+                    side: ExchangeSide::Buy,
+                    order_type: AdapterOrderType::Market,
+                    price: None,
+                    quantity: limit_qty,
+                    time_in_force: Some(AdapterTif::Gtc),
+                    reduce_only: false,
+                    post_only: false,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            let wait_balance = async {
+                loop {
+                    match event_rx.recv().await {
+                        Some(ExchangeEvent::Balance(balance)) => return Ok(balance),
+                        // 诊断：非 Balance 的账户域事件逐条打印，定位事件流状态
+                        Some(other) => println!("[e2e]   等待余额：收到 {other:?}"),
+                        None => return Err("统一事件口已关闭".to_string()),
+                    }
+                }
+            };
+            let balance = tokio::time::timeout(EVENT_TIMEOUT, wait_balance)
+                .await
+                .map_err(|_| format!("{EVENT_TIMEOUT:?} 内未收到 ExchangeEvent::Balance"))??;
+            println!(
+                "[e2e]   余额事件 {}：wallet={} change={}（先抽干历史事件 {drained} 条）",
+                balance.asset, balance.wallet, balance.change
+            );
+            Ok(())
+        })
+    });
+    report.ws_balance_evt = balance_event.is_some();
+
+    // ── 20) 收尾：清残留 + 断连（无论前面成败都执行，保证不留仓位/挂单） ────
     e2e_step!(report, "收尾清理", {
         cancel_stale_open_orders(&runtime, &e2e_config);
         if position_amount(&runtime, &e2e_config) != Decimal::ZERO {
@@ -1541,7 +1672,7 @@ fn testnet_e2e_signed_chain() {
     let failed = report.failed_count();
     assert_eq!(failed, 0, "E2E 有 {failed} 步失败，详见上方报告");
     println!(
-        "[e2e] 交易所签名链路（含开仓/挂单/撤单/平仓/持仓/流水）{} 步全部通过",
+        "[e2e] 交易所签名链路（含开仓/挂单/撤单/平仓/持仓/流水/用户事件流）{} 步全部通过",
         report.entries.len()
     );
 }

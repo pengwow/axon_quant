@@ -92,8 +92,10 @@ pub(crate) struct BinancePositionDelta {
     #[serde(rename = "mt")]
     #[allow(dead_code)]
     pub margin_type: String,
+    // ACCOUNT_UPDATE 的 P[] 中 mp 官方标注 ignore，testnet 实测不回填；
+    // serde 必填会让整条事件解析失败、账户事件流静默中断，故必须可选
     #[serde(rename = "mp")]
-    pub mark_price: String,
+    pub mark_price: Option<String>,
     /// 开仓均价（ACCOUNT_UPDATE 是增量事件，PositionUpdate 不携带入场价，暂不消费）
     #[serde(rename = "ep")]
     #[allow(dead_code)]
@@ -146,7 +148,8 @@ pub(crate) fn map_account_update(u: &BinanceAccountUpdate) -> Vec<ExchangeEvent>
                 side,
                 quantity: qty.abs(),
                 unrealized_pnl: upl,
-                mark_price: p.mark_price.parse().ok(),
+                // mp 缺失/解析失败均置 None，标记价需要时走 /premiumIndex 补齐
+                mark_price: p.mark_price.as_deref().and_then(|mp| mp.parse().ok()),
                 // ACCOUNT_UPDATE 的 P 数组不携带强平价——需要时走 /positionRisk 查询
                 liquidation_price: None,
                 break_even_price: p.break_even_price.parse().ok(),
