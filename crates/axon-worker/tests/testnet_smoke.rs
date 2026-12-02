@@ -949,10 +949,12 @@ struct E2eReport {
     batch_cancel_ok: bool,
     /// 步骤 22：cancel_all 后用 fetch_order 精确查单 → CANCELED
     fetch_order_ok: bool,
-    /// 步骤 23：盘口视图与 REST depth 连续 5 轮 ±1 tick 一致
+    /// 步骤 23：盘口视图与 REST depth 对齐判据（lag==0 时 ±1 tick）
     book_consistent: bool,
     /// 步骤 23：期间收到的 DepthDepleted 事件数（只计数，不判失败）
     depth_depleted: u32,
+    /// 步骤 25：account_view 与原始签名 REST（account/positionRisk）交叉验证一致
+    margin_info_ok: bool,
 }
 
 impl E2eReport {
@@ -986,6 +988,10 @@ impl E2eReport {
         println!(
             "----------- 盘口：book_consistent={} / depth_depleted={} -----------",
             self.book_consistent, self.depth_depleted
+        );
+        println!(
+            "----------- 账户总览：margin_info_ok={} -----------",
+            self.margin_info_ok
         );
         println!(
             "----------- 共 {} 步：PASS {} / FAIL {} -----------",
@@ -1070,6 +1076,7 @@ fn testnet_e2e_signed_chain() {
         fetch_order_ok: false,
         book_consistent: false,
         depth_depleted: 0,
+        margin_info_ok: false,
     };
 
     // ── 1) connect：REST ping + 双 WS 建立，带重试（链路稳定性） ────
@@ -2121,6 +2128,132 @@ fn testnet_e2e_signed_chain() {
     if let Some(consistent) = book_step {
         report.book_consistent = consistent;
     }
+
+    // ── 25) 账户总览一致性（M4 Task 4.2）：account_view 与原始签名 REST 交叉验证 ────
+    // ① info.total_balance 与 REST /fapi/v2/account totalMarginBalance 相对差 ≤1e-3：
+    //    引擎映射取 totalMarginBalance（= wallet + upnl，account.rs L88 有踩坑注释），
+    //    计划文案原写 totalWalletBalance 系笔误——wallet 口径与引擎「含未实现盈亏」
+    //    语义在有持仓时必然不等，判据跟实际数据源对齐；
+    //    判据 v2（1e-9 → 相对差 1e-3）：两边是两次独立 REST 快照，testnet 账户有
+    //    非本测试导入的历史残留仓（如 ETH/LTC），totalMarginBalance 内嵌 upnl 随
+    //    mark 逐秒波动（实测 7.7s 步骤内漂 0.013 USDT = 3.4e-6 相对）。1e-9 绝对差
+    //    把市场漂移误判为引擎错；1e-3 保留分辨「字段映射错」（如错映射 wallet，
+    //    有仓时差 = upnl ≈ 8.5e-3 相对），丢弃 tick 级时序噪声；
+    // ② symbol_margins 与 /fapi/v2/positionRisk 联表：notional 同为 |positionAmt|×mark
+    //    的两次取数，相对差同判 1e-3（markPrice 在两次快照间漂移）；
+    // ③ 活跃品种集合双向硬一致（时序无感）：REST 活跃品种 engine 必须有条目，
+    //    engine 条目必须在 REST 活跃集合内（防"引擎臆造持仓"——原判据只在
+    //    双侧全空分支防住单向）。
+    // signed_get（内部 block_on）不能进 async 块：两份签名 REST 在同步上下文先拉好，
+    // 与「原位改单」步骤的 chase 循环同一模式
+    let rest_account = signed_get(&runtime, &e2e_config, "/fapi/v2/account", "");
+    let rest_positions = signed_get(&runtime, &e2e_config, "/fapi/v2/positionRisk", "");
+    // 判据 v2 统一相对阈：总余额与 notional 均为"两次快照"的量级一致性断言
+    let rel_tol = Decimal::new(1, 3);
+    let margin_step = e2e_step!(report, "margin_view", runtime.block_on(async {
+        let view = session
+            .account()
+            .account_view()
+            .await
+            .map_err(|e| format!("account_view: {e}"))?;
+
+        let total_margin = rest_account["totalMarginBalance"]
+            .as_str()
+            .ok_or("REST /fapi/v2/account 缺 totalMarginBalance")?
+            .parse::<Decimal>()
+            .map_err(|e| format!("totalMarginBalance 解析失败: {e}"))?;
+        let margin_diff = (view.info.total_balance - total_margin).abs();
+        let margin_denom = view.info.total_balance.abs().max(total_margin.abs());
+        let margin_rel = if margin_denom == Decimal::ZERO {
+            Decimal::ZERO
+        } else {
+            margin_diff / margin_denom
+        };
+        if margin_rel > rel_tol {
+            return Err(format!(
+                "账户总余额相对差超阈：account_view={} vs REST totalMarginBalance={total_margin}（差 {margin_diff}，rel={margin_rel}）；\
+                 若为外部导入仓位的市场漂移请核对 mark 波动",
+                view.info.total_balance
+            ));
+        }
+
+        let rows = rest_positions
+            .as_array()
+            .ok_or("REST /fapi/v2/positionRisk 应为数组")?;
+        // 诊断输出：engine 聚合视图与 REST 行数基数（用于失配时分诊）
+        println!(
+            "[e2e]   联表基数：account_view 品种数={}，REST 行数={}",
+            view.symbol_margins.len(),
+            rows.len()
+        );
+        println!(
+            "[e2e]   account_view 品种：{:?}",
+            view.symbol_margins
+                .iter()
+                .map(|m| m.symbol.0.clone())
+                .collect::<Vec<_>>()
+        );
+        let mut rest_active = std::collections::HashSet::new();
+        let mut checked = 0usize;
+        for row in rows {
+            let sym = row["symbol"].as_str().unwrap_or_default();
+            if sym.is_empty() {
+                continue;
+            }
+            // positionRisk 空仓行（positionAmt=0）不参与联表
+            let amt = row["positionAmt"]
+                .as_str()
+                .unwrap_or("0")
+                .parse::<Decimal>()
+                .map_err(|e| format!("{sym} positionAmt 解析失败: {e}"))?;
+            if amt == Decimal::ZERO {
+                continue;
+            }
+            let mark = row["markPrice"]
+                .as_str()
+                .unwrap_or("0")
+                .parse::<Decimal>()
+                .map_err(|e| format!("{sym} markPrice 解析失败: {e}"))?;
+            let Some(engine) = view
+                .symbol_margins
+                .iter()
+                .find(|m| m.symbol.0 == sym)
+            else {
+                return Err(format!("account_view 缺品种 {sym} 的保证金明细"));
+            };
+            let rest_notional = amt.abs() * mark;
+            let denom = engine.notional.max(rest_notional);
+            let rel = if denom == Decimal::ZERO {
+                Decimal::ZERO
+            } else {
+                (engine.notional - rest_notional).abs() / denom
+            };
+            if rel >= rel_tol {
+                return Err(format!(
+                    "{sym} notional 相对差超阈：account_view={} vs positionRisk {rest_notional}（rel={rel}）",
+                    engine.notional
+                ));
+            }
+            rest_active.insert(sym.to_string());
+            checked += 1;
+        }
+        // ③ 反向：engine 条目必须都在 REST 活跃集合内（防"引擎臆造持仓"）
+        for m in &view.symbol_margins {
+            if !rest_active.contains(m.symbol.0.as_str()) {
+                return Err(format!(
+                    "positionRisk 无活跃持仓 {} 但 account_view 报该品种明细",
+                    m.symbol.0
+                ));
+            }
+        }
+        if checked == 0 {
+            println!("[e2e]   账户总览联表：无活跃持仓，两侧均为空集，一致");
+        } else {
+            println!("[e2e]   账户总览联表：{checked} 个活跃品种 集合/notional 全部一致");
+        }
+        Ok(())
+    }));
+    report.margin_info_ok = margin_step.is_some();
 
     // ── 24) 收尾：清残留 + 断连（无论前面成败都执行，保证不留仓位/挂单） ────
     e2e_step!(report, "收尾清理", {
