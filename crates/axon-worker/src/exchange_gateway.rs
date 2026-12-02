@@ -447,6 +447,11 @@ fn to_order_spec(order: &OmsOrder) -> Result<OrderSpec, String> {
         time_in_force: Some(TimeInForce::Gtc),
         reduce_only: false,
         post_only: false,
+        // 触发类参数（stopPrice/callbackRate/workingType）尚未进入 OMS 订单模型，
+        // 触发单经 worker 通道下单属于后续任务；此处显式 None 保持契约完整
+        stop_price: None,
+        callback_rate: None,
+        working_type: None,
     })
 }
 

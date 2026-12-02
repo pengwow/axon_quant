@@ -40,6 +40,7 @@ use super::config::PyExchangeConfig;
 use super::error::to_py_err;
 use super::ms_to_rfc3339;
 use crate::ability::ExchangeSession;
+use crate::ability::types::WorkingType as RustWorkingType;
 use crate::ability::types::{ExchangeEvent, OrderRef, OrderSpec};
 use crate::session::binance::BinanceSession;
 use crate::types::{
@@ -645,6 +646,8 @@ fn parse_order_id(s: &str) -> PyResult<RustOrderId> {
 
 /// 下单 dict → `OrderSpec`（字段同名搬运；`meta` 仅校验后丢弃、
 /// `exchange` 由会话身份决定、`reduce_only`/`post_only` 旧面本就不读）。
+/// 触发字段（stop_price / callback_rate / working_type）为可选 dict 键，
+/// 缺省 None——既有构造签名不受影响（向后兼容）。
 fn dict_to_order_spec(dict: &Bound<'_, PyDict>) -> PyResult<OrderSpec> {
     // 必填字段走 dict_field!（报错文案与旧面 dict 协议一致）
     let symbol: String = dict_field!(dict, "symbol", String);
@@ -660,11 +663,38 @@ fn dict_to_order_spec(dict: &Bound<'_, PyDict>) -> PyResult<OrderSpec> {
     let tif: String = dict_field!(dict, "tif", String);
     let tif = parse_tif(&tif)?;
 
-    // price：可选；market 必须不带，limit/stop_loss/stop_limit 必带（同旧面契约）
+    // price：可选；market/触发市价类必须不带，limit/stop_loss/stop_limit 必带（同旧面契约）
     let price = if let Some(v) = dict.get_item("price")? {
         Some(py_to_decimal(&v)?)
     } else {
         None
+    };
+
+    // 触发字段：可选 dict 键。stop_price 是 STOP_MARKET 的触发价；
+    // callback_rate 是 TRAILING_STOP_MARKET 的回调率（万分比 0.1~10.0，交易所侧校验）；
+    // working_type 选触发价基准（mark_price / contract_price）。
+    let stop_price = match dict.get_item("stop_price")? {
+        Some(v) => Some(py_to_decimal(&v)?),
+        None => None,
+    };
+    let callback_rate = match dict.get_item("callback_rate")? {
+        Some(v) => Some(py_to_decimal(&v)?),
+        None => None,
+    };
+    let working_type = match dict.get_item("working_type")? {
+        Some(v) => {
+            let s: String = v.extract()?;
+            match s.as_str() {
+                "mark_price" => Some(RustWorkingType::MarkPrice),
+                "contract_price" => Some(RustWorkingType::ContractPrice),
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "unsupported working_type: {other} (supported: mark_price / contract_price)"
+                    )));
+                }
+            }
+        }
+        None => None,
     };
 
     let order_type = match type_str.to_lowercase().as_str() {
@@ -692,9 +722,37 @@ fn dict_to_order_spec(dict: &Bound<'_, PyDict>) -> PyResult<OrderSpec> {
             }
             RustOrderType::StopLimit
         }
+        // 触发市价类：STOP_MARKET 必带 stop_price；TRAILING 必带 callback_rate。
+        // 携带 price 一律拒绝（触发成交价由市场决定，-1106 防线前置）。
+        "stop_market" => {
+            if price.is_some() {
+                return Err(PyValueError::new_err(
+                    "stop_market order must not have 'price'",
+                ));
+            }
+            if stop_price.is_none() {
+                return Err(PyKeyError::new_err(
+                    "stop_market order requires 'stop_price'",
+                ));
+            }
+            RustOrderType::StopMarket
+        }
+        "trailing_stop_market" => {
+            if price.is_some() {
+                return Err(PyValueError::new_err(
+                    "trailing_stop_market order must not have 'price'",
+                ));
+            }
+            if callback_rate.is_none() {
+                return Err(PyKeyError::new_err(
+                    "trailing_stop_market order requires 'callback_rate'",
+                ));
+            }
+            RustOrderType::TrailingStopMarket
+        }
         other => {
             return Err(PyValueError::new_err(format!(
-                "unsupported order type: {other} (supported: market / limit / stop_loss / stop_limit)"
+                "unsupported order type: {other} (supported: market / limit / stop_loss / stop_limit / stop_market / trailing_stop_market)"
             )));
         }
     };
@@ -727,6 +785,9 @@ fn dict_to_order_spec(dict: &Bound<'_, PyDict>) -> PyResult<OrderSpec> {
         time_in_force: Some(tif),
         reduce_only: false,
         post_only: false,
+        stop_price,
+        callback_rate,
+        working_type,
     })
 }
 
@@ -953,7 +1014,7 @@ mod tests {
             caps.derivatives_data,
             "stage1 必须披露 derivatives_data（funding/OI/多空比）"
         );
-        assert!(!caps.amend, "M2 前 amend 未披露");
+        assert!(caps.amend, "M2 起 amend 披露（cancelReplace 原子改单）");
     }
 
     #[test]

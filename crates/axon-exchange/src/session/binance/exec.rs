@@ -10,16 +10,46 @@ use std::collections::HashMap;
 
 use rust_decimal::Decimal;
 
+use crate::ability::types::{AmendOrder, WorkingType};
 use crate::error::ExchangeError;
 use crate::session::binance::{
     BinanceSession, binance_rest_symbol, decimal_field, normalized_futures_trade_id,
     require_futures,
 };
-use crate::types::{ExchangeOrder, Order, OrderId, Side, Symbol, UserTrade};
+use crate::types::{ExchangeOrder, Order, OrderId, OrderType, Side, Symbol, UserTrade};
+
+/// 触发类订单参数（stopPrice / callbackRate / workingType）。
+///
+/// 源自 OrderSpec 的触发字段；`Order` 桥接形态不携带这些字段，submit 路径在
+/// spec→Order 转换前摘出，随 send_order 直达到参数构造层。Binance 专属概念，
+/// 不入 ability 契约面。
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct TriggerParams {
+    pub(crate) stop_price: Option<Decimal>,
+    pub(crate) callback_rate: Option<Decimal>,
+    pub(crate) working_type: Option<WorkingType>,
+}
+
+impl TriggerParams {
+    pub(crate) fn from_spec(spec: &crate::ability::types::OrderSpec) -> Self {
+        Self {
+            stop_price: spec.stop_price,
+            callback_rate: spec.callback_rate,
+            working_type: spec.working_type,
+        }
+    }
+}
 
 impl BinanceSession {
     /// 发送订单（trait 方法体自冻结壳归位，语义不变，仅不再持 &mut self）
-    pub(crate) async fn send_order(&self, order: Order) -> Result<OrderId, ExchangeError> {
+    ///
+    /// trigger 携带触发类订单参数（OrderSpec 触发字段摘出），MARKET/LIMIT 类
+    /// 传 `TriggerParams::default()` 即可——参数构造层按 None 不下发。
+    pub(crate) async fn send_order(
+        &self,
+        order: Order,
+        trigger: TriggerParams,
+    ) -> Result<OrderId, ExchangeError> {
         if !*self.connected.lock().await {
             return Err(ExchangeError::ConnectionFailed("not connected".into()));
         }
@@ -60,7 +90,7 @@ impl BinanceSession {
             }
         };
 
-        let params = order_to_binance_params(&order, quantity);
+        let params = order_to_binance_params(&order, quantity, &trigger);
         let resp = self
             .rest_post(order_path(self.is_futures()), &params)
             .await?;
@@ -334,22 +364,51 @@ pub(crate) fn parse_lot_steps(body: &serde_json::Value) -> HashMap<String, Decim
     steps
 }
 
+/// OrderType → Binance wire 订单类型串（send 与 cancelReplace 共用同一映射）
+pub(crate) fn order_type_code(t: OrderType) -> &'static str {
+    match t {
+        OrderType::Market => "MARKET",
+        OrderType::Limit => "LIMIT",
+        // 存量语义保留：StopLoss 的 wire 映射不动（触发价走 price 通道，见调用方）
+        OrderType::StopLoss => "STOP_LOSS",
+        OrderType::StopLimit => "STOP_LIMIT",
+        OrderType::StopMarket => "STOP_MARKET",
+        OrderType::TrailingStopMarket => "TRAILING_STOP_MARKET",
+    }
+}
+
+/// Side → Binance wire 串（send 与 cancelReplace 共用）
+fn side_code(s: Side) -> &'static str {
+    match s {
+        Side::Buy => "BUY",
+        Side::Sell => "SELL",
+    }
+}
+
+/// WorkingType → Binance wire 串。
+///
+/// 注意：请求不带 workingType 时 Binance 默认按 CONTRACT_PRICE（最新成交价）触发，
+/// 这是 Binance 的行为而非通用默认——我们不替调用方注入缺省值，缺省即不下发，
+/// 语义由交易所默认承接（其他交易所默认可能不同）。
+fn working_type_code(w: WorkingType) -> &'static str {
+    match w {
+        WorkingType::MarkPrice => "MARK_PRICE",
+        WorkingType::ContractPrice => "CONTRACT_PRICE",
+    }
+}
+
 /// 将 axon Order 转换为 Binance REST 请求参数
 ///
 /// quantity 由调用方按 LOT_SIZE 步长量化后传入，本函数不做数值处理，
-/// 保持纯函数且与交易所精度规则解耦。
-pub(crate) fn order_to_binance_params(order: &Order, quantity: Decimal) -> String {
+/// 保持纯函数且与交易所精度规则解耦。trigger 的触发字段按 Some 才下发。
+pub(crate) fn order_to_binance_params(
+    order: &Order,
+    quantity: Decimal,
+    trigger: &TriggerParams,
+) -> String {
     let symbol = binance_rest_symbol(&order.symbol);
-    let side = match order.side {
-        crate::types::Side::Buy => "BUY",
-        crate::types::Side::Sell => "SELL",
-    };
-    let order_type = match order.order_type {
-        crate::types::OrderType::Market => "MARKET",
-        crate::types::OrderType::Limit => "LIMIT",
-        crate::types::OrderType::StopLoss => "STOP_LOSS",
-        crate::types::OrderType::StopLimit => "STOP_LIMIT",
-    };
+    let side = side_code(order.side);
+    let order_type = order_type_code(order.order_type);
     let tif = match order.time_in_force {
         crate::types::TimeInForce::Gtc => "GTC",
         crate::types::TimeInForce::Ioc => "IOC",
@@ -360,10 +419,7 @@ pub(crate) fn order_to_binance_params(order: &Order, quantity: Decimal) -> Strin
 
     // 只有限价类订单要 timeInForce：Binance 对 MARKET 携带该参数会返回
     // -1106 `Parameter 'timeInForce' sent when not required.`
-    if matches!(
-        order.order_type,
-        crate::types::OrderType::Limit | crate::types::OrderType::StopLimit
-    ) {
+    if matches!(order.order_type, OrderType::Limit | OrderType::StopLimit) {
         params.push_str(&format!("&timeInForce={tif}"));
     }
 
@@ -371,10 +427,73 @@ pub(crate) fn order_to_binance_params(order: &Order, quantity: Decimal) -> Strin
         params.push_str(&format!("&price={price}"));
     }
 
+    // 触发类参数：STOP_MARKET 用 stopPrice，TRAILING_STOP_MARKET 用 callbackRate，
+    // workingType 两者均可选。按 Some 才下发，避免对非触发类订单多发参数被 -1106 拒。
+    if let Some(stop_price) = trigger.stop_price {
+        params.push_str(&format!("&stopPrice={stop_price}"));
+    }
+    if let Some(callback_rate) = trigger.callback_rate {
+        params.push_str(&format!("&callbackRate={callback_rate}"));
+    }
+    if let Some(working_type) = trigger.working_type {
+        params.push_str(&format!("&workingType={}", working_type_code(working_type)));
+    }
+
     if let Some(client_id) = order.meta.get("client_order_id") {
         params.push_str(&format!("&newClientOrderId={client_id}"));
     } else {
         params.push_str(&format!("&newClientOrderId={}", order.client_order_id));
+    }
+
+    params
+}
+
+/// 原子改单（PUT /fapi/v1/order cancelReplace）请求参数表
+///
+/// 纯函数：new_client_order_id 由调用方生成后传入（解耦 uuid），单测可直接断言。
+/// type/price/qty 口径与 send 路径同一映射（order_type_code/side_code）；
+/// 触发参数不在本通道（AmendOrder 契约未携带触发字段，改触发单需扩展契约后再入）。
+///
+/// lifecycle 通道约定：cancelReplace 原子语义下网关侧应一记
+/// `manager.on_cancel(origin) + manager.on_submit(new)`——原单取消与新单挂出
+/// 是同一笔交易动作，不允许拆成两段独立记账；worker 侧接线属后续任务。
+pub(crate) fn amend_to_binance_params(
+    amend: &AmendOrder,
+    new_client_order_id: &OrderId,
+    quantity: Decimal,
+) -> String {
+    let symbol = binance_rest_symbol(&amend.locate.symbol);
+    let side = side_code(amend.side);
+    let order_type = order_type_code(amend.order_type);
+
+    let mut params = format!(
+        "symbol={symbol}&side={side}&type={order_type}&quantity={quantity}\
+         &cancelReplace=true&newClientOrderId={new_client_order_id}"
+    );
+
+    if let Some(price) = amend.price {
+        params.push_str(&format!("&price={price}"));
+    }
+
+    // 限价类改单带 timeInForce（缺省 GTC，与 send 路径 order_from_spec 缺省口径一致）
+    if matches!(amend.order_type, OrderType::Limit | OrderType::StopLimit) {
+        let tif = amend
+            .time_in_force
+            .unwrap_or(crate::types::TimeInForce::Gtc);
+        let tif = match tif {
+            crate::types::TimeInForce::Gtc => "GTC",
+            crate::types::TimeInForce::Ioc => "IOC",
+            crate::types::TimeInForce::Fok => "FOK",
+        };
+        params.push_str(&format!("&timeInForce={tif}"));
+    }
+
+    // 定位键：client id → origClientOrderId；纯 venue id → orderId。
+    // 双键派发与 cancel_order 同口径，至少其一（契约保证，缺省由调用方本地拒绝）。
+    if let Some(cid) = amend.locate.client_order_id {
+        params.push_str(&format!("&origClientOrderId={cid}"));
+    } else if let Some(vid) = &amend.locate.venue_order_id {
+        params.push_str(&format!("&orderId={vid}"));
     }
 
     params
@@ -424,4 +543,122 @@ pub(crate) fn parse_binance_order_list(
         .iter()
         .map(parse_binance_order)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ability::types::OrderRef;
+    use crate::types::TimeInForce;
+    use std::str::FromStr;
+    use uuid::Uuid;
+
+    fn base_order(order_type: OrderType) -> Order {
+        Order {
+            client_order_id: OrderId(Uuid::new_v4()),
+            symbol: Symbol::new("BTC/USDT"),
+            side: Side::Buy,
+            order_type,
+            // 触发类订单合法地不带 price；限价用例自填
+            price: None,
+            quantity: Decimal::from_str("0.01").unwrap(),
+            time_in_force: TimeInForce::Gtc,
+            meta: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn stop_market_params_carry_stop_price_and_working_type() {
+        let order = base_order(OrderType::StopMarket);
+        let trigger = TriggerParams {
+            stop_price: Some(Decimal::from_str("49500").unwrap()),
+            callback_rate: None,
+            working_type: Some(WorkingType::MarkPrice),
+        };
+        let params = order_to_binance_params(&order, Decimal::from_str("0.01").unwrap(), &trigger);
+        assert!(params.contains("type=STOP_MARKET"), "{params}");
+        assert!(params.contains("stopPrice=49500"), "{params}");
+        assert!(params.contains("workingType=MARK_PRICE"), "{params}");
+        // 触发市价非限价类：不带 timeInForce（-1106 防线）
+        assert!(!params.contains("timeInForce"), "{params}");
+        // working_type 缺省不注入参数：Binance 未传时默认 CONTRACT_PRICE，
+        // 这是 Binance 行为而非通用默认，我们不替调用方补缺省
+        let no_wt = order_to_binance_params(
+            &order,
+            Decimal::from_str("0.01").unwrap(),
+            &TriggerParams {
+                stop_price: trigger.stop_price,
+                callback_rate: None,
+                working_type: None,
+            },
+        );
+        assert!(!no_wt.contains("workingType"), "{no_wt}");
+    }
+
+    #[test]
+    fn trailing_stop_market_params_carry_callback_rate() {
+        let order = base_order(OrderType::TrailingStopMarket);
+        let trigger = TriggerParams {
+            stop_price: None,
+            callback_rate: Some(Decimal::from_str("0.5").unwrap()),
+            working_type: Some(WorkingType::ContractPrice),
+        };
+        let params = order_to_binance_params(&order, Decimal::from_str("0.01").unwrap(), &trigger);
+        assert!(params.contains("type=TRAILING_STOP_MARKET"), "{params}");
+        assert!(params.contains("callbackRate=0.5"), "{params}");
+        assert!(params.contains("workingType=CONTRACT_PRICE"), "{params}");
+        // 未给 stopPrice 则不下发该参数
+        assert!(!params.contains("stopPrice"), "{params}");
+    }
+
+    #[test]
+    fn amend_maps_client_ids_and_cancel_replace() {
+        let orig_cid = OrderId::new();
+        let amend = AmendOrder {
+            locate: OrderRef::by_client(Symbol::new("BTC/USDT"), orig_cid),
+            side: Side::Sell,
+            order_type: OrderType::Limit,
+            quantity: Decimal::from_str("0.02").unwrap(),
+            price: Some(Decimal::from_str("51000").unwrap()),
+            time_in_force: Some(TimeInForce::Gtc),
+        };
+        // 新 client id 当场生成（UUID，且与原 cid 不同），注入参数面可精确断言
+        let new_cid = OrderId::new();
+        assert_ne!(new_cid, orig_cid);
+        let params = amend_to_binance_params(&amend, &new_cid, amend.quantity);
+        assert!(
+            params.contains(&format!("origClientOrderId={orig_cid}")),
+            "{params}"
+        );
+        assert!(
+            params.contains(&format!("newClientOrderId={new_cid}")),
+            "{params}"
+        );
+        assert!(params.contains("cancelReplace=true"), "{params}");
+        // 下单参数与 send 路径同一映射口径
+        assert!(params.contains("symbol=BTCUSDT"), "{params}");
+        assert!(params.contains("type=LIMIT"), "{params}");
+        assert!(params.contains("side=SELL"), "{params}");
+        assert!(params.contains("price=51000"), "{params}");
+        assert!(params.contains("timeInForce=GTC"), "{params}");
+    }
+
+    #[test]
+    fn amend_by_venue_locates_via_order_id_key() {
+        let amend = AmendOrder {
+            locate: OrderRef::by_venue(Symbol::new("BTCUSDT"), "123456".into()),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            quantity: Decimal::from_str("0.02").unwrap(),
+            price: Some(Decimal::from_str("51000").unwrap()),
+            time_in_force: None,
+        };
+        let params =
+            amend_to_binance_params(&amend, &OrderId::new(), Decimal::from_str("0.02").unwrap());
+        // 纯 venue id 定位走 orderId 键（origClientOrderId 不出现）
+        assert!(params.contains("orderId=123456"), "{params}");
+        assert!(!params.contains("origClientOrderId"), "{params}");
+        // time_in_force None 在限价类缺省 GTC（与 send 路径 order_from_spec 缺省口径一致）
+        assert!(params.contains("timeInForce=GTC"), "{params}");
+    }
 }

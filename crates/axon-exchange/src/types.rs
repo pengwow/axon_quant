@@ -102,8 +102,13 @@ impl From<Side> for axon_core::Side {
 pub enum OrderType {
     Limit,
     Market,
+    /// 存量语义保留：触发定价单（映射沿用旧面 price 通道，见 order_to_binance_params）
     StopLoss,
     StopLimit,
+    /// 触发市价（Binance STOP_MARKET：stopPrice 触发后按市价成交）
+    StopMarket,
+    /// 追踪触发市价（Binance TRAILING_STOP_MARKET：callbackRate 万分比回调追踪）
+    TrailingStopMarket,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

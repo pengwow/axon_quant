@@ -7,9 +7,13 @@ use crate::ability::execution::Execution;
 use crate::ability::execution::SubmitAck;
 use crate::ability::types::{AmendOrder, CancelReport, ClientOrderId, OrderRef, OrderSpec, Result};
 use crate::error::ExchangeError;
-use crate::session::binance::{BinanceSession, binance_rest_symbol};
+use crate::session::binance::exec::TriggerParams;
+use crate::session::binance::{
+    BinanceSession, binance_rest_symbol, exec::amend_to_binance_params, exec::order_path,
+    exec::quantize_to_step, require_futures,
+};
 use crate::session::{cancel_report_from, capability_closed, order_from_spec, submit_ack_from};
-use crate::types::{OrderStatus, OrderUpdate, Symbol, UserTrade};
+use crate::types::{OrderId, OrderStatus, OrderUpdate, Symbol, UserTrade};
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 
@@ -17,8 +21,11 @@ use rust_decimal::Decimal;
 impl Execution for BinanceSession {
     async fn submit_order(&self, spec: OrderSpec) -> Result<SubmitAck> {
         // 契约差异转换收敛在共享纯函数（缺省字段补默认；hedge 标志显式拒绝）。
+        // 触发类参数（stopPrice/callbackRate/workingType）在 spec→Order 转换前
+        // 摘出：Order 桥接形态不携带这些字段，随 send_order 直达参数构造层。
+        let trigger = TriggerParams::from_spec(&spec);
         let order = order_from_spec(spec)?;
-        let client_order_id = self.send_order(order).await?;
+        let client_order_id = self.send_order(order, trigger).await?;
         Ok(submit_ack_from(client_order_id))
     }
 
@@ -51,8 +58,73 @@ impl Execution for BinanceSession {
         Err(capability_closed("cancel_all"))
     }
 
-    async fn amend_order(&self, _amend: AmendOrder) -> Result<SubmitAck> {
-        Err(capability_closed("amend_order"))
+    async fn amend_order(&self, amend: AmendOrder) -> Result<SubmitAck> {
+        if !*self.connected.lock().await {
+            return Err(ExchangeError::ConnectionFailed("not connected".into()));
+        }
+        // cancelReplace 仅 USDⓈ-M 合约端点支持（现货 /api/v3 无 PUT order），
+        // 本地拒绝省一次注定 404 的签名往返。
+        require_futures(self.is_futures(), "amend_order")?;
+        // 双键定位（同 cancel_order 口径）：缺省本地拒绝，不裸发
+        if amend.locate.client_order_id.is_none() && amend.locate.venue_order_id.is_none() {
+            return Err(ExchangeError::OrderRejected {
+                reason: "amend locate carries neither client nor venue order id".into(),
+            });
+        }
+        // 数量沿用 send 路径的 LOT_SIZE 量化防线：长尾数量直发必被 -1111 拒，
+        // 拉不到 stepSize 时本地拒绝（见 send_order 内注释）
+        let symbol_key = binance_rest_symbol(&amend.locate.symbol);
+        let quantity = match self.lot_step_for(&symbol_key).await {
+            Some(step) => quantize_to_step(amend.quantity, step).ok_or_else(|| {
+                ExchangeError::OrderRejected {
+                    reason: format!(
+                        "{symbol_key} quantity {} floor to stepSize {step} is zero (insufficient notional)",
+                        amend.quantity
+                    ),
+                }
+            })?,
+            None => {
+                return Err(ExchangeError::OrderRejected {
+                    reason: format!(
+                        "{symbol_key} LOT_SIZE stepSize unavailable (exchangeInfo fetch failed or symbol unknown), \
+                         amend NOT sent to venue"
+                    ),
+                });
+            }
+        };
+        // cancelReplace 原子语义：一笔请求内「撤旧单 + 挂新单」。新 client id 当场
+        // 生成并经 SubmitAck 回流。lifecycle 通道约定——网关侧应对这次动作一记
+        // manager.on_cancel(origin) + manager.on_submit(new)（不许拆成独立两段）；
+        // worker 侧 lifecycle 接线属后续任务，本处只保证类型通道（新 cid）正确回流。
+        let new_client_order_id = OrderId::new();
+        let params = amend_to_binance_params(&amend, &new_client_order_id, quantity);
+        let resp = self
+            .rest_put(order_path(self.is_futures()), &params)
+            .await?;
+        let venue_order_id = resp["orderId"].as_i64().map(|v| v.to_string());
+
+        // 簿记跟随原子语义：新 cid 接管 symbol 映射、原 cid 出簿（响应成功后执行，
+        // 失败路径不动物簿）
+        {
+            let mut symbols = self.order_symbols.lock().await;
+            symbols.insert(new_client_order_id.to_string(), symbol_key.to_string());
+            if let Some(orig) = amend.locate.client_order_id {
+                symbols.remove(&orig.to_string());
+            }
+        }
+        tracing::info!(
+            "Order amended: orig_cid={:?} -> new_cid={}, exchange_id={:?}, symbol={}, qty={}",
+            amend.locate.client_order_id,
+            new_client_order_id,
+            venue_order_id,
+            symbol_key,
+            quantity
+        );
+        Ok(SubmitAck {
+            client_order_id: new_client_order_id,
+            venue_order_id,
+            timestamp_ms: crate::types::now_ms(),
+        })
     }
 
     async fn fetch_order(&self, _locate: OrderRef) -> Result<OrderUpdate> {

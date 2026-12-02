@@ -124,6 +124,9 @@ mod tests {
             time_in_force: None,
             reduce_only: false,
             post_only: false,
+            stop_price: None,
+            callback_rate: None,
+            working_type: None,
         }
     }
 

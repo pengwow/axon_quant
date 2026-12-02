@@ -561,6 +561,11 @@ fn dict_to_order_spec(dict: &Bound<'_, PyDict>) -> PyResult<OrderSpec> {
         time_in_force: Some(time_in_force),
         reduce_only: false,
         post_only: false,
+        // 触发字段：OKX py 面契约仍限 market/limit（conditional 单 M2 后再暴露），
+        // 字段补 None 保持 OrderSpec 字面量完整
+        stop_price: None,
+        callback_rate: None,
+        working_type: None,
     })
 }
 

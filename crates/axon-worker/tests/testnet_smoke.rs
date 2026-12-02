@@ -1167,6 +1167,9 @@ fn testnet_e2e_signed_chain() {
                 time_in_force: Some(AdapterTif::Gtc),
                 reduce_only: false,
                 post_only: false,
+                stop_price: None,
+                callback_rate: None,
+                working_type: None,
             }))
             .map_err(|e| e.to_string())
     });
@@ -1329,6 +1332,9 @@ fn testnet_e2e_signed_chain() {
                     time_in_force: Some(AdapterTif::Gtc),
                     reduce_only: false,
                     post_only: false,
+                    stop_price: None,
+                    callback_rate: None,
+                    working_type: None,
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1455,6 +1461,9 @@ fn testnet_e2e_signed_chain() {
                         time_in_force: Some(AdapterTif::Gtc),
                         reduce_only: false,
                         post_only: false,
+                        stop_price: None,
+                        callback_rate: None,
+                        working_type: None,
                     })
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1560,6 +1569,9 @@ fn testnet_e2e_signed_chain() {
                     time_in_force: Some(AdapterTif::Gtc),
                     reduce_only: false,
                     post_only: false,
+                    stop_price: None,
+                    callback_rate: None,
+                    working_type: None,
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1627,6 +1639,9 @@ fn testnet_e2e_signed_chain() {
                     time_in_force: Some(AdapterTif::Gtc),
                     reduce_only: false,
                     post_only: false,
+                    stop_price: None,
+                    callback_rate: None,
+                    working_type: None,
                 })
                 .await
                 .map_err(|e| e.to_string())?;

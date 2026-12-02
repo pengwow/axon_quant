@@ -37,6 +37,23 @@ pub struct OrderSpec {
     pub reduce_only: bool,
     /// 只做 maker（Binance GTX）
     pub post_only: bool,
+    /// 触发价（STOP_MARKET 类触发单必带；serde default 向后兼容旧 JSON）
+    #[serde(default)]
+    pub stop_price: Option<Decimal>,
+    /// 追踪回调率，万分比 0.1~10.0（仅 TRAILING_STOP_MARKET；serde default 向后兼容）
+    #[serde(default)]
+    pub callback_rate: Option<Decimal>,
+    /// 触发价基准（触发类订单语义；serde default 向后兼容）
+    #[serde(default)]
+    pub working_type: Option<WorkingType>,
+}
+
+/// 触发价基准：标记价或最新成交价（交易所中立表达）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkingType {
+    MarkPrice,
+    ContractPrice,
 }
 
 /// 撤单/查单定位：原生号与客户端号至少给一个
@@ -202,7 +219,34 @@ mod tests {
             time_in_force: Some(TimeInForce::Gtc),
             reduce_only: false,
             post_only: false,
+            stop_price: None,
+            callback_rate: None,
+            working_type: None,
         };
         assert!(serde_json::to_string(&spec).is_ok());
+    }
+
+    #[test]
+    fn order_spec_json_without_trigger_fields_is_backward_compatible() {
+        // 旧面 JSON（无触发字段）反序列化必须成立：新字段全 Option + serde default
+        let legacy = r#"{
+            "client_order_id": "018f0000-0000-7000-8000-000000000000",
+            "symbol": "BTCUSDT",
+            "side": "buy",
+            "order_type": "limit",
+            "quantity": "0.01",
+            "price": "50000",
+            "time_in_force": "gtc",
+            "reduce_only": false,
+            "post_only": false
+        }"#;
+        let spec: OrderSpec = serde_json::from_str(legacy).unwrap();
+        assert_eq!(spec.order_type, OrderType::Limit);
+        assert!(spec.stop_price.is_none());
+        assert!(spec.callback_rate.is_none());
+        assert!(spec.working_type.is_none());
+        // working_type snake_case roundtrip
+        let wt = serde_json::to_string(&WorkingType::MarkPrice).unwrap();
+        assert_eq!(wt, r#""mark_price""#);
     }
 }

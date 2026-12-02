@@ -192,6 +192,18 @@ impl BinanceSession {
         .await
     }
 
+    /// REST PUT 请求（cancelReplace 原子改单）
+    ///
+    /// 签名口径与 rest_post 相同：参数全量进 query string（仅合约 /fapi/v1/order）。
+    pub(crate) async fn rest_put(
+        &self,
+        path: &str,
+        params: &str,
+    ) -> Result<serde_json::Value, ExchangeError> {
+        self.signed_request(reqwest::Method::PUT, self.trading_base_url(), path, params)
+            .await
+    }
+
     /// 是否走合约端点（USDⓈ-M）。判定收口在 `BinanceEndpoints::from_config`
     /// （品牌判定属品牌区），会话内只读。
     pub(crate) fn is_futures(&self) -> bool {
