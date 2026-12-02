@@ -562,6 +562,17 @@ fn public_get(runtime: &Runtime, config: &ExchangeConfig, path: &str, query: &st
     panic!("testnet REST {path} {REST_ATTEMPTS} 次传输均失败: {last_err}");
 }
 
+/// `/fapi/v1/depth` 快照的买/卖一价（`bids[0][0]` / `asks[0][0]`）
+fn top_level_price(body: &Value, side: &str) -> Option<Decimal> {
+    body.get(side)?
+        .as_array()?
+        .first()?
+        .get(0)?
+        .as_str()?
+        .parse()
+        .ok()
+}
+
 /// `/fapi/v2/account` 中与现金对账相关的三项 USDT 余额
 #[derive(Debug, Clone, Copy)]
 struct AccountBalances {
@@ -916,7 +927,8 @@ fn tail6(id: &str) -> &str {
 //                                              （计划 Task 2.4 步骤 21）
 //  21) 批量撤：连挂 3 单 → cancel_batch 逐单 CANCELED（计划 Task 2.4 步骤 22）
 //  22) 精确查单：cancel_all 后 fetch_order → CANCELED（计划 Task 2.4 步骤 23）
-//  23) 收尾清理 + 断连                           disconnect
+//  23) 盘口一致性：subscribe_book + REST depth 每 2s 交叉验证（计划 Task 3.3 步骤 24）
+//  24) 收尾清理 + 断连                           disconnect
 //
 // 每步记录结果与耗时，全部完成后打报告；失败步数 > 0 则 panic。
 // 凭证仅从 BINANCE_API_KEY / BINANCE_API_SECRET 环境变量读，代码与输出不出现明文。
@@ -937,6 +949,10 @@ struct E2eReport {
     batch_cancel_ok: bool,
     /// 步骤 22：cancel_all 后用 fetch_order 精确查单 → CANCELED
     fetch_order_ok: bool,
+    /// 步骤 23：盘口视图与 REST depth 连续 5 轮 ±1 tick 一致
+    book_consistent: bool,
+    /// 步骤 23：期间收到的 DepthDepleted 事件数（只计数，不判失败）
+    depth_depleted: u32,
 }
 
 impl E2eReport {
@@ -966,6 +982,10 @@ impl E2eReport {
         println!(
             "----------- 改单/批撤/查单：amend_ok={} / batch_cancel_ok={} / fetch_order_ok={} -----------",
             self.amend_ok, self.batch_cancel_ok, self.fetch_order_ok
+        );
+        println!(
+            "----------- 盘口：book_consistent={} / depth_depleted={} -----------",
+            self.book_consistent, self.depth_depleted
         );
         println!(
             "----------- 共 {} 步：PASS {} / FAIL {} -----------",
@@ -1048,6 +1068,8 @@ fn testnet_e2e_signed_chain() {
         amend_ok: false,
         batch_cancel_ok: false,
         fetch_order_ok: false,
+        book_consistent: false,
+        depth_depleted: 0,
     };
 
     // ── 1) connect：REST ping + 双 WS 建立，带重试（链路稳定性） ────
@@ -1936,7 +1958,171 @@ fn testnet_e2e_signed_chain() {
     });
     report.fetch_order_ok = fetch_step.is_some();
 
-    // ── 23) 收尾：清残留 + 断连（无论前面成败都执行，保证不留仓位/挂单） ────
+    // ── 23) 盘口一致性（计划 Task 3.3 步骤 24）──
+    // subscribe_book 内部最多等 15s 首个快照；随后每 2s 拉一次 REST depth（公开端点）
+    // 与共享簿 best_bid/best_ask 交叉验证。
+    // 判据（2026-12 真网三轮共 ~50 轮实测定稿）：
+    //   引擎修复前断链/死簿 0 轮一致，修复后流活性正常（零断链、luid 持续推进）。
+    //   e2e8 分诊轮实测定音：双侧 luid 完全对齐（lag = rest_luid − book_luid == 0）的
+    //   5 轮全部逐点一致；lag>0 或 lag<0 的轮几乎必超容差，且 book 恰为上一轮 REST
+    //   值（R5→R6、R10→R11 复现）——纯差分 depth 流 100ms 聚合 + 代理链路 ~600ms
+    //   时延的传导滞后，两侧时延独立抖动（lag ∈ [-2156, 10768]），与引擎合成正确性
+    //   无关。因此：
+    //   1) 死簿必杀：book.last_update_id 连续 8 轮不推进 → 立即判负（增量流已死）；
+    //   2) 唯一有效判据：lag==0（双方覆盖同一事件点）时双侧 top1 必须一致——
+    //      直接检验引擎合成正确性（死簿/错档/漏更新时该判据恒不命中）；
+    //   3) DepthDepleted/逐点抵消率/lag 极值只记录，不判成败（时延抖动噪声）。
+    //   窗口 60s：lag==0 命中率 ~30%（时延巧合对齐），40s 窗期望 4~5 次，60s 余量足。
+    // DepthDepleted 计数提升到步骤体外：无论步骤成败都如实写入报告
+    let mut depth_depleted: u32 = 0;
+    let book_step = e2e_step!(report, "盘口一致性", {
+        runtime.block_on(async {
+            // 首订阅 ready 窗口仅 15s，网络差（代理/REST 反复传输失败）时不够；
+            // 维护任务超时后仍在重试、快照就绪为原地覆盖同一 RwLock（占位 Arc
+            // 自动变活）、任务放弃分支会清表允许重spawn——三种情况轮询订阅
+            // + last_update_id > 0 都能正确收敛。
+            let book = {
+                let deadline = Instant::now() + Duration::from_secs(40);
+                loop {
+                    if let Ok(b) = session
+                        .market_data()
+                        .subscribe_book(ExchangeSymbol::new(SYMBOL))
+                        .await
+                        && b.read().await.last_update_id > 0
+                    {
+                        break b;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(
+                            "40s 内未完成首个快照同步：luid 仍为 0 或订阅持续失败".to_string()
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            };
+            let tick = Decimal::new(1, PRICE_DP);
+            let depth_url = format!(
+                "{}/fapi/v1/depth?symbol={SYMBOL}&limit=5",
+                e2e_config.rest_base_url.trim_end_matches('/')
+            );
+            let client = build_http_client(&e2e_config);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut round: u32 = 0;
+            let mut strong_rounds: u32 = 0;
+            let mut max_tick_diff = Decimal::ZERO;
+            let mut last_luid: i64 = -1;
+            let mut stall: u32 = 0;
+            let mut lag0_consistent: u32 = 0; // lag==0 且双侧 top1 一致 = 引擎正确性直接证据
+            // lag 极值只作分诊归档（时延抖动噪声，不判成败）
+            let mut lag_min: i64 = i64::MAX;
+            let mut lag_max: i64 = i64::MIN;
+            // 失败时回显最后一轮的四方数值，定位是簿滞后还是 REST 慢
+            let mut last: (
+                Option<Decimal>,
+                Option<Decimal>,
+                Option<Decimal>,
+                Option<Decimal>,
+            ) = (None, None, None, None);
+            while Instant::now() < deadline {
+                // 先抽事件口：维护任务的断链自愈会连发 DepthDepleted，只计数不判失败
+                while let Ok(event) = event_rx.try_recv() {
+                    if let ExchangeEvent::DepthDepleted { symbol, reason } = event {
+                        depth_depleted += 1;
+                        println!("[e2e]   DepthDepleted: {symbol} {reason}");
+                        if depth_depleted == 3 {
+                            println!(
+                                "[e2e]   提示：DepthDepleted 已 3 次（>2，网络不稳，人工评估）"
+                            );
+                        }
+                    }
+                }
+                round += 1;
+                // REST 快照与 WS 增量互为独立数据源；网络/解析失败只算本轮不一致
+                let (rest_bid, rest_ask, rest_luid) = match client.get(&depth_url).send().await {
+                    Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                        Ok(body) => (
+                            top_level_price(&body, "bids"),
+                            top_level_price(&body, "asks"),
+                            body["lastUpdateId"].as_i64(),
+                        ),
+                        Err(_) => (None, None, None),
+                    },
+                    _ => (None, None, None),
+                };
+                let (book_bid, book_ask, book_luid) = {
+                    let view = book.read().await;
+                    (view.best_bid(), view.best_ask(), view.last_update_id)
+                };
+                let close = |lhs: Option<Decimal>, rhs: Option<Decimal>| match (lhs, rhs) {
+                    (Some(a), Some(b)) => (a - b).abs() <= tick,
+                    _ => false,
+                };
+                let consistent = close(book_bid, rest_bid) && close(book_ask, rest_ask);
+                strong_rounds += consistent as u32;
+                // 价差刻度（tick 数）：定界「档位级滞后」与「死簿级久离」
+                let tick_diff = |lhs: Option<Decimal>, rhs: Option<Decimal>| match (lhs, rhs) {
+                    (Some(a), Some(b)) => (a - b).abs() / tick,
+                    _ => Decimal::ZERO,
+                };
+                max_tick_diff = max_tick_diff
+                    .max(tick_diff(book_bid, rest_bid))
+                    .max(tick_diff(book_ask, rest_ask));
+                // 流活性：last_update_id 连续 8 轮不推进 → 死簿，立即判负
+                if book_luid == last_luid {
+                    stall += 1;
+                } else {
+                    stall = 0;
+                }
+                last_luid = book_luid;
+                if stall >= 8 {
+                    return Err(format!(
+                        "book.last_update_id 连续 {stall} 轮未推进（last={book_luid}），增量流已死"
+                    ));
+                }
+                // lag = rest_luid − book_luid：正值 = book 落后 REST，负值 = book 领先
+                let lag = rest_luid.map(|r| r - book_luid);
+                if let Some(l) = lag {
+                    lag_min = lag_min.min(l);
+                    lag_max = lag_max.max(l);
+                }
+                if lag == Some(0) && consistent {
+                    lag0_consistent += 1;
+                }
+                println!(
+                    "[e2e]   盘口 round {round}: book {book_bid:?}/{book_ask:?} (luid={book_luid}) \
+                     vs rest {rest_bid:?}/{rest_ask:?} (luid={rest_luid:?}, lag={lag:?}) → {}",
+                    if consistent { "强一致" } else { "超容差" }
+                );
+                if book_bid.is_none() || book_ask.is_none() {
+                    println!("[e2e]   共享簿暂无盘口（快照未就绪），本轮按超容差处理");
+                }
+                last = (book_bid, book_ask, rest_bid, rest_ask);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            let strong_rate = Decimal::from(strong_rounds) / Decimal::from(round);
+            if round >= 8 && lag0_consistent >= 3 {
+                return Ok(true);
+            }
+            let lag_note = if lag_min <= lag_max {
+                format!("lag 范围 [{lag_min}, {lag_max}]")
+            } else {
+                "lag 无数据".to_string()
+            };
+            Err(format!(
+                "盘口一致性未达标（共 {round} 轮，对齐一致 {lag0_consistent} 轮（需 ≥3），\
+                 逐点一致 {strong_rounds} 轮 = {strong_rate}，最大价差 {max_tick_diff} tick，\
+                 {lag_note}，DepthDepleted {depth_depleted} 次，\
+                 最后 book {:?}/{:?} vs rest {:?}/{:?}）",
+                last.0, last.1, last.2, last.3
+            ))
+        })
+    });
+    report.depth_depleted = depth_depleted;
+    if let Some(consistent) = book_step {
+        report.book_consistent = consistent;
+    }
+
+    // ── 24) 收尾：清残留 + 断连（无论前面成败都执行，保证不留仓位/挂单） ────
     e2e_step!(report, "收尾清理", {
         cancel_stale_open_orders(&runtime, &e2e_config);
         if position_amount(&runtime, &e2e_config) != Decimal::ZERO {

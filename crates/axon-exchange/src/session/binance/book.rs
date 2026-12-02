@@ -43,11 +43,12 @@ const MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
 /// 回放缓存的增量到快照簿。
 ///
-/// 官方步骤 4：`u < lastUpdateId` 的事件整条丢弃；其余按序 `apply`，
+/// 官方步骤 3：`u <= 快照 N` 的事件整条丢弃（改动已全部体现在快照中，
+/// 回放 u==N 事件在旧判据下还可能被误判 Stale）；其余按序 `apply`，
 /// 出错立即返回（调用方据 Stale 废簿重建）。
 pub(crate) fn replay_buffered(book: &mut Book, buffered: &[DepthDelta]) -> Result<(), ApplyError> {
     for delta in buffered {
-        if delta.final_update_id < book.last_update_id {
+        if delta.final_update_id <= book.last_update_id {
             continue;
         }
         book.apply(delta)?;
@@ -117,9 +118,14 @@ pub(crate) async fn subscribe_book(
     match tokio::time::timeout(BOOK_READY_TIMEOUT, ready_rx).await {
         Ok(Ok(())) => Ok(handle),
         // 首发就绪信号前任务已放弃（连续失败超限），此时簿从未同步
-        Ok(Err(_)) => Err(ExchangeError::ConnectionFailed(format!(
-            "order book 维护任务在首次同步前退出: {key}"
-        ))),
+        Ok(Err(_)) => {
+            // 维护任务已退出，这张占位簿不会再被更新；必须从表中移除，
+            // 否则调用方重试时只会拿到永不更新的死簿（占位簿留在表中=LIVE 冻结）
+            session.books.lock().expect("books poisoned").remove(&key);
+            Err(ExchangeError::ConnectionFailed(format!(
+                "order book 维护任务在首次同步前退出: {key}"
+            )))
+        }
         Err(_) => Err(ExchangeError::ConnectionFailed(format!(
             "order book {}s 内未完成首次快照同步: {key}",
             BOOK_READY_TIMEOUT.as_secs()
