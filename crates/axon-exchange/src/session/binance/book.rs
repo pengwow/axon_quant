@@ -31,7 +31,9 @@ use crate::session::binance::{
 use crate::types::{Symbol, now_ms};
 
 /// `subscribe_book` 等待首个快照同步完成的上限
-const BOOK_READY_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const BOOK_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+use std::collections::HashMap;
 /// 单次 REST 快照超时
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 /// 快照在途期间的增量缓冲上限（超出丢最旧；长缺口迟早 Stale，丢弃只是省内存）
@@ -106,16 +108,18 @@ pub(crate) async fn subscribe_book(
         client: session.client.clone(),
         snapshot_url: snapshot_url(session, &symbol),
         book: handle.clone(),
+        books: session.books.clone(),
         event_tx: session.event_tx.clone(),
         shutdown: session.shutdown.clone(),
     };
-    session
-        .book_handles
-        .lock()
-        .await
-        .push(tokio::spawn(task.run(Some(ready_tx))));
+    // Arc 包住 JoinHandle：同一句柄既要留档 disconnect 时统一 abort，又要在
+    // 超时臂就地 abort（tokio 1.35 的 JoinHandle 非 Clone，不能两处各持一份）
+    let task_join = Arc::new(tokio::spawn(task.run(Some(ready_tx))));
+    session.book_handles.lock().await.push(task_join.clone());
 
-    match tokio::time::timeout(BOOK_READY_TIMEOUT, ready_rx).await {
+    // 用会话字段而非模块常量：错误消息（下方超时臂）与字段同源，测试也
+    // 需要覆写字段来缩短等待
+    match tokio::time::timeout(session.book_ready_timeout, ready_rx).await {
         Ok(Ok(())) => Ok(handle),
         // 首发就绪信号前任务已放弃（连续失败超限），此时簿从未同步
         Ok(Err(_)) => {
@@ -126,10 +130,17 @@ pub(crate) async fn subscribe_book(
                 "order book 维护任务在首次同步前退出: {key}"
             )))
         }
-        Err(_) => Err(ExchangeError::ConnectionFailed(format!(
-            "order book {}s 内未完成首次快照同步: {key}",
-            BOOK_READY_TIMEOUT.as_secs()
-        ))),
+        Err(_) => {
+            // 超时时任务通常仍在重试轮转：abort + 移除占位簿，与 Ok(Err) 分支
+            // 同口径。否则死簿滞留表中，此后每次 subscribe 都幂等命中这张
+            // 永不更新的空盘口（last_update_id=0），调用方无从感知。
+            task_join.abort();
+            session.books.lock().expect("books poisoned").remove(&key);
+            Err(ExchangeError::ConnectionFailed(format!(
+                "order book {}s 内未完成首次快照同步: {key}",
+                session.book_ready_timeout.as_secs()
+            )))
+        }
     }
 }
 
@@ -162,6 +173,8 @@ struct BookMaintenance {
     client: reqwest::Client,
     snapshot_url: String,
     book: Arc<RwLock<Book>>,
+    /// books 表句柄：最终放弃时清掉自己那片占位簿，防死簿滞留表中
+    books: Arc<std::sync::Mutex<HashMap<String, Arc<RwLock<Book>>>>>,
     event_tx: mpsc::Sender<ExchangeEvent>,
     shutdown: Arc<Notify>,
 }
@@ -205,6 +218,7 @@ impl BookMaintenance {
                         );
                         // 首发就绪信号尚未发出：丢弃 sender，等待方收到 RecvError 即失败
                         drop(ready.take());
+                        self.cleanup_own_placeholder();
                         return;
                     }
                     tracing::warn!(
@@ -424,6 +438,20 @@ impl BookMaintenance {
         }
     }
 
+    /// 清掉自己在 books 表里的占位簿：只在自己仍是当前条目时移除
+    /// （ptr_eq），不误删后来者重新插入的新簿。
+    fn cleanup_own_placeholder(&self) {
+        let mut table = self.books.lock().expect("books poisoned");
+        let key = self.symbol.to_string();
+        if table
+            .get(&key)
+            .map(|entry| Arc::ptr_eq(entry, &self.book))
+            .unwrap_or(false)
+        {
+            table.remove(&key);
+        }
+    }
+
     /// REST 快照（`lastUpdateId` + 双侧档位）
     async fn fetch_snapshot(&self) -> Result<Snapshot, ExchangeError> {
         let resp = self.client.get(&self.snapshot_url).send().await?;
@@ -589,5 +617,95 @@ mod tests {
         );
         // 第一条已应用、第二条被拒（簿整体作废，由调用方重建）
         assert_eq!(book.last_update_id, 101);
+    }
+
+    /// 不可达端点的合约配置：WS/REST 全部本地拒绝连接，维护任务只会连败
+    fn dead_book_config() -> crate::types::ExchangeConfig {
+        use crate::types::{ExchangeConfig, ExchangeId, RateLimitConfig, ReconnectConfig};
+        ExchangeConfig {
+            exchange_id: ExchangeId::Binance,
+            api_key: "k".into(),
+            api_secret: "s".into(),
+            passphrase: None,
+            testnet: true,
+            rest_base_url: "http://127.0.0.1:9".into(),
+            // 保留 binancefuture 域名以按合约口径完成端点推断
+            ws_url: "wss://stream.binancefuture.com/ws".into(),
+            rate_limit: RateLimitConfig {
+                requests_per_second: 1000,
+                orders_per_minute: 6000,
+                ws_messages_per_second: 50,
+            },
+            reconnect: ReconnectConfig {
+                max_retries: 1,
+                initial_backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_millis(100),
+                backoff_multiplier: 2.0,
+                circuit_breaker_threshold: 100,
+                circuit_breaker_reset: Duration::from_secs(60),
+            },
+            proxy: None,
+        }
+    }
+
+    /// 回归守卫（0.28.0 审查 #2）：首次快照同步超时后必须 abort 维护任务并
+    /// 移除占位簿，否则死簿滞留 books 表，后续 subscribe 幂等命中返回
+    /// 静默空盘口（best_bid/best_ask 永远 None）。
+    #[tokio::test]
+    async fn subscribe_book_timeout_removes_dead_placeholder() {
+        let mut session = BinanceSession::new(dead_book_config()).await.unwrap();
+        // 推断完成后覆写为本地不可达 WS，避免测试命中真实网络
+        session.config.ws_url = "ws://127.0.0.1:9/ws".into();
+        session.book_ready_timeout = Duration::from_millis(300);
+
+        let err = subscribe_book(&session, Symbol::new("BTC/USDT")).await;
+        let msg = match err {
+            Err(ExchangeError::ConnectionFailed(m)) => m,
+            other => panic!("预期首次同步失败，实际 {other:?}"),
+        };
+        assert!(msg.contains("未完成首次快照同步"));
+
+        // 超时臂已移除占位簿：重试不再幂等命中死簿，可重新走完整订阅链
+        assert!(session.books.lock().expect("books poisoned").is_empty());
+    }
+
+    /// 放弃路径的清理只删自己的占位簿：后来者重新插入的新簿不能被误删
+    #[test]
+    fn cleanup_removes_only_own_placeholder() {
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        let book = Arc::new(RwLock::new(snapshot_book()));
+        let task = BookMaintenance {
+            symbol: Symbol::new("BTC/USDT"),
+            stream_symbol: "btcusdt@depth".into(),
+            ws_url: "ws://127.0.0.1:9".into(),
+            proxy: None,
+            client: reqwest::Client::new(),
+            snapshot_url: "http://127.0.0.1:9/fapi/v1/depth".into(),
+            book: book.clone(),
+            books: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            event_tx,
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+        };
+        let table = task.books.clone();
+
+        // 自己在表中 → 清理
+        table
+            .lock()
+            .unwrap()
+            .insert("BTC/USDT".into(), task.book.clone());
+        task.cleanup_own_placeholder();
+        assert!(table.lock().unwrap().is_empty());
+
+        // 后来者占了位 → 自己的清理必须跳过
+        let newcomer = Arc::new(RwLock::new(snapshot_book()));
+        table
+            .lock()
+            .unwrap()
+            .insert("BTC/USDT".into(), newcomer.clone());
+        task.cleanup_own_placeholder();
+        assert!(Arc::ptr_eq(
+            table.lock().unwrap().get("BTC/USDT").unwrap(),
+            &newcomer
+        ));
     }
 }

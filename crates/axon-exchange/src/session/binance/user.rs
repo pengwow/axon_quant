@@ -517,7 +517,26 @@ pub(crate) fn order_update_from_raw(v: &serde_json::Value) -> Option<OrderUpdate
     })
 }
 
-/// 只留尾部 6 位，日志里不出现完整订单号
+/// 只留尾部 6 位，日志里不出现完整订单号。
+///
+/// 外部系统可能经 c 字段透传非 ASCII 客户端单号，字节下标硬切若落在
+/// 多字节字符边界内会 panic（user 流监督任务内无 catch_unwind，panic 即
+/// 假活）：get 切片失败时退回原串，仅日志变长，不改变控制流。
 fn tail6(value: &str) -> &str {
-    &value[value.len().saturating_sub(6)..]
+    value.get(value.len().saturating_sub(6)..).unwrap_or(value)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tail6_handles_multibyte_without_panic() {
+        use super::tail6;
+        // len-6=1 落在首个"中"（字节 0-2）区段中间：旧行为字节硬切必 panic，
+        // 新行为退回原串（仅日志变长）
+        assert_eq!(tail6("中c中"), "中c中");
+        // len-6 恰在字符边界（"ab中中中"长 11，5 是第二个"中"的起点）：正常截尾
+        assert_eq!(tail6("ab中中中"), "中中");
+        assert_eq!(tail6("中中中中"), "中中");
+        assert_eq!(tail6("abcdefgh"), "cdefgh");
+    }
 }

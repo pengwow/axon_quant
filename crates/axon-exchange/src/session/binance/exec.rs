@@ -59,11 +59,13 @@ impl BinanceSession {
             return Err(ExchangeError::ConnectionFailed("not connected".into()));
         }
 
-        // 记录 client_order_id -> symbol，供后续撤单使用
-        self.order_symbols
-            .lock()
-            .await
-            .insert(order.client_order_id.to_string(), order.symbol.to_string());
+        // 记录 client_order_id -> 归一 symbol（BTCUSDT 连写口径），供撤单直拼
+        // query。若存 BASE/QUOTE 原始形态，撤单的 `symbol=BTC/USDT` 必被
+        // -1121 拒；这里与 amend_to_binance_params 等其余参与者同口径。
+        self.order_symbols.lock().await.insert(
+            order.client_order_id.to_string(),
+            binance_rest_symbol(&order.symbol).to_string(),
+        );
 
         // 数量按 LOT_SIZE stepSize floor 量化：策略权益换算的 f64 长尾数量
         // （如 0.00489318...）未量化会被交易所 -1111 拒绝。拉不到 stepSize
@@ -867,6 +869,70 @@ mod tests {
             time_in_force: TimeInForce::Gtc,
             meta: HashMap::new(),
         }
+    }
+
+    /// 回归守卫（0.28.0 审查 #1）：send_order 写入 order_symbols 的必须是
+    /// 归一 symbol（BTCUSDT 连写口径）。若存 `BTC/USDT` 原始形态，
+    /// cancel_order 以 `symbol=BTC/USDT` 直拼 query 必被交易所 -1121 拒。
+    /// DELETE mock 按 `symbol=BTCUSDT` 匹配：旧实现映射未归一时撤单 404，
+    /// 测试失败暴露登记口径 regression。
+    #[tokio::test]
+    async fn cancel_uses_normalized_symbol_written_by_send_order() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/exchangeInfo"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "symbols": [{
+                    "symbol": "BTCUSDT",
+                    "status": "TRADING",
+                    "filters": [{"filterType": "LOT_SIZE", "stepSize": "0.001"}]
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v3/order"))
+            .and(query_param("symbol", "BTCUSDT"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"orderId": 42})),
+            )
+            .mount(&server)
+            .await;
+        let cid = Uuid::new_v4();
+        Mock::given(method("DELETE"))
+            .and(path("/api/v3/order"))
+            .and(query_param("symbol", "BTCUSDT"))
+            .and(query_param("origClientOrderId", cid.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "orderId": 42,
+                "clientOrderId": cid.to_string(),
+                "status": "CANCELED"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let session = connected_spot_session(&server.uri()).await;
+        let order = Order {
+            // client_order_id 必须显式覆盖：结构体更新语法会继承 base_order
+            // 内部新生成的随机 uuid，导致 send 写入的映射键与 cancel 查询键不同
+            client_order_id: OrderId(cid),
+            price: Some(Decimal::from_str("50000").unwrap()),
+            ..base_order(OrderType::Limit)
+        };
+        session
+            .send_order(
+                order,
+                TriggerParams {
+                    stop_price: None,
+                    callback_rate: None,
+                    working_type: None,
+                },
+            )
+            .await
+            .unwrap();
+        // 撤单成功（expect(1) 校验 DELETE 确实以 BTCUSDT 发出）
+        session.cancel_order(OrderId(cid)).await.unwrap();
     }
 
     #[test]

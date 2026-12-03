@@ -108,9 +108,11 @@ pub struct BinanceSession {
     /// take_event_rx 的单次配发（Mutex<Option<_>> 支撑 &self 签名）
     event_rx: Mutex<Option<Receiver<ExchangeEvent>>>,
     /// 订单簿手柄表（symbol → 共享簿）。std Mutex：subscribe_book 临界区内无 await
-    books: std::sync::Mutex<HashMap<String, Arc<tokio::sync::RwLock<axon_book::Book>>>>,
+    books: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::RwLock<axon_book::Book>>>>>,
+    /// order book 首次快照同步的就绪超时：生产 15s；单独字段便于测试注入短值
+    book_ready_timeout: std::time::Duration,
     /// 订单簿维护任务句柄（disconnect 时统一 abort，避免孤儿任务继续重连）
-    book_handles: Mutex<Vec<JoinHandle<()>>>,
+    book_handles: Mutex<Vec<Arc<JoinHandle<()>>>>,
 }
 
 impl BinanceSession {
@@ -149,7 +151,8 @@ impl BinanceSession {
             kline_interval: Arc::new(std::sync::Mutex::new("1m".to_string())),
             event_tx,
             event_rx: Mutex::new(Some(event_rx)),
-            books: std::sync::Mutex::new(HashMap::new()),
+            books: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            book_ready_timeout: book::BOOK_READY_TIMEOUT,
             book_handles: Mutex::new(Vec::new()),
         })
     }
@@ -281,6 +284,11 @@ impl ExchangeSession for BinanceSession {
                 // user stream 起不来就等于拿不到成交回报，不能假装连接成功。
                 *self.connected.lock().await = false;
                 self.shutdown.notify_waiters();
+                // 与下方 established 失败分支同口径：行情监督任务一并停掉，
+                // 失败间隔期内不应留孤儿任务继续重连
+                if let Some(handle) = self.market_stream_handle.lock().await.take() {
+                    handle.abort();
+                }
                 return Err(err);
             }
             // 等回报流真正建立再返回：否则「已连接」之后头几秒的订单回报会静默丢失。
@@ -343,7 +351,8 @@ impl ExchangeSession for BinanceSession {
             handle.abort();
         }
         // 停掉订单簿维护任务并清空手柄表：遗留簿已无增量来源，重连后重新订阅建簿
-        let book_tasks: Vec<JoinHandle<()>> = self.book_handles.lock().await.drain(..).collect();
+        let book_tasks: Vec<Arc<JoinHandle<()>>> =
+            self.book_handles.lock().await.drain(..).collect();
         for handle in book_tasks {
             handle.abort();
         }
