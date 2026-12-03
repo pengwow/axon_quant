@@ -159,15 +159,21 @@ pub trait StrategyHost: Send {
     /// Host 名称（日志 / 诊断用）
     fn name(&self) -> &str;
 
-    /// 收市事件决策入口
+    /// 收市事件决策入口（必需）
     fn on_event(&mut self, ev: &BarClosedEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent>;
+
+    // 以下均为默认空实现（0.28+ 事件地基），现有 bar 策略无需改动：
+    // fn on_trade(&mut self, ev: &TradeEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent>;
+    // fn on_quote(&mut self, ev: &QuoteEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent>;
+    // fn on_order(&mut self, ev: &OrderEventView, ctx: &HostCtx) -> Vec<OrderIntent>;
+    // fn on_fill(&mut self, ev: &FillEventView, ctx: &HostCtx) -> Vec<OrderIntent>;
 }
 ```
 
 这个签名透露两件事：
 
-- **输入只有收市 bar 事件与只读账面快照**：`&BarClosedEvent` 是决策触发器，`&HostCtx`（持仓 / 权益 / 最新价三件只读视图，第 3 步后回填，见 §2）是决策的全部账面信息，除此之外什么都没有；
-- **没有订单回执回调入口**：返回值是 `Vec<OrderIntent>`（往下游塞意图），trait 上不存在 `on_order_update` / `on_fill` 之类的方法。trait 文档另写死两条纪律（原话）："`on_event` 只在**收市**事件被调用，一 bar 一次"；"返回**空 `Vec<OrderIntent>` 表示「维持上次生效的目标」**，不是平仓"——空返回与 `resolve_hold` 的衔接见 §2。
+- **bar 决策输入只有收市 bar 事件与只读账面快照**：`&BarClosedEvent` 是 `on_event` 的触发器，`&HostCtx`（持仓 / 权益 / 最新价 / 盘口快照 / 事件时间）是决策上下文；tick/quote 与订单回报走独立的可选回调，不改变 bar 主路径。
+- **bar 主路径的纪律不变**：返回值是 `Vec<OrderIntent>`（往下游塞意图）；trait 文档写死"`on_event` 只在**收市**事件被调用，一 bar 一次"与"返回**空 `Vec<OrderIntent>` 表示「维持上次生效的目标」**，不是平仓"。新增的 `on_trade` / `on_quote` / `on_order` / `on_fill` 均为默认空实现：行情回调仅在非重演期且品种可归因时触发；Order/Fill 在账务入账后回调，重演期不触发；回调返回的意图复用同一 sink 提交与计数口径，`SetTarget` 仍等到 bar 末 `finish_bar` 才落地。
 
 ### 生命周期五段归属
 
@@ -179,7 +185,7 @@ pub trait StrategyHost: Send {
 | 下单 | 内核 | 第 6 步 `finish_bar` 一次落地（`SetTarget` 在 submit 时只登记目标，bar 末统一 rebalance） |
 | 撮合 | sink（`BacktestSink` / `PaperSink` / `LiveSink`） | 模式差异全部隔离在实现里 |
 | 记账（持仓 / 权益） | `KernelCore` 内部 engine | 策略侧不可见 |
-| 告知策略 | 下一 bar `HostCtx` 快照回填 | 不是回调 |
+| 告知策略 | bar 快照回填 + 可选事件回调 | `on_event` 仍由下一 bar 驱动；Order/Fill 在入账后另走 `on_order`/`on_fill`（默认空实现） |
 
 撮合段与记账段不是文档口径，而是源码写明的边界：sink 模块注释（`crates/axon-kernel/src/sink.rs`）原话——"`ExecutionSink` 是「意图 → 成交/回报」的唯一出口：回测 / paper / live 三档撮合精度的差异全部收敛在实现里，主回路不感知"；`KernelCore`（`crates/axon-kernel/src/core.rs`）是"内核侧的 `BacktestEngine` 代理"，模块注释原话——"内核自己**不记账**——撮合、现金、持仓、保证金、资金费全部复用 `BacktestEngine`"，内核补的只有三样编排状态：前向填充的最新价、最终生效目标、强平品种快照。
 

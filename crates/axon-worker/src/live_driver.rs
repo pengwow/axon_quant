@@ -59,7 +59,7 @@ use crate::pump::{Gap, KernelPump};
 use crate::reconcile::{
     LocalSnapshot, ReconcileConfig, ReconcileReport, VenueSnapshot, reconcile, resume_guard,
 };
-use crate::risk_check::{EngineRiskCheck, RiskHandle};
+use crate::risk_check::{EngineRiskCheck, EventRiskLimits, RiskHandle};
 
 /// 行情 fan-out 通道容量：满即丢新增行情（tick 节奏下不会触顶）
 const FANOUT_CHANNEL_CAPACITY: usize = 4096;
@@ -111,6 +111,8 @@ pub struct LiveDriver {
     /// B3 风控：start 时注入 LiveSink 的配置（None = 默认 AllowAllRisk，
     /// 行为同接线前）；`f64` 是单品种仓名义额上限，`None` 表示不做名义额检查
     risk: Option<(RiskConfig, Option<f64>)>,
+    /// 事件驱动额外限制（频率/价格带）；仅在注入 risk 时生效
+    event_risk_limits: Option<EventRiskLimits>,
     /// start 成功后的引擎句柄，上层经它回灌当日盈亏（联动熔断）/ 跨日清零
     risk_handle: Option<RiskHandle>,
     /// 起跑时对交易所残留持仓的策略（Adopt 接管 / Reject 拒绝）
@@ -193,6 +195,7 @@ impl LiveDriver {
             kernel: None,
             risk: None,
             risk_handle: None,
+            event_risk_limits: None,
             existing_positions,
             min_notional: 0.0,
             event_rx,
@@ -214,6 +217,12 @@ impl LiveDriver {
     /// 非消耗版装配（pyo3 绑定层复用）：driver 已在锁里，无法走 consuming builder
     pub fn set_risk(&mut self, config: RiskConfig, max_position_value: Option<f64>) {
         self.risk = Some((config, max_position_value));
+    }
+
+    /// 设置事件驱动额外限制（频率/价格带）；需先 `with_risk`/`set_risk`。
+    /// resume 恢复路径不装配策略，因此该配置不影响恢复对账语义。
+    pub fn set_event_risk_limits(&mut self, limits: EventRiskLimits) {
+        self.event_risk_limits = Some(limits);
     }
 
     /// 非消耗版装配（pyo3 绑定层复用）：设置单笔订单最小名义价值预检（USDT，0 = 关闭）
@@ -308,7 +317,10 @@ impl LiveDriver {
         // B3：有风控配置则装配 EngineRiskCheck 并留出句柄供 pnl 回灌；
         // 无配置保持 AllowAllRisk（opt-in，行为不变）
         let sink = if let Some((risk_config, max_position_value)) = self.risk.take() {
-            let (check, handle) = EngineRiskCheck::new(risk_config, max_position_value);
+            let (mut check, handle) = EngineRiskCheck::new(risk_config, max_position_value);
+            if let Some(limits) = self.event_risk_limits.take() {
+                check = check.with_event_limits(limits);
+            }
             self.risk_handle = Some(handle);
             sink.with_risk(Box::new(check))
         } else {

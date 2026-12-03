@@ -110,19 +110,34 @@ impl KernelPump {
         while let Ok(msg) = self.rx.try_recv() {
             let events = match msg {
                 WsMessage::Kline(kline) => self.on_kline(&kline, &mut batch.skipped_duplicates),
-                WsMessage::Trade(trade) => vec![Event::MarketData(MarketDataEvent::new(
-                    0,
-                    nanos(trade.timestamp_ms),
-                    MarketDataPayload::Tick(Tick::new(
-                        nanos(trade.timestamp_ms),
-                        Price::from_f64(trade.price.as_f64()),
-                        Quantity::from_f64(trade.quantity.as_f64()),
-                        match trade.side {
-                            WsSide::Buy => Side::Buy,
-                            WsSide::Sell => Side::Sell,
-                        },
-                    )),
-                ))],
+                WsMessage::Trade(trade) => {
+                    // 交易所逐笔成交自带 symbol：解析后随事件携带，策略回调
+                    // 不再依赖"最近一根 bar"猜测品种。解析失败则丢弃并告警。
+                    let instrument = self
+                        .instrument_mode
+                        .instrument(&instrument_key_for(&trade.symbol.0));
+                    if instrument.base().as_str().is_empty()
+                        || instrument.quote().as_str().is_empty()
+                    {
+                        tracing::warn!(symbol = %trade.symbol, "kernel pump: 无法解析交易对，丢弃 trade");
+                        Vec::new()
+                    } else {
+                        vec![Event::MarketData(MarketDataEvent::with_instrument(
+                            0,
+                            nanos(trade.timestamp_ms),
+                            instrument,
+                            MarketDataPayload::Tick(Tick::new(
+                                nanos(trade.timestamp_ms),
+                                Price::from_f64(trade.price.as_f64()),
+                                Quantity::from_f64(trade.quantity.as_f64()),
+                                match trade.side {
+                                    WsSide::Buy => Side::Buy,
+                                    WsSide::Sell => Side::Sell,
+                                },
+                            )),
+                        ))]
+                    }
+                }
                 WsMessage::Depth(depth) => self.on_depth(&depth),
                 WsMessage::OrderUpdate(update) => {
                     // TODO(M5): 细化成 Event::Order / Event::Fill —— 需要 OMS
@@ -370,6 +385,13 @@ impl KernelPump {
             tracing::debug!(symbol = %depth.symbol, "kernel pump: 盘口单边为空，跳过");
             return Vec::new();
         }
+        let instrument = self
+            .instrument_mode
+            .instrument(&instrument_key_for(&depth.symbol.0));
+        if instrument.base().as_str().is_empty() || instrument.quote().as_str().is_empty() {
+            tracing::warn!(symbol = %depth.symbol, "kernel pump: 无法解析交易对，丢弃 depth");
+            return Vec::new();
+        }
         // 交易所给出的 bids 降序 / asks 升序与 `OrderBookSnapshot` 契约一致，不重排
         let bids = depth
             .bids
@@ -391,9 +413,10 @@ impl KernelPump {
                 )
             })
             .collect();
-        vec![Event::MarketData(MarketDataEvent::new(
+        vec![Event::MarketData(MarketDataEvent::with_instrument(
             0,
             nanos(depth.timestamp_ms),
+            instrument,
             MarketDataPayload::OrderBookSnapshot(OrderBookSnapshot {
                 timestamp: nanos(depth.timestamp_ms),
                 bids,

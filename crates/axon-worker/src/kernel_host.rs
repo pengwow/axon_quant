@@ -242,6 +242,7 @@ mod tests {
             positions: HashMap::new(),
             equity: 100_000.0,
             last_price: HashMap::from([(inst.clone(), 100.0)]),
+            ..HostCtx::default()
         }
     }
 

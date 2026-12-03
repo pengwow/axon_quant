@@ -13,6 +13,14 @@ pub struct MarketDataEvent {
     pub seq: u64,
     /// 事件时间戳
     pub timestamp: Timestamp,
+    /// 事件所属品种（可选）
+    ///
+    /// 历史原因：`Tick` / `OrderBookSnapshot` 载荷自身不带品种，paper 的报价
+    /// 归因曾依赖"最近一根 BarClosed"。实时交易所消息（Trade/Depth）自带
+    /// symbol，pump 解析后写入本字段，使事件回调无需猜测品种。
+    /// `BarClosed` 的品种仍以 payload 内字段为准；旧 journal 无此键时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<Instrument>,
     /// 事件载荷
     pub payload: MarketDataPayload,
 }
@@ -50,6 +58,22 @@ impl MarketDataEvent {
         Self {
             seq,
             timestamp,
+            instrument: None,
+            payload,
+        }
+    }
+
+    /// 附带品种构造（实时 pump 的 Trade/Depth 使用）
+    pub fn with_instrument(
+        seq: u64,
+        timestamp: Timestamp,
+        instrument: Instrument,
+        payload: MarketDataPayload,
+    ) -> Self {
+        Self {
+            seq,
+            timestamp,
+            instrument: Some(instrument),
             payload,
         }
     }

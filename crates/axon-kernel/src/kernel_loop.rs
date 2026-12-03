@@ -29,7 +29,10 @@ use axon_core::{
 use crate::KernelError;
 use crate::core::{KernelConfig, KernelCore, symbol_key};
 use crate::event::{close_time, interval_to_nanos};
-use crate::host::{HostCtx, StrategyHost};
+use crate::host::{
+    BookSnapshot, FillEventView, HostCtx, OrderEventView, OrderIntent, QuoteEvent, StrategyHost,
+    TradeEvent,
+};
 use crate::journal::{Journal, JournalEntry};
 use crate::lifecycle::BarLifecycle;
 use crate::persist::{JOURNAL_FORMAT_VERSION, RunManifest};
@@ -641,6 +644,13 @@ impl Kernel {
         Ok(())
     }
 
+    /// 基准/测试用：直接驱动单个事件的 dispatch，不经过队列、不写 journal、
+    /// 不做 finalize。生产代码不应调用。
+    #[doc(hidden)]
+    pub fn dispatch_for_bench(&mut self, ev: Event) -> Result<(), KernelError> {
+        self.dispatch(ev)
+    }
+
     /// 分发单个事件
     ///
     /// **journal 不在这里写**：本方法处理的多是 sink 派生出来的事件（订单 / 成交 /
@@ -649,8 +659,10 @@ impl Kernel {
     ///
     /// 顺序固定（设计文档 4.3）：
     /// 1. 行情先给 sink（live 更新盘口），产出事件回流队列（普通 push，不记 journal）；
-    /// 2. `BarClosed` 进网格屏障，帧齐才走 per-bar 编排；
-    /// 3. 订单 / 成交 / 标记 / 资金费转交账务本体（push + step 排空）；
+    /// 2. `BarClosed` 进网格屏障，帧齐才走 per-bar 编排；Tick/Depth 在 sink 之后
+    ///    触发对应 host 回调（仅非重演期、且品种可可靠归因）；
+    /// 3. 订单 / 成交 / 标记 / 资金费转交账务本体（push + step 排空），Order/Fill
+    ///    入账后触发 host 回调（重演期不触发，避免恢复时产生策略副作用）；
     /// 4. 系统事件只记录，不决策。
     fn dispatch(&mut self, ev: Event) -> Result<(), KernelError> {
         if let Event::MarketData(md) = &ev {
@@ -688,21 +700,167 @@ impl Kernel {
                     )?;
                     self.queue.push_batch(out);
                 }
+                return Ok(());
+            }
+
+            // Tick / Depth：实时策略回调。重演期跳过——这些事件的派生策略意图
+            // 未写入 journal，重演无法保证与首跑一致，触发回调反而会在恢复时
+            // 产生新的下单副作用。
+            if self.replaying {
+                return Ok(());
+            }
+            let Some(instrument) = md.instrument.as_ref() else {
+                // 旧 journal / 手工构造的事件没有品种归属：不猜测，维持仅 sink
+                // 可见的旧行为（paper 的 active 品种归因仍在 sink 内生效）。
+                tracing::debug!(
+                    timestamp = md.timestamp.nanos,
+                    "kernel: 行情事件缺少 instrument，跳过策略回调"
+                );
+                return Ok(());
+            };
+            self.ctx.event_time_ns = md.timestamp.nanos;
+            match &md.payload {
+                MarketDataPayload::Tick(tick) => {
+                    let view = TradeEvent {
+                        instrument,
+                        ts: md.timestamp.nanos,
+                        price: tick.price.as_f64(),
+                        quantity: tick.quantity.as_f64(),
+                        is_buy: tick.side == axon_core::Side::Buy,
+                    };
+                    let mut intents = Vec::new();
+                    for host in &mut self.hosts {
+                        intents.extend(host.on_trade(&view, &self.ctx));
+                    }
+                    self.submit_callback_intents(intents)?;
+                }
+                MarketDataPayload::OrderBookSnapshot(book) => {
+                    // 事件携带的全量簿可能超过策略需要的档数：转换为限档快照
+                    // 后同时更新 ctx.books，保证 on_quote 与后续 bar 决策同源。
+                    let snapshot = Self::snapshot_from_core(book, BOOK_DEPTH_LIMIT);
+                    self.ctx.books.insert(instrument.clone(), snapshot.clone());
+                    let view = QuoteEvent {
+                        instrument,
+                        ts: md.timestamp.nanos,
+                        book: &snapshot,
+                    };
+                    let mut intents = Vec::new();
+                    for host in &mut self.hosts {
+                        intents.extend(host.on_quote(&view, &self.ctx));
+                    }
+                    self.submit_callback_intents(intents)?;
+                }
+                _ => {}
             }
             return Ok(());
         }
 
-        if matches!(
-            ev,
-            Event::Order(_) | Event::Fill(_) | Event::Mark(_) | Event::Funding(_)
-        ) {
+        if let Event::Order(order_ev) = &ev {
+            // push_event 会 move 整个事件：先克隆回调所需数据。订单事件频率低，
+            // 克隆一次 OrderAction 的成本可接受。
+            let view = OrderEventView {
+                order_id: order_ev.order_id,
+                ts: order_ev.timestamp.nanos,
+                action: order_ev.action.clone(),
+            };
+            self.core.push_event(ev);
+            self.core.drain();
+            if !self.replaying {
+                self.refresh_ctx(view.ts);
+                let mut intents = Vec::new();
+                for host in &mut self.hosts {
+                    intents.extend(host.on_order(&view, &self.ctx));
+                }
+                self.submit_callback_intents(intents)?;
+            }
+            return Ok(());
+        }
+
+        if let Event::Fill(fill_ev) = &ev {
+            // 同上：先拷贝标量视图，再 move 事件入账。
+            let view = FillEventView {
+                ts: fill_ev.timestamp.nanos,
+                price: fill_ev.trade.price.as_f64(),
+                quantity: fill_ev.trade.quantity.as_f64(),
+                buyer_order_id: fill_ev.trade.buyer_order_id,
+                seller_order_id: fill_ev.trade.seller_order_id,
+            };
+            self.core.push_event(ev);
+            self.core.drain();
+            if !self.replaying {
+                self.refresh_ctx(view.ts);
+                let mut intents = Vec::new();
+                for host in &mut self.hosts {
+                    intents.extend(host.on_fill(&view, &self.ctx));
+                }
+                self.submit_callback_intents(intents)?;
+            }
+            return Ok(());
+        }
+
+        if matches!(ev, Event::Mark(_) | Event::Funding(_)) {
             self.core.push_event(ev);
             self.core.drain();
         }
         // Event::System / 未来新增变体：记录不决策
         Ok(())
     }
+
+    /// 用账务核心的最新账户视图刷新 ctx（bar / Order / Fill 后调用）
+    fn refresh_ctx(&mut self, ts_ns: i64) {
+        self.ctx.equity = self.core.equity();
+        self.ctx.positions = self.core.positions();
+        self.ctx.last_price = self.core.last_price_map();
+        self.ctx.event_time_ns = ts_ns;
+    }
+
+    /// 回调意图的唯一提交口
+    ///
+    /// 与 bar 决策共用 [`ExecutionSink::submit`]（因此风控、SetTarget 换算、
+    /// 计数口径完全一致）；回调路径不做帧预算分配，也不立即 rebalance。
+    fn submit_callback_intents(&mut self, intents: Vec<OrderIntent>) -> Result<(), KernelError> {
+        if intents.is_empty() {
+            return Ok(());
+        }
+        for intent in intents {
+            self.lifecycle.count_intent();
+            let out = self.sink.submit(intent, &mut self.core, &self.ctx)?;
+            self.queue.push_batch(out);
+        }
+        Ok(())
+    }
+
+    /// core 全量簿 → kernel 限档快照（只复制前 `depth` 档）
+    fn snapshot_from_core(book: &axon_core::OrderBookSnapshot, depth: usize) -> BookSnapshot {
+        BookSnapshot {
+            timestamp: book.timestamp.nanos,
+            bids: book
+                .bids
+                .iter()
+                .take(depth)
+                .map(|level| crate::BookLevel {
+                    price: level.price.as_f64(),
+                    quantity: level.quantity.as_f64(),
+                })
+                .collect(),
+            asks: book
+                .asks
+                .iter()
+                .take(depth)
+                .map(|level| crate::BookLevel {
+                    price: level.price.as_f64(),
+                    quantity: level.quantity.as_f64(),
+                })
+                .collect(),
+            // core 快照没有序号字段；worker 装配层可另行注入带序号的实时簿
+            sequence: None,
+        }
+    }
 }
+
+/// 策略可见的盘口档数上限：控制每次事件的值复制成本，足够 top-of-book 与
+/// 浅层不平衡类特征；更深的需求应由特征侧自行维护增量簿。
+const BOOK_DEPTH_LIMIT: usize = 20;
 
 #[cfg(test)]
 mod tests {
@@ -718,7 +876,7 @@ mod tests {
     use super::*;
     use crate::InstrumentMode;
     use crate::event::BarClosedEvent;
-    use crate::host::{HostCtx, OrderIntent};
+    use crate::host::{HostCtx, OrderIntent, OrderSpec};
     use crate::pump::{GridFrame, build_frames};
     use crate::sink::{BacktestSink, NullSink};
 
@@ -2024,5 +2182,351 @@ mod tests {
         });
         // 只验证不 panic（日志兜底由 tracing 承载，无法在此断言）
         kernel.flush_quality_sidecar();
+    }
+
+    // ---- 事件回调（P0 G1/G3/G4）----
+
+    /// 记录各类回调，并可选择在 on_trade 时返回一个 Submit 意图
+    struct EventHost {
+        log: Arc<Mutex<Vec<String>>>,
+        submit_on_trade: bool,
+    }
+
+    impl StrategyHost for EventHost {
+        fn name(&self) -> &str {
+            "event-host"
+        }
+
+        fn on_event(&mut self, _ev: &BarClosedEvent<'_>, _ctx: &HostCtx) -> Vec<OrderIntent> {
+            self.log.lock().unwrap().push("bar".to_string());
+            Vec::new()
+        }
+
+        fn on_trade(&mut self, ev: &TradeEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent> {
+            self.log.lock().unwrap().push(format!(
+                "trade:{}:{}:{}:book={}",
+                ev.instrument.base(),
+                ev.price,
+                ev.quantity,
+                ctx.books.len()
+            ));
+            if self.submit_on_trade {
+                vec![OrderIntent::Submit(OrderSpec {
+                    instrument: ev.instrument.clone(),
+                    side: Side::Buy,
+                    quantity: Quantity::from_f64(1.0),
+                    price: Some(Price::from_f64(ev.price)),
+                })]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn on_quote(&mut self, ev: &QuoteEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent> {
+            self.log.lock().unwrap().push(format!(
+                "quote:{}:{}:{}:books={}",
+                ev.instrument.base(),
+                ev.book.bids.len(),
+                ev.book.asks.len(),
+                ctx.books.len()
+            ));
+            Vec::new()
+        }
+
+        fn on_order(&mut self, ev: &OrderEventView, _ctx: &HostCtx) -> Vec<OrderIntent> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("order:{}", ev.order_id));
+            Vec::new()
+        }
+
+        fn on_fill(&mut self, ev: &FillEventView, _ctx: &HostCtx) -> Vec<OrderIntent> {
+            self.log.lock().unwrap().push(format!(
+                "fill:{}:{}:{}",
+                ev.price, ev.quantity, ev.buyer_order_id
+            ));
+            Vec::new()
+        }
+    }
+
+    fn attributed_market(ts: i64, payload: MarketDataPayload) -> Event {
+        Event::MarketData(MarketDataEvent::with_instrument(
+            0,
+            Timestamp::from_nanos(ts),
+            btc(),
+            payload,
+        ))
+    }
+
+    fn tick_event(ts: i64) -> Event {
+        attributed_market(
+            ts,
+            MarketDataPayload::Tick(Tick::new(
+                Timestamp::from_nanos(ts),
+                Price::from_f64(100.0),
+                Quantity::from_f64(2.0),
+                Side::Buy,
+            )),
+        )
+    }
+
+    fn quote_event(ts: i64) -> Event {
+        use axon_core::{OrderBookLevel, OrderBookSnapshot};
+        attributed_market(
+            ts,
+            MarketDataPayload::OrderBookSnapshot(OrderBookSnapshot {
+                timestamp: Timestamp::from_nanos(ts),
+                bids: vec![OrderBookLevel::new(
+                    Price::from_f64(99.5),
+                    Quantity::from_f64(3.0),
+                )],
+                asks: vec![OrderBookLevel::new(
+                    Price::from_f64(100.5),
+                    Quantity::from_f64(4.0),
+                )],
+            }),
+        )
+    }
+
+    #[test]
+    fn test_trade_and_quote_callbacks_reach_host() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut kernel = empty_kernel();
+        kernel.add_host(Box::new(EventHost {
+            log: log.clone(),
+            submit_on_trade: false,
+        }));
+
+        kernel
+            .enqueue_external(tick_event(START + 1), None)
+            .unwrap();
+        kernel
+            .enqueue_external(quote_event(START + 2), None)
+            .unwrap();
+        kernel.run().unwrap();
+
+        let entries = log.lock().unwrap();
+        assert_eq!(entries.len(), 2, "tick 与 quote 各一次：{entries:?}");
+        assert!(entries[0].starts_with("trade:BTC:100:2"), "{entries:?}");
+        // on_trade 时 books 尚未注入；on_quote 时 ctx.books 已含本品种
+        assert!(entries[0].ends_with("book=0"), "{entries:?}");
+        assert_eq!(entries[1], "quote:BTC:1:1:books=1");
+    }
+
+    #[test]
+    fn test_market_event_without_instrument_skips_callback() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut kernel = empty_kernel();
+        kernel.add_host(Box::new(EventHost {
+            log: log.clone(),
+            submit_on_trade: false,
+        }));
+
+        // 旧格式（无 instrument）：只给 sink，不猜品种、不回调
+        kernel
+            .enqueue_external(
+                market(
+                    START + 1,
+                    MarketDataPayload::Tick(Tick::new(
+                        Timestamp::from_nanos(START + 1),
+                        Price::from_f64(100.0),
+                        Quantity::from_f64(1.0),
+                        Side::Buy,
+                    )),
+                ),
+                None,
+            )
+            .unwrap();
+        kernel.run().unwrap();
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_bar_event_does_not_fire_trade_callback() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut kernel = empty_kernel();
+        kernel.add_host(Box::new(EventHost {
+            log: log.clone(),
+            submit_on_trade: false,
+        }));
+        kernel.enqueue_external(bar_closed(START), None).unwrap();
+        kernel.run().unwrap();
+        assert_eq!(log.lock().unwrap().as_slice(), ["bar"]);
+    }
+
+    #[test]
+    fn test_order_and_fill_callbacks_reach_host() {
+        use axon_core::event::fill::FillEvent;
+        use axon_core::event::order::{OrderAction, OrderEvent};
+        use axon_core::market::Trade;
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut kernel = empty_kernel();
+        kernel.add_host(Box::new(EventHost {
+            log: log.clone(),
+            submit_on_trade: false,
+        }));
+
+        kernel.queue.push(Event::Order(OrderEvent {
+            seq: 0,
+            timestamp: Timestamp::from_nanos(START),
+            order_id: 42,
+            action: OrderAction::Cancelled(42),
+        }));
+        kernel.queue.push(Event::Fill(FillEvent::new(
+            0,
+            Timestamp::from_nanos(START + 1),
+            Trade::new(
+                Timestamp::from_nanos(START + 1),
+                Price::from_f64(101.0),
+                Quantity::from_f64(5.0),
+                42,
+                0,
+            ),
+        )));
+        kernel.run().unwrap();
+
+        let entries = log.lock().unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0], "order:42");
+        assert_eq!(entries[1], "fill:101:5:42");
+    }
+
+    #[test]
+    fn test_callback_intent_is_submitted_and_counted() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut kernel = Kernel::new(KernelConfig::default(), Box::new(BacktestSink::new()));
+        kernel.add_host(Box::new(EventHost {
+            log,
+            submit_on_trade: true,
+        }));
+
+        kernel
+            .enqueue_external(tick_event(START + 1), None)
+            .unwrap();
+        let result = kernel.run().unwrap();
+        assert_eq!(result.orders_submitted, 1, "回调 Submit 必须计入总数");
+    }
+
+    /// on_fill 返回 SetTarget：只登记目标，finish_bar 前不得成交
+    struct SetTargetOnFillHost;
+
+    impl StrategyHost for SetTargetOnFillHost {
+        fn name(&self) -> &str {
+            "set-target-on-fill"
+        }
+
+        fn on_event(&mut self, _ev: &BarClosedEvent<'_>, _ctx: &HostCtx) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+
+        fn on_fill(&mut self, _ev: &FillEventView, _ctx: &HostCtx) -> Vec<OrderIntent> {
+            vec![OrderIntent::SetTarget {
+                instrument: btc(),
+                target_ratio: 0.5,
+            }]
+        }
+    }
+
+    #[test]
+    fn test_callback_set_target_waits_for_finish_bar() {
+        use axon_core::event::fill::FillEvent;
+        use axon_core::market::Trade;
+
+        let config = KernelConfig {
+            initial_cash: 10_000.0,
+            ..KernelConfig::default()
+        };
+        let mut kernel = Kernel::new(config, Box::new(BacktestSink::new()));
+        kernel.add_host(Box::new(SetTargetOnFillHost));
+        kernel.core.update_last_price(&btc(), 100.0);
+        kernel.core.begin_bar_multi();
+
+        kernel.queue.push(Event::Fill(FillEvent::new(
+            0,
+            Timestamp::from_nanos(START),
+            Trade::new(
+                Timestamp::from_nanos(START),
+                Price::from_f64(100.0),
+                Quantity::from_f64(1.0),
+                1,
+                0,
+            ),
+        )));
+        // step 只处理这一条 Fill；回调登记 SetTarget，但不 rebalance
+        assert!(kernel.step().unwrap());
+        assert_eq!(
+            kernel.core.get_position(&btc()),
+            0.0,
+            "finish_bar 前不得成交"
+        );
+        assert_eq!(kernel.lifecycle.orders_submitted(), 1);
+
+        kernel.sink.finish_bar(&mut kernel.core).unwrap();
+        kernel.core.drain();
+        assert!(
+            kernel.core.get_position(&btc()) > 0.0,
+            "finish_bar 后目标应按既有语义落地"
+        );
+    }
+
+    /// 回调链终止性：on_order/on_fill 即使返回意图，也不会自我递归。
+    ///
+    /// 使用 NullSink：submit 不产生派生事件，队列在有限步内排空。若未来回调
+    /// 把每个派生事件再次同步派发，本测试会栈溢出或挂起（由测试超时兜底）。
+    struct AlwaysIntentOnOrderHost;
+
+    impl StrategyHost for AlwaysIntentOnOrderHost {
+        fn name(&self) -> &str {
+            "always-intent-on-order"
+        }
+
+        fn on_event(&mut self, _ev: &BarClosedEvent<'_>, _ctx: &HostCtx) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+
+        fn on_order(&mut self, ev: &OrderEventView, _ctx: &HostCtx) -> Vec<OrderIntent> {
+            vec![OrderIntent::Cancel(ev.order_id)]
+        }
+    }
+
+    #[test]
+    fn test_order_callback_chain_terminates() {
+        use axon_core::event::order::{OrderAction, OrderEvent};
+
+        let mut kernel = empty_kernel();
+        kernel.add_host(Box::new(AlwaysIntentOnOrderHost));
+        kernel.queue.push(Event::Order(OrderEvent {
+            seq: 0,
+            timestamp: Timestamp::from_nanos(START),
+            order_id: 7,
+            action: OrderAction::Cancelled(7),
+        }));
+        // 有限步内排空；NullSink 对 Cancel 返回空事件
+        kernel.run().unwrap();
+        assert_eq!(kernel.lifecycle.orders_submitted(), 1);
+    }
+
+    #[test]
+    fn test_order_callbacks_suppressed_during_replay() {
+        use axon_core::event::order::{OrderAction, OrderEvent};
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut kernel = empty_kernel();
+        kernel.add_host(Box::new(EventHost {
+            log: log.clone(),
+            submit_on_trade: false,
+        }));
+        kernel.replaying = true;
+        kernel.queue.push(Event::Order(OrderEvent {
+            seq: 0,
+            timestamp: Timestamp::from_nanos(START),
+            order_id: 9,
+            action: OrderAction::Cancelled(9),
+        }));
+        kernel.run().unwrap();
+        assert!(log.lock().unwrap().is_empty(), "重演期不得触发订单策略回调");
+        assert_eq!(kernel.lifecycle.orders_submitted(), 0);
     }
 }

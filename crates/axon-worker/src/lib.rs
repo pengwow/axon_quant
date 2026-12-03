@@ -33,7 +33,7 @@ pub use live_driver::{ExistingPositions, LiveDriver};
 /// B3 风控接线：`EngineRiskCheck` 把 axon-risk 引擎接进内核 RiskCheck 接缝
 pub mod risk_check;
 
-pub use risk_check::{EngineRiskCheck, RiskHandle};
+pub use risk_check::{EngineRiskCheck, EventRiskLimits, RiskHandle};
 
 /// 纸面驱动：Kernel + KernelPump + PaperSink 装配（M6 paper 接线）
 pub mod paper_driver;

@@ -87,7 +87,10 @@ pub mod sink;
 pub use aggregator::BarAggregator;
 pub use core::{InstrumentMode, KernelConfig, KernelCore, SeedLiquidity};
 pub use event::{BarClosedEvent, close_time, interval_to_nanos};
-pub use host::{HostCtx, OrderId, OrderIntent, OrderSpec, StrategyHost};
+pub use host::{
+    BookLevel, BookSnapshot, FillEventView, HostCtx, OrderEventView, OrderId, OrderIntent,
+    OrderSpec, QuoteEvent, StrategyHost, TradeEvent,
+};
 pub use journal::{Journal, JournalEntry};
 pub use kernel_loop::{Kernel, KernelResult, ProgressCb};
 pub use lifecycle::BarLifecycle;

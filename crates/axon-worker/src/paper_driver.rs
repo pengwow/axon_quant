@@ -44,7 +44,7 @@ use crate::backtest::instrument_key_for;
 use crate::exchange_gateway::ExchangeGateway;
 use crate::live_sink::LiveOrderGateway;
 use crate::pump::{Gap, KernelPump};
-use crate::risk_check::{EngineRiskCheck, RiskHandle};
+use crate::risk_check::{EngineRiskCheck, EventRiskLimits, RiskHandle};
 
 /// 行情 fan-out 通道容量（与 `live_driver` 同值：tick 节奏下不会触顶）
 const FANOUT_CHANNEL_CAPACITY: usize = 4096;
@@ -84,6 +84,8 @@ pub struct PaperDriver {
     /// B3 风控：start 时注入 PaperSink 的配置（None = 默认 AllowAllRisk，
     /// 行为同接线前）；`f64` 是单品种仓名义额上限，`None` 表示不做名义额检查
     risk: Option<(RiskConfig, Option<f64>)>,
+    /// 事件驱动额外限制（频率/价格带）；仅在注入 risk 时生效
+    event_risk_limits: Option<EventRiskLimits>,
     /// start 成功后的引擎句柄，上层经它回灌当日盈亏（联动熔断）/ 跨日清零
     risk_handle: Option<RiskHandle>,
 }
@@ -136,6 +138,7 @@ impl PaperDriver {
             next_seq: 0,
             risk: None,
             risk_handle: None,
+            event_risk_limits: None,
         })
     }
 
@@ -151,6 +154,12 @@ impl PaperDriver {
     /// 非消耗版装配（pyo3 绑定层复用）：driver 已在锁里，无法走 consuming builder
     pub fn set_risk(&mut self, config: RiskConfig, max_position_value: Option<f64>) {
         self.risk = Some((config, max_position_value));
+    }
+
+    /// 设置事件驱动额外限制（频率/价格带）；需先 `with_risk`/`set_risk`。
+    /// 不调用时这些规则全部关闭，保持既有行为。
+    pub fn set_event_risk_limits(&mut self, limits: EventRiskLimits) {
+        self.event_risk_limits = Some(limits);
     }
 
     /// start 成功后的风控引擎句柄（未注入风控时为 None）
@@ -181,7 +190,10 @@ impl PaperDriver {
         // 上层回灌当日盈亏；无配置保持 AllowAllRisk（opt-in，行为不变）
         let mut sink = PaperSink::new();
         if let Some((risk_config, max_position_value)) = self.risk.take() {
-            let (check, handle) = EngineRiskCheck::new(risk_config, max_position_value);
+            let (mut check, handle) = EngineRiskCheck::new(risk_config, max_position_value);
+            if let Some(limits) = self.event_risk_limits.take() {
+                check = check.with_event_limits(limits);
+            }
             sink = sink.with_risk(Box::new(check));
             self.risk_handle = Some(handle);
         }

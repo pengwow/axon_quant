@@ -159,15 +159,22 @@ pub trait StrategyHost: Send {
     /// Host name (for logging / diagnostics)
     fn name(&self) -> &str;
 
-    /// Decision entry point for bar-closed events
+    /// Decision entry point for bar-closed events (required)
     fn on_event(&mut self, ev: &BarClosedEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent>;
+
+    // The following all have default empty implementations (event foundation);
+    // existing bar strategies do not need to change:
+    // fn on_trade(&mut self, ev: &TradeEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent>;
+    // fn on_quote(&mut self, ev: &QuoteEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent>;
+    // fn on_order(&mut self, ev: &OrderEventView, ctx: &HostCtx) -> Vec<OrderIntent>;
+    // fn on_fill(&mut self, ev: &FillEventView, ctx: &HostCtx) -> Vec<OrderIntent>;
 }
 ```
 
 The signature reveals two things:
 
-- **The inputs are only the closed-bar event and a read-only book snapshot**: `&BarClosedEvent` is the decision trigger; `&HostCtx` (three read-only views — positions / equity / last price — back-filled after step 3, see §2) is the entire book information available to a decision. Nothing else.
-- **There is no order-receipt callback entry point**: the return value is `Vec<OrderIntent>` (pushing intents downstream); the trait has no `on_order_update` / `on_fill`-style methods. The trait docs also pin down two disciplines (verbatim): "`on_event` is called only on **bar-closed** events, once per bar"; "returning an **empty `Vec<OrderIntent>` means 'keep the last effective target'**, not close the position" — how the empty return ties into `resolve_hold` is in §2.
+- **Bar decisions still take only the closed-bar event and a read-only context**: `&BarClosedEvent` triggers `on_event`; `&HostCtx` carries positions / equity / last price / book snapshots / event time. Tick/quote and order reports go through separate optional callbacks and do not alter the bar main path.
+- **The bar-path disciplines are unchanged**: the return value is `Vec<OrderIntent>`; "`on_event` is called only on **bar-closed** events, once per bar" and "an **empty `Vec<OrderIntent>` means 'keep the last effective target'**, not close" still hold. The new `on_trade` / `on_quote` / `on_order` / `on_fill` methods default to empty implementations. Market-data callbacks fire only outside replay and when the instrument is attributable; Order/Fill callbacks fire after accounting and are suppressed during replay. Intents returned from callbacks use the same sink submission and counter; `SetTarget` still lands only at `finish_bar`.
 
 ### Five Lifecycle Stages and Their Owners
 
@@ -179,7 +186,7 @@ Split an order's journey from "idea" to "booked" and the five stages are owned a
 | order placement | kernel | lands once in step 6 `finish_bar` (`SetTarget` only registers the target at submit time; rebalance happens uniformly at bar end) |
 | matching | sink (`BacktestSink` / `PaperSink` / `LiveSink`) | all mode differences are isolated inside implementations |
 | bookkeeping (positions / equity) | the engine inside `KernelCore` | invisible to the strategy side |
-| informing the strategy | next bar's `HostCtx` snapshot back-fill | not a callback |
+| informing the strategy | bar snapshot back-fill + optional event callbacks | `on_event` remains bar-driven; Order/Fill additionally go through `on_order`/`on_fill` after accounting (empty by default) |
 
 The matching and bookkeeping stages are not a documentation convention but a boundary written in source: the sink module comment (`crates/axon-kernel/src/sink.rs`) verbatim — "`ExecutionSink` is the sole exit from 'intent → fills/reports': the differences in matching fidelity across the backtest / paper / live tiers all converge inside implementations; the main loop is unaware"; and `KernelCore` (`crates/axon-kernel/src/core.rs`) is "the kernel-side proxy for the `BacktestEngine`", its module comment verbatim — "the kernel itself does **no bookkeeping** — matching, cash, positions, margin, and funding fees are all reused from the `BacktestEngine`". The kernel itself adds only three pieces of orchestration state: forward-filled last prices, final effective targets, and liquidated-instrument snapshots.
 

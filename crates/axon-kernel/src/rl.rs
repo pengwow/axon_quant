@@ -304,6 +304,7 @@ mod tests {
             positions: [(btc(), position)].into_iter().collect(),
             equity,
             last_price: [(btc(), price)].into_iter().collect(),
+            ..HostCtx::default()
         }
     }
 
