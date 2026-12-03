@@ -129,13 +129,15 @@ fn args_to_order_spec(
     args: &PlaceOrderArgs,
     ex_symbol: String,
 ) -> Result<ExOrderSpec, ExchangeError> {
-    // client_order_id 从 extras 取(LLM 可透传),缺省自动生成 Uuid v7
-    let client_order_id = args
-        .extras
-        .get("client_order_id")
-        .and_then(|v| v.as_str())
-        .and_then(|s| uuid::Uuid::parse_str(s).ok())
-        .map_or_else(OrderId::new, OrderId);
+    // client_order_id 从 extras 取(LLM 可透传),缺省自动生成 Uuid v7；
+    // 提供了但不是合法 UUID 直接拒绝——静默换成随机 id 会让调用方记录的 cid
+    // 与实际下单 cid 脱钩，回报与审计都对不上（0.28.0 审查 #11）
+    let client_order_id = match args.extras.get("client_order_id").and_then(|v| v.as_str()) {
+        Some(s) => OrderId(uuid::Uuid::parse_str(s).map_err(|_| {
+            ExchangeError::ParseError(format!("client_order_id 不是合法 UUID: {s}"))
+        })?),
+        None => OrderId::new(),
+    };
 
     Ok(ExOrderSpec {
         client_order_id,
@@ -262,6 +264,9 @@ fn map_exchange_error(e: ExchangeError) -> TradingError {
         ExchangeError::ApiError { code, message } => {
             TradingError::Backend(format!("exchange api error [{}]: {}", code, message))
         }
+        // 参数解析失败（quantity/price/client_order_id）是调用方传参问题，
+        // 归 InvalidArguments 而非 Backend（0.28.0 审查 #11）
+        ExchangeError::ParseError(msg) => TradingError::InvalidArguments(msg),
         other => TradingError::Backend(other.to_string()),
     }
 }
@@ -621,6 +626,32 @@ mod tests {
         let args = make_args(OrderSide::Buy, f64::NAN, Some(50000.0));
         let result = args_to_order_spec(&args, "BTCUSDT".into());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn args_to_order_spec_rejects_bad_client_order_id() {
+        // 验证:extras.client_order_id 不是合法 UUID 时直接报错,不静默换成随机 id
+        // （静默替换会让调用方记录的 cid 与实际下单 cid 脱钩,回报/审计对不上）
+        let mut args = make_args(OrderSide::Buy, 1.0, Some(50000.0));
+        args.extras = json!({ "client_order_id": "not-a-uuid" });
+        let err = args_to_order_spec(&args, "BTCUSDT".into()).unwrap_err();
+        match err {
+            ExchangeError::ParseError(msg) => {
+                assert!(msg.contains("not-a-uuid"), "应包含原始非法值: {}", msg);
+                assert!(msg.contains("UUID"), "应说明是 UUID 非法: {}", msg);
+            }
+            other => panic!("expected ParseError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn map_exchange_error_parse_error_maps_to_invalid_arguments() {
+        // 验证:ParseError 归 InvalidArguments（传参问题,非后端故障,0.28.0 审查 #11）
+        let e = ExchangeError::ParseError("client_order_id 不是合法 UUID: bad".into());
+        match map_exchange_error(e) {
+            TradingError::InvalidArguments(msg) => assert!(msg.contains("bad")),
+            other => panic!("expected InvalidArguments, got {:?}", other),
+        }
     }
 
     #[test]
