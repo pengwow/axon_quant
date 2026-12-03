@@ -6,6 +6,42 @@ All notable changes to AXON will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.28.0] - 2026-12-03
+
+### Added
+
+- **交易所能力域契约（`axon-exchange::ability`）**：分域能力 trait（行情流 / 执行 / 账户查询 / 衍生品）+ `ExchangeSession` 会话抽象 + `SessionProvider` 注册表；`BinanceSession` / `OkxSession` 实现四域能力，Python 侧新增 `BinanceSession` / `OkxSession` / `CapabilitySet` / `create_session` 导出（`BinanceAdapter` / `OkxAdapter` 旧名保留为 Session 类别名）
+- **`axon-book` 订单簿增量维护器**：新增 workspace crate；按 `U/u/pu` 序列校验 depth 增量（现货走 `U` 链、合约以 `pu` 链为唯一权威），断链判 `Stale` 并触发快照重建；Binance depth 增量装配接入，断链 / 清空发 `DepthDepleted`
+- **Binance 签名 REST 扩展**：新增挂单 / 历史订单 / 精确查单、原生撤单、批量撤单、全撤、资金流水、合约余额（走 `/fapi/v2/balance`）与现货余额查询；`-1021` 时间戳越界在签名通道内校准并单次重试
+- **订单类型与改单**：新增 `STOP_MARKET` / `TRAILING`；合约改单改为 Binance 原位修改语义（`PUT /fapi/v1/order`，保持同 `clientOrderId`，不生成新 cid）
+- **用户数据流全事件分类**：订单 / 账户 / 保证金预警 / `listenKey` 过期分别映射；重连完成发 `SessionRebuilt`，订阅方据此做全量快照对账
+- **标记价推流与衍生品视图**：`ExchangeEvent` 新增 `MarkPrice`（`FundingRate` 为同源预留变体），按受管品种订阅 `<symbol>@markPrice@1s`；OI 5min 轮询池；`deri_view()` 暴露 OI / 资金费最近值
+- **`AccountView` 三源合一**：`/fapi/v2/account` + 全量 `positionRisk` 聚合出逐品种保证金视图（名义价值 / 初始保证金 / 保证金率，未披露字段为 `None`）；Python 新增 `get_account_view()`
+- **WS 死流看门狗**：行情 / 用户 / 盘口三条连接统一每 30s 协议 Ping，90s 无入站帧判死流并走既有重连路径，自愈窗口从无限收敛到 ≤90s
+- **testnet E2E 直驱 18~28 步**：签名链路开仓到流水、用户事件流、改单 / 批量撤 / 查单、盘口一致性、账户总览一致性、标记价 / OI / 资金费
+- **文档**：kernel-internals 中文 / 英文全文（九步编排、宿主契约、取舍与分层语义），交易所接入 SOP（12 节，含 §11 踩坑清单）
+
+### Changed
+
+- **BREAKING**：移除 `ExchangeAdapter` trait 与 `adapters/binance.rs` 旧壳（约 3.5k 行），方法体归位 `session/binance` 四域；OKX 方法改为固有实现
+- **BREAKING**：`Ticker` / `Kline` / `Trade` / `OrderUpdate` / `DepthSnapshot` 时间字段由 `DateTime<Utc>` 改为 `timestamp_ms: i64`（统一 `now_ms()` 入口）；`Order.exchange` 字段删除
+- **BREAKING**：`ExchangeConfig` 删除 `position_endpoint` / `fapi_base_url` / `spot_base_url` 三个品牌字段，端点路由下沉 `BinanceEndpoints::from_config`；Python `ExchangeConfig` 构造同步删除三参数（旧签名传参直接 `TypeError`）
+- `ExchangeGateway` / `LiveDriver` 切换到 `ExchangeSession` 装配；下单 ACK 5s 超时经 `fetch_order` 收敛状态、不自动重试，提交失败也登记 pending ack
+- OKX session 以细粒度锁替换大临界区，减少跨 `await` 持锁
+- 源代码 / 文档 / CHANGELOG 历史叙述中的 QuantCell 项目引用改为通用表述（仅文本，逻辑零改动）
+
+### Fixed
+
+- Binance session 四处缺陷：用户流 `tail6` 非 ASCII 边界切片 panic、快照失败残留半成品死簿、`cancel` 映射漏 `client_order_id` / `price`、connect 失败遗留行情监督孤儿任务
+- 网关「命运未知」闭环：网络错误不再消耗强拉机会，迟到回报可经 `fetch_order` 收敛，避免订单状态永不收敛 / 悬单
+- 对账链路：合约余额改走 `/fapi/v2/balance`（旧路径 404）、撤单缺 `orderId` / `origClientOrderId` 时本地拒绝、现货 URL 推断、OKX 初始保证金取 `imr`
+- `axon-llm` `place_order` 的 `client_order_id` / `quantity` / `price` 解析失败由静默 Backend 错误改为 `InvalidArguments`
+- Python 包补齐会话符号导出，新增 5 项离线冒烟契约测试（顶层导出可达、`CapabilitySet` 默认全 False、离线构造 / 未知 provider / 未连接快速失败）
+
+### Removed
+
+- 设计过程文档（`docs/superpowers`、`docs/plans`）移出版本控制，改为本地 exclude 留存
+
 ## [0.27.0] - 2026-12-01
 
 ### Added
