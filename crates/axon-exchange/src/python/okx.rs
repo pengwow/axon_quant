@@ -3,7 +3,8 @@
 //! ## 与 binance.rs 的关系（Task 0.7 迁移）
 //!
 //! 旧 `PyOkxAdapter` → 冻结层 `OkxAdapter` 的直连已替换为统一会话
-//! `OkxSession`：pymethod 名字/参数/返回的 py 面 **100% 保留**，方法体改为
+//! `OkxSession`：pymethod 名字/参数/返回的 py 面 **除下方"M0 能力收窄"
+//! 显式列出者（get_depth）外全部保留**，方法体改为
 //! 委托四个能力域 trait（`ExchangeSession` → market_data / execution /
 //! account / derivatives）。模块顶部原注释中的适配仍是事实：
 //!

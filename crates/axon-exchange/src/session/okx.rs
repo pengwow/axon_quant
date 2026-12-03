@@ -104,7 +104,16 @@ impl MarketDataStream for OkxSession {
 
     fn take_market_rx(&self) -> Result<mpsc::Receiver<WsMessage>> {
         // 单派发语义与冻结层一致（见 BinanceSession 同名方法注释）。
-        Ok(self.inner.blocking_lock().market_data_rx())
+        // inner 是 tokio Mutex，不能用 blocking_lock——本方法由同步 trait
+        // 直调，可落在 async 运行时线程上，blocking_lock 会直接 panic。
+        // adapter 被异步任务短暂持有时按明确错误交还调用方重试。
+        self.inner
+            .try_lock()
+            .map_err(|_| ExchangeError::ApiError {
+                code: -1,
+                message: "market rx 暂不可取：adapter 正被其它任务持有，请稍后重试".into(),
+            })
+            .map(|guard| guard.market_data_rx())
     }
 
     fn ticker_snapshot(&self, symbol: &Symbol) -> Option<Ticker> {
