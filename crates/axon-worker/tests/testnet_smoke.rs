@@ -955,6 +955,12 @@ struct E2eReport {
     depth_depleted: u32,
     /// 步骤 25：account_view 与原始签名 REST（account/positionRisk）交叉验证一致
     margin_info_ok: bool,
+    /// 步骤 26：10s 窗口内收到的 MarkPrice 推流批次（判据 ≥1）
+    mark_price_events: u32,
+    /// 步骤 27：OI 轮询一次，openInterest > 0
+    oi_positive: bool,
+    /// 步骤 28：REST premiumIndex 与推流 r/T 字段交叉一致
+    funding_record: bool,
 }
 
 impl E2eReport {
@@ -992,6 +998,10 @@ impl E2eReport {
         println!(
             "----------- 账户总览：margin_info_ok={} -----------",
             self.margin_info_ok
+        );
+        println!(
+            "----------- 衍生推流：mark_price_events={} / oi_positive={} / funding_record={} -----------",
+            self.mark_price_events, self.oi_positive, self.funding_record
         );
         println!(
             "----------- 共 {} 步：PASS {} / FAIL {} -----------",
@@ -1077,6 +1087,9 @@ fn testnet_e2e_signed_chain() {
         book_consistent: false,
         depth_depleted: 0,
         margin_info_ok: false,
+        mark_price_events: 0,
+        oi_positive: false,
+        funding_record: false,
     };
 
     // ── 1) connect：REST ping + 双 WS 建立，带重试（链路稳定性） ────
@@ -1427,24 +1440,37 @@ fn testnet_e2e_signed_chain() {
                 // adapter 侧断言（? 只能在 async 块内用）；raw 交叉定位放在外面，
                 // position_amount 内部 block_on，不能进 runtime.block_on 嵌套
                 let adapter_out: Result<(), String> = runtime.block_on(async {
-                    let positions = session
-                        .account()
-                        .positions()
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    match positions.iter().find(|p| p.symbol.0 == SYMBOL) {
-                        Some(p) if p.side == ExchangeSide::Buy && p.quantity == filled => {
-                            println!(
-                                "[e2e]   持仓 {:?} 数量={} 均价={}",
-                                p.side, p.quantity, p.avg_entry_price
-                            );
-                            Ok(())
+                    // testnet 持仓视图复制可能滞后于成交回报（2026-12-02 轮实测：
+                    // 成交已回报、raw positionRisk 有仓，session 读视图 10s 内仍
+                    // 不含该品种），轮询等待而非单次即判；side/qty 判据本身不变。
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                    loop {
+                        let positions = session
+                            .account()
+                            .positions()
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        match positions.iter().find(|p| p.symbol.0 == SYMBOL) {
+                            Some(p) if p.side == ExchangeSide::Buy && p.quantity == filled => {
+                                println!(
+                                    "[e2e]   持仓 {:?} 数量={} 均价={}",
+                                    p.side, p.quantity, p.avg_entry_price
+                                );
+                                return Ok(());
+                            }
+                            Some(p) => {
+                                return Err(format!(
+                                    "持仓 {:?} qty={} ≠ 成交量 {}",
+                                    p.side, p.quantity, filled
+                                ));
+                            }
+                            None if tokio::time::Instant::now() >= deadline => {
+                                return Err(
+                                    "get_positions 未返回 BTCUSDT（可能吞错返空）".to_string()
+                                );
+                            }
+                            None => tokio::time::sleep(Duration::from_millis(500)).await,
                         }
-                        Some(p) => Err(format!(
-                            "持仓 {:?} qty={} ≠ 成交量 {}",
-                            p.side, p.quantity, filled
-                        )),
-                        None => Err("get_positions 未返回 BTCUSDT（可能吞错返空）".to_string()),
                     }
                 });
                 match adapter_out {
@@ -1941,18 +1967,28 @@ fn testnet_e2e_signed_chain() {
                     .await
                     .map_err(|e| e.to_string())?;
                 println!("[e2e]   cancel_all 撤销 {canceled_count} 张挂单");
-                let detail = session
-                    .execution()
-                    .fetch_order(OrderRef::by_client(ExchangeSymbol::new(SYMBOL), cid))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if !matches!(&detail.status, AdapterOrderStatus::Cancelled { .. }) {
-                    return Err(format!(
-                        "fetch_order cid…{} 状态 {:?}，期望 CANCELED",
-                        tail6(&cid.to_string()),
-                        detail.status
-                    ));
-                }
+                // testnet 读视图复制滞后于撤单回执（2026-12-02 轮实测：回执已
+                // Cancelled、间隔 <1s 的单次 fetch 仍读到 Acknowledged），轮询
+                // 等待终态而非单次即判；终态判据本身不变。
+                let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+                let detail = loop {
+                    let d = session
+                        .execution()
+                        .fetch_order(OrderRef::by_client(ExchangeSymbol::new(SYMBOL), cid))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if matches!(&d.status, AdapterOrderStatus::Cancelled { .. }) {
+                        break d;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "fetch_order cid…{} 状态 {:?}，期望 CANCELED",
+                            tail6(&cid.to_string()),
+                            d.status
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                };
                 println!(
                     "[e2e]   fetch_order cid…{} → CANCELED（orderId={}）",
                     tail6(&cid.to_string()),
@@ -2254,6 +2290,135 @@ fn testnet_e2e_signed_chain() {
         Ok(())
     }));
     report.margin_info_ok = margin_step.is_some();
+
+    // ── 26) 推流标记价（M5 步骤 26）：10s 窗口内事件口 ≥1 条 MarkPrice ────
+    // markPrice 走单品种流、随品种订阅落在市场 WS 上。E2E 到本步从未订阅市场
+    // WS（前置步骤的消息都不经事件口），故先 subscribe 再抽干存量、开 10s
+    // 窗口只数「新增」批次——连通性的实时性证明。此刻已过全部用户事件步骤，
+    // 行情/衍生流灌入通道不影响判据（满即弃）。存量最后批留作步骤 28 的
+    // funding 交叉源（窗口内若有新批则被最新批覆盖）。
+    let mut latest_mark_price: Option<serde_json::Value> = None;
+    let mut mark_price_events: u32 = 0;
+    e2e_step!(report, "推流标记价", {
+        runtime.block_on(async {
+            // Binance 对同一连接允许多次 SUBSCRIBE 追加流
+            session
+                .market_data()
+                .subscribe(ExchangeSymbol::new(SYMBOL), "1m")
+                .await
+                .map_err(|e| format!("{SYMBOL} 市场流订阅失败: {e}"))?;
+            let mut drained: u32 = 0;
+            while let Ok(ev) = event_rx.try_recv() {
+                drained += 1;
+                if let ExchangeEvent::MarkPrice { payload, .. } = ev {
+                    latest_mark_price = Some(payload);
+                }
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if wait.is_zero() {
+                    break;
+                }
+                // recv 带 deadline 剩余时长做超时：窗口满即停，不额外等一拍
+                match tokio::time::timeout(wait, event_rx.recv()).await {
+                    Ok(Some(ExchangeEvent::MarkPrice { payload, .. })) => {
+                        mark_price_events += 1;
+                        latest_mark_price = Some(payload);
+                    }
+                    Ok(Some(_)) => { /* 其他事件（对账/账户域残帧）不参与判据 */ }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            println!(
+                "[e2e]   抽干存量 {drained} 条后，10s 窗口新增 {mark_price_events} 批 MarkPrice"
+            );
+            if mark_price_events == 0 || latest_mark_price.is_none() {
+                return Err("10s 窗口内未收到新增 MarkPrice 推流事件".to_string());
+            }
+            Ok(())
+        })
+    });
+    report.mark_price_events = mark_price_events;
+
+    // ── 27) OI 轮询（M5 步骤 27a）：REST 单点拉一次，openInterest > 0 ────
+    //（计划原文把 OI 与 funding 交叉列为步骤 27 的两个判据；实现拆为 27a/27b
+    // 两个报告位，任一失败时分诊边界更清楚）
+    let oi_step = e2e_step!(
+        report,
+        "OI轮询",
+        runtime.block_on(async {
+            let oi = session
+                .derivatives()
+                .open_interest(SYMBOL)
+                .await
+                .map_err(|e| format!("{SYMBOL} open_interest: {e}"))?;
+            println!(
+                "[e2e]   {SYMBOL} openInterest = {}（ts {}）",
+                oi.contracts, oi.timestamp_ms
+            );
+            if oi.contracts == 0 {
+                return Err(format!("{SYMBOL} openInterest 为 0，轮询判据失败"));
+            }
+            Ok(())
+        })
+    );
+    report.oi_positive = oi_step.is_some();
+
+    // ── 28) funding 交叉（M5 步骤 27b）：REST premiumIndex vs 推流 r/T ────
+    // premiumIndex 是公开端点；public_get（内部 block_on）必须留在 async 块外
+    // 拉取（同 margin_view 的 signed_get 摆位）。判据：同源实时值，nextFundingTime
+    // 相等（同源整数）+ rate 绝对差 < 1e-9（推流 r 与 REST lastFundingRate 是
+    // 同一实时量的两次读数，粒度 1s；若 testnet 维护节奏带进可测差值，再实证修订）。
+    let premium = public_get(
+        &runtime,
+        &e2e_config,
+        "/fapi/v1/premiumIndex",
+        &format!("symbol={SYMBOL}"),
+    );
+    let funding_step = e2e_step!(report, "funding交叉", runtime.block_on(async {
+        let payload = latest_mark_price
+            .as_ref()
+            .ok_or("步骤 26 未缓存 MarkPrice payload，无从交叉")?;
+        let items: Vec<&serde_json::Value> = match payload {
+            serde_json::Value::Array(arr) => arr.iter().collect(),
+            v => vec![v],
+        };
+        let row = items
+            .iter()
+            .find(|i| i["s"] == SYMBOL)
+            .ok_or_else(|| format!("推流最后批次（{} 条）无 {SYMBOL} 条目", items.len()))?;
+        let ws_rate = row["r"]
+            .as_str()
+            .ok_or("推流条目缺 r 字段")?
+            .parse::<Decimal>()
+            .map_err(|e| format!("r 解析失败: {e}"))?;
+        let ws_next = row["T"].as_i64().ok_or("推流条目缺 T 字段")?;
+        let rest_rate = premium["lastFundingRate"]
+            .as_str()
+            .ok_or("premiumIndex 缺 lastFundingRate")?
+            .parse::<Decimal>()
+            .map_err(|e| format!("lastFundingRate 解析失败: {e}"))?;
+        let rest_next = premium["nextFundingTime"]
+            .as_i64()
+            .ok_or("premiumIndex 缺 nextFundingTime")?;
+        let rate_diff = (ws_rate - rest_rate).abs();
+        println!(
+            "[e2e]   funding 交叉：rate ws={ws_rate} / rest={rest_rate}（差 {rate_diff}），nextFunding ws={ws_next} / rest={rest_next}"
+        );
+        if ws_next != rest_next {
+            return Err(format!(
+                "nextFundingTime 不一致：推流 {ws_next} vs REST {rest_next}"
+            ));
+        }
+        if rate_diff >= Decimal::new(1, 9) {
+            return Err(format!(
+                "资金费率差 ≥1e-9：推流 {ws_rate} vs REST {rest_rate}（差 {rate_diff}）"
+            ));
+        }
+        Ok(())
+    }));
+    report.funding_record = funding_step.is_some();
 
     // ── 24) 收尾：清残留 + 断连（无论前面成败都执行，保证不留仓位/挂单） ────
     e2e_step!(report, "收尾清理", {
