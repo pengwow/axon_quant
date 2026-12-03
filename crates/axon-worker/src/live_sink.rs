@@ -327,6 +327,9 @@ pub struct LiveSink {
     next_order_id: u64,
     /// `BarClosed` 收盘价，仅作为市价单在 OMS 记录里的参考价
     last_price: HashMap<Instrument, f64>,
+    /// 本会话涉及的品种（下单/初始持仓注册）：用于把 OMS symbol 持仓投影回
+    /// 内核 Instrument，避免在 strategy_positions 里猜测交易对格式。
+    tracked_instruments: HashSet<Instrument>,
     /// poll 内攒下的回报状态（内核 `drain_external` 落盘 journal 用）
     pending_update_states: Vec<serde_json::Value>,
     /// poll 拉到、**尚未应用**的回报（两段式落盘后再应用，见 `poll_staged`）
@@ -359,6 +362,7 @@ impl LiveSink {
             kernel_index: HashMap::new(),
             next_order_id: 1,
             last_price: HashMap::new(),
+            tracked_instruments: HashSet::new(),
             pending_update_states: Vec::new(),
             pending_applies: Vec::new(),
             min_notional: 0.0,
@@ -378,7 +382,13 @@ impl LiveSink {
     /// fresh start 时由 [`crate::live_driver::LiveDriver::start`] 注入交易所残留持仓；resume 重演时
     /// 注入 manifest 读回的同一份，保证重演带仓起点与首跑一致。只动持仓不动 cash
     /// （cash 已由 `deposit(shadow_cash)` 钉好）。
-    pub fn with_initial_positions(self, positions: Vec<OmsPosition>) -> Self {
+    pub fn with_initial_positions(mut self, positions: Vec<OmsPosition>) -> Self {
+        for position in &positions {
+            // OMS Position 只有 symbol；用与下单相同的解析口径还原 Instrument。
+            let instrument =
+                Instrument::from_symbol(&axon_core::Symbol::from(position.symbol.as_str()));
+            self.tracked_instruments.insert(instrument);
+        }
         if !positions.is_empty() {
             self.oms.seed_initial_positions(positions);
         }
@@ -851,6 +861,16 @@ impl ExecutionSink for LiveSink {
         core: &mut KernelCore,
         ctx: &HostCtx,
     ) -> Result<Vec<Event>, KernelError> {
+        // 先登记品种，使本次及后续 strategy_positions 能投影 OMS 持仓。
+        match &intent {
+            OrderIntent::Submit(spec) => {
+                self.tracked_instruments.insert(spec.instrument.clone());
+            }
+            OrderIntent::SetTarget { instrument, .. } => {
+                self.tracked_instruments.insert(instrument.clone());
+            }
+            OrderIntent::Cancel(_) => {}
+        }
         // 风控内联点：所有意图（含 SetTarget）先过检查，拒单不下发网关。
         self.risk
             .check(&intent, ctx)
@@ -879,16 +899,26 @@ impl ExecutionSink for LiveSink {
     }
 
     fn on_market(&mut self, ev: &Event) -> Result<Vec<Event>, KernelError> {
-        // 只记录带品种的收市价：Tick / 盘口载荷不带 instrument，归因需要
-        // 「活跃品种」这类启发式，对 live 下单没有实质收益，等接 WS 泵时再说。
-        if let Event::MarketData(md) = ev
-            && let MarketDataPayload::BarClosed {
-                instrument, bar, ..
-            } = &md.payload
-            && bar.close.as_f64() > 0.0
-        {
-            self.last_price
-                .insert(instrument.clone(), bar.close.as_f64());
+        // bar 与带可靠 instrument 的 tick/depth 都更新参考价；旧事件无品种
+        // 归因时不猜测，避免多品种串价。
+        if let Event::MarketData(md) = ev {
+            let (instrument, price) = match &md.payload {
+                MarketDataPayload::BarClosed {
+                    instrument, bar, ..
+                } => (Some(instrument), bar.close.as_f64()),
+                MarketDataPayload::Tick(tick) => (md.instrument.as_ref(), tick.price.as_f64()),
+                MarketDataPayload::OrderBookSnapshot(book) => (
+                    md.instrument.as_ref(),
+                    book.mid_price().map(|p| p.as_f64()).unwrap_or(0.0),
+                ),
+                _ => (None, 0.0),
+            };
+            if let (Some(instrument), price) = (instrument, price)
+                && price > 0.0
+                && price.is_finite()
+            {
+                self.last_price.insert(instrument.clone(), price);
+            }
         }
         Ok(Vec::new())
     }
@@ -960,6 +990,19 @@ impl ExecutionSink for LiveSink {
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+
+    fn strategy_positions(&self) -> Option<HashMap<Instrument, f64>> {
+        Some(
+            self.tracked_instruments
+                .iter()
+                .map(|instrument| (instrument.clone(), self.position(instrument)))
+                .collect(),
+        )
+    }
+
+    fn strategy_last_prices(&self) -> Option<HashMap<Instrument, f64>> {
+        Some(self.last_price.clone())
     }
 }
 

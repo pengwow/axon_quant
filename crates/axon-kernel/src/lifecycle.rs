@@ -18,9 +18,10 @@
 //! 三条与 `BacktestRunner` 必须一致的语义:Hold 沿用上次生效目标;强平后 Hold
 //! 归零;多品种按帧对齐(每帧只决策「本帧有真实 bar」的品种)。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axon_core::Event;
+use axon_core::types::Instrument;
 
 use crate::KernelError;
 use crate::core::{KernelConfig, KernelCore, symbol_key};
@@ -73,6 +74,8 @@ impl BarLifecycle {
         ctx: &mut HostCtx,
         hosts: &mut [Box<dyn StrategyHost>],
         sink: &mut dyn ExecutionSink,
+        positions_override: Option<&HashMap<Instrument, f64>>,
+        last_prices_override: Option<&HashMap<Instrument, f64>>,
     ) -> Result<Vec<Event>, KernelError> {
         self.bars_processed += 1;
         let mut produced = Vec::new();
@@ -92,8 +95,12 @@ impl BarLifecycle {
         // HostCtx 回填:决策前让 Host 看到本 bar 的账户视图
         let close_ts = close_time(frame.ts, config.interval.as_str()).unwrap_or(frame.ts);
         ctx.equity = core.equity();
-        ctx.positions = core.positions();
-        ctx.last_price = core.last_price_map();
+        ctx.positions = positions_override
+            .cloned()
+            .unwrap_or_else(|| core.positions());
+        ctx.last_price = last_prices_override
+            .cloned()
+            .unwrap_or_else(|| core.last_price_map());
         ctx.event_time_ns = close_ts.nanos;
 
         // 4) 逐 BarClosed 逐 Host 决策(只对本帧有真实 bar 的品种)
@@ -279,7 +286,7 @@ mod tests {
     ) {
         let mut ctx = HostCtx::default();
         lifecycle
-            .on_bar_closed(frame, config, core, &mut ctx, hosts, sink)
+            .on_bar_closed(frame, config, core, &mut ctx, hosts, sink, None, None)
             .expect("帧编排不应失败");
     }
 

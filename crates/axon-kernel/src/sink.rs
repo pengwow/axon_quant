@@ -49,6 +49,23 @@ pub trait ExecutionSink: Send {
     /// 多品种同一帧只允许一次 rebalance，否则资金约束与 NAV 采样会重复。
     fn finish_bar(&mut self, core: &mut KernelCore) -> Result<Vec<Event>, KernelError>;
 
+    /// 策略/风控可见的持仓覆盖（可选）。
+    ///
+    /// 回测/paper 的账务在 `KernelCore`，返回 None 即可；live 的真实成交只进入
+    /// OMS，core 是影子账，若仍用 core 持仓会让"减仓"被误判为"开仓"。
+    /// LiveSink 返回按内核 Instrument 归一的 OMS 净仓。
+    fn strategy_positions(&self) -> Option<HashMap<Instrument, f64>> {
+        None
+    }
+
+    /// 策略/风控可见的最新价覆盖（可选）。
+    ///
+    /// `KernelCore` 的最新价主要由 bar 收盘更新；paper/live 的实时 tick 只
+    /// 先进 sink。若不覆盖，回调与价格带风控会继续看到上一根 bar 的收盘价。
+    fn strategy_last_prices(&self) -> Option<HashMap<Instrument, f64>> {
+        None
+    }
+
     /// 是否由 sink 记录外部交易所回报（live 档 = `true`）
     ///
     /// 打开此标志后，主回路拉回报改走两段式：[`Self::poll_staged`] 只拉取
@@ -408,6 +425,10 @@ impl ExecutionSink for PaperSink {
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+
+    fn strategy_last_prices(&self) -> Option<HashMap<Instrument, f64>> {
+        Some(self.last_price.clone())
     }
 }
 

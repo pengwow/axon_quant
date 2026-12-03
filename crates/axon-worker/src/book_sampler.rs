@@ -20,10 +20,13 @@ pub const BOOK_TTL: Duration = Duration::from_secs(30);
 /// 短暂持有，不跨事件回调。
 pub type SharedBook = Arc<RwLock<axon_book::Book>>;
 
-/// 簿取样器：记录上次成功取样的墙钟时间，负责 TTL 过期品种清理。
+/// 簿取样器：记录每个品种「最后一次序列推进」的墙钟时间，负责 TTL 过期清理。
+///
+/// 不能在每次成功读取时续期：若簿停滞（last_update_id 不变）而调用方仍每拍
+/// 取样，反复续期会让 TTL 永不触发，策略会无限使用陈旧盘口。
 #[derive(Default)]
 pub struct BookSampler {
-    last_update: HashMap<String, Instant>,
+    last_progress: HashMap<String, (u64, Instant)>,
 }
 
 impl BookSampler {
@@ -37,9 +40,10 @@ impl BookSampler {
         if guard.bids.levels.is_empty() || guard.asks.levels.is_empty() {
             return None;
         }
+        let sequence = guard.last_update_id as u64;
         let snapshot = BookSnapshot {
             // axon-book 只保留 update id，没有源事件时间；用取样时刻的墙钟
-            // 纳秒填充（仅展示用），TTL 由 `last_update` 的 Instant 独立判断。
+            // 纳秒填充（仅展示用），TTL 由 last_progress 的 Instant 独立判断。
             timestamp: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
             bids: guard
                 .bids
@@ -63,24 +67,31 @@ impl BookSampler {
                 })
                 .filter(|level| level.price.is_finite() && level.price > 0.0)
                 .collect(),
-            sequence: Some(guard.last_update_id as u64),
+            sequence: Some(sequence),
         };
-        self.last_update.insert(key.to_string(), now);
+        match self.last_progress.get(key) {
+            // 只有序号推进才视为"簿仍鲜活"；序号不变时保留最初的进展时间，
+            // 让 TTL 能在真正停滞时到期。
+            Some((last_seq, _)) if *last_seq == sequence => {}
+            _ => {
+                self.last_progress.insert(key.to_string(), (sequence, now));
+            }
+        }
         Some(snapshot)
     }
 
     /// 返回已过期、需要从 kernel 移除的品种 key。
     pub fn expired_keys(&self, now: Instant) -> Vec<String> {
-        self.last_update
+        self.last_progress
             .iter()
-            .filter(|(_, last)| now.duration_since(**last) > BOOK_TTL)
+            .filter(|(_, (_, last))| now.duration_since(*last) > BOOK_TTL)
             .map(|(key, _)| key.clone())
             .collect()
     }
 
     /// 清理已移除品种的记录
     pub fn forget(&mut self, key: &str) {
-        self.last_update.remove(key);
+        self.last_progress.remove(key);
     }
 }
 
@@ -131,6 +142,23 @@ mod tests {
             sampler
                 .expired_keys(now + BOOK_TTL + Duration::from_nanos(1))
                 .contains(&"BTC/USDT".to_string())
+        );
+    }
+
+    #[test]
+    fn stalled_sequence_expires_even_with_repeated_samples() {
+        let mut sampler = BookSampler::default();
+        let shared = book();
+        let t0 = Instant::now();
+        sampler.sample("BTC/USDT", &shared, t0).expect("首次取样");
+        // 反复以更晚的 now 取样但 last_update_id 不变：不得续期
+        sampler
+            .sample("BTC/USDT", &shared, t0 + Duration::from_secs(10))
+            .expect("重复取样");
+        let expired = sampler.expired_keys(t0 + BOOK_TTL + Duration::from_nanos(1));
+        assert!(
+            expired.contains(&"BTC/USDT".to_string()),
+            "序号停滞的簿必须按首次进展时间过期：{expired:?}"
         );
     }
 

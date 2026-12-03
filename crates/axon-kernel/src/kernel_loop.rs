@@ -703,6 +703,8 @@ impl Kernel {
                     if let Some(states) = self.frame_states.remove(&frame.ts.nanos) {
                         frame.states = states;
                     }
+                    let positions_override = self.sink.strategy_positions();
+                    let prices_override = self.sink.strategy_last_prices();
                     let out = self.lifecycle.on_bar_closed(
                         &frame,
                         &self.config,
@@ -710,6 +712,8 @@ impl Kernel {
                         &mut self.ctx,
                         &mut self.hosts,
                         self.sink.as_mut(),
+                        positions_override.as_ref(),
+                        prices_override.as_ref(),
                     )?;
                     self.queue.push_batch(out);
                 }
@@ -826,11 +830,20 @@ impl Kernel {
         Ok(())
     }
 
-    /// 用账务核心的最新账户视图刷新 ctx（bar / Order / Fill 后调用）
+    /// 用账务核心的最新账户视图刷新 ctx（bar / Order / Fill / 行情回调前）
+    ///
+    /// 持仓优先采用 sink 覆盖：live 的成交进入 OMS 而非 core，只有 OMS 净仓
+    /// 才能正确区分减仓与开仓；equity/last_price 仍取 core（影子账/盯市）。
     fn refresh_ctx(&mut self, ts_ns: i64) {
         self.ctx.equity = self.core.equity();
-        self.ctx.positions = self.core.positions();
-        self.ctx.last_price = self.core.last_price_map();
+        self.ctx.positions = self
+            .sink
+            .strategy_positions()
+            .unwrap_or_else(|| self.core.positions());
+        self.ctx.last_price = self
+            .sink
+            .strategy_last_prices()
+            .unwrap_or_else(|| self.core.last_price_map());
         self.ctx.event_time_ns = ts_ns;
     }
 
@@ -867,7 +880,7 @@ mod tests {
     use crate::event::BarClosedEvent;
     use crate::host::{HostCtx, OrderIntent, OrderSpec};
     use crate::pump::{GridFrame, build_frames};
-    use crate::sink::{BacktestSink, NullSink};
+    use crate::sink::{BacktestSink, NullSink, PaperSink};
 
     const START: i64 = 1_700_000_000_000_000_000;
     const ONE_MIN: i64 = 60_000_000_000;
@@ -2570,6 +2583,39 @@ mod tests {
         assert_eq!(seen.len(), 2, "{seen:?}");
         assert_eq!(seen[0], 0.0, "第一笔回调前空仓");
         assert!(seen[1] > 0.0, "第二笔回调必须看到成交后的持仓：{seen:?}");
+    }
+
+    #[test]
+    fn test_callback_sees_latest_tick_price_from_paper_sink() {
+        struct PriceAwareHost;
+        impl StrategyHost for PriceAwareHost {
+            fn name(&self) -> &str {
+                "price-aware"
+            }
+            fn on_event(&mut self, _ev: &BarClosedEvent<'_>, _ctx: &HostCtx) -> Vec<OrderIntent> {
+                Vec::new()
+            }
+            fn on_trade(&mut self, ev: &TradeEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent> {
+                let price = ctx.last_price.get(ev.instrument).copied().unwrap_or(0.0);
+                assert_eq!(price, 200.0, "回调必须看到 sink 的实时 tick 价");
+                Vec::new()
+            }
+        }
+
+        let mut kernel = Kernel::new(KernelConfig::default(), Box::new(PaperSink::new()));
+        kernel.add_host(Box::new(PriceAwareHost));
+        // 先建立 active/bar 价 100，再由带 instrument 的 tick 更新为 200
+        kernel.queue.push(bar_closed(START));
+        kernel.queue.push(attributed_market(
+            START + 1,
+            MarketDataPayload::Tick(Tick::new(
+                Timestamp::from_nanos(START + 1),
+                Price::from_f64(200.0),
+                Quantity::from_f64(1.0),
+                Side::Buy,
+            )),
+        ));
+        kernel.run().unwrap();
     }
 
     #[test]
