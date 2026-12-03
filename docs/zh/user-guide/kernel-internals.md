@@ -91,13 +91,13 @@ ExecutionSink（登记 / 撮合 / 入账）── 结果流回内核
 
 ### 三条一致性契约
 
-CHANGELOG 0.22.0（2026-10-26）引入 axon-kernel 时的原话是："九步 per-bar 编排复刻 `axon-worker::BacktestRunner::run()` 语义"，且要求逐字段一致。落实到行为，是三条契约：
+CHANGELOG 0.22.0（2026-10-26）引入 axon-kernel 时即声明：九步 per-bar 编排复刻 `BacktestRunner` 语义；0.27.0 起又以 golden 指纹护栏守护三条执行路径逐字段一致。落实到行为，是三条契约：
 
 1. **Hold 沿用上次生效目标**；
 2. **强平后 Hold 归零**；
 3. **多品种按帧对齐**（每帧只决策本帧有真实 bar 的品种）。
 
-这三条是 conformance 门禁与内核单测的守护对象：改九步的任何一步，必须先过 `tests/conformance`。
+这三条由内核单测（含 Hold 双分支测试）与 conformance 门禁 / golden 指纹护栏共同守护：改九步的任何一步，都必须先过这些守护再合入。
 
 ### Python 最小示例：意图式宿主
 
