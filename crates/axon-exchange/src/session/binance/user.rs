@@ -234,12 +234,34 @@ async fn run_user_stream(
             LISTEN_KEY_KEEPALIVE,
         );
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // M6 死流看门狗：user 流业务事件稀疏（不下单可以几分钟无一根业务帧），
+        // 链路活性只能靠自己的协议层 Ping——每 WS_PING_INTERVAL 发一次，对端栈
+        // 自动回 Pong 刷新 StallWatch；WS_STALL_TIMEOUT 无任何入站帧即判死流。
+        let mut stall = super::StallWatch::new();
+        let mut ws_ping = interval_at(
+            tokio::time::Instant::now() + super::WS_PING_INTERVAL,
+            super::WS_PING_INTERVAL,
+        );
         // 服务端明确说过 key 失效 / 续期连续失败：下一轮必须重新 POST
         let mut need_new_key = false;
 
         loop {
             tokio::select! {
                 _ = shutdown.notified() => break,
+                _ = ws_ping.tick() => {
+                    // 本地写失败只意味着 TCP 已断（读侧也会很快感知），break 走重连
+                    if let Err(err) = write.send(Message::Ping(Vec::new())).await {
+                        tracing::warn!(error = %err, "Binance user data stream: 发 Ping 失败");
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(stall.deadline()) => {
+                    tracing::warn!(
+                        timeout_secs = super::WS_STALL_TIMEOUT.as_secs(),
+                        "Binance user data stream 死流超时（连接在但入站静止），主动断开重连"
+                    );
+                    break;
+                }
                 _ = keepalive.tick() => {
                     // 续期失败立刻做短重试（不是等下一个 25 分钟）：listenKey 只有
                     // 60 分钟寿命，等下一轮再试就已经过期了。
@@ -276,6 +298,11 @@ async fn run_user_stream(
                     }
                 }
                 message = read.next() => {
+                    // 任意成功入站帧（业务事件 / 服务器 Ping / 本方 Pong）都证明
+                    // 链路活着：先刷新看门狗再分类，落到任何现有分支都不重复处理
+                    if matches!(message, Some(Ok(_))) {
+                        stall.on_frame();
+                    }
                     match message {
                         Some(Ok(Message::Text(text))) => {
                             match serde_json::from_str::<serde_json::Value>(&text) {

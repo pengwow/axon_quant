@@ -425,6 +425,48 @@ pub(crate) async fn open_ws(
     Ok(ws_stream.split())
 }
 
+/// 主动 Ping 周期（三条 WS 连接共用）：协议层 Ping 由对端 WS 栈按 RFC 6455
+/// 自动回 Pong，**与业务订阅无关**——零订阅的连接每周期也必有 Pong 入站，
+/// 因此 stall 看门狗不会把空闲连接误判成死流。
+pub(crate) const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 死流判定阈值（三条 WS 连接共用）
+///
+/// 中间盒静默吞半开连接时：TCP 无 FIN、读循环收不到任何帧、本地写 Ping 落入
+/// 内核缓冲即「成功」不报错——唯一的死流特征是入站完全静止。阈值取 3 个
+/// ping 周期：容忍偶发拥塞丢一两个 Pong，死流最多 90s 内被看门狗拉起重连。
+pub(crate) const WS_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// WS 死流看门狗（连接层健康检测，M6）
+///
+/// 用法固定为两行：读写循环每收到一个成功入站帧调 [`StallWatch::on_frame`]，
+/// select 里挂一个 `sleep_until(watch.deadline())` 分支——到点仍无入站帧即
+/// 判死流，主动断开走各自既有的重连路径（market 退避重连 / user 重建流 /
+/// book 整链重建快照）。
+pub(crate) struct StallWatch {
+    last_inbound: tokio::time::Instant,
+    timeout: std::time::Duration,
+}
+
+impl StallWatch {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_inbound: tokio::time::Instant::now(),
+            timeout: WS_STALL_TIMEOUT,
+        }
+    }
+
+    /// 收到任何成功入站帧（数据帧 / 服务器 Ping / 本方 Ping 的 Pong）时刷新
+    pub(crate) fn on_frame(&mut self) {
+        self.last_inbound = tokio::time::Instant::now();
+    }
+
+    /// 当前判定周期截止时刻：超过它仍无入站帧 = 死流
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        self.last_inbound + self.timeout
+    }
+}
+
 /// Binance REST symbol 归一：`BTC/USDT`、`ETH-USDT`、`btcusdt` → `BTCUSDT`
 ///
 /// REST 参数、缓存 key、回查过滤统一走这里；两边口径不一致会造成订单状态
@@ -606,5 +648,22 @@ mod tests {
         assert!(require_futures(true, "get_open_orders").is_ok());
         let err = require_futures(false, "get_open_orders").err().unwrap();
         assert!(matches!(err, ExchangeError::ApiError { code: -1, .. }));
+    }
+
+    /// 看门狗语义：常量关系保证阈值覆盖 ≥3 个 ping 周期（连续 2 个 ping 无响应
+    /// 仍在容忍窗内）；无入站帧时 deadline 稳定不漂移，on_frame 后向前推一整个
+    /// timeout——这是 select 的 sleep_until 分支能走到点触发的全部前提。
+    #[test]
+    fn stall_watch_refresh_deadline_and_constant_relation() {
+        assert!(WS_STALL_TIMEOUT >= WS_PING_INTERVAL * 3);
+
+        let mut watch = StallWatch::new();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let born_deadline = watch.deadline();
+        // 无帧：deadline 不随时间流逝漂移
+        assert_eq!(watch.deadline(), born_deadline);
+        // 收到入站帧：截止时刻向后推一整个 timeout
+        watch.on_frame();
+        assert!(watch.deadline() > born_deadline);
     }
 }

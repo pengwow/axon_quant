@@ -227,6 +227,11 @@ impl BookMaintenance {
     }
 
     /// 一次完整尝试：开 WS → 并发拉快照并缓冲增量 → 回放 → 发布 → 持续读流。
+    ///
+    /// M6：两个阶段都挂死流看门狗——快照阶段收不到衔接增量、稳态阶段长时间
+    /// 无 depth 变化（冷门标的盘口可以几分钟不动）时，链路活性由本连接自己的
+    /// 协议层 Ping 维持（对端栈自动回 Pong 刷新 StallWatch）；超过
+    /// [`super::WS_STALL_TIMEOUT`] 无任何入站帧即判死流，结束本次尝试走重建。
     async fn sync_once(&self, ready: &mut Option<oneshot::Sender<()>>) -> Attempt {
         let (mut sink, mut read) = match open_ws(&self.ws_url, self.proxy.as_deref()).await {
             Ok(pair) => pair,
@@ -248,6 +253,11 @@ impl BookMaintenance {
                 applied: false,
             };
         }
+        let mut stall = super::StallWatch::new();
+        let mut ws_ping = tokio::time::interval_at(
+            tokio::time::Instant::now() + super::WS_PING_INTERVAL,
+            super::WS_PING_INTERVAL,
+        );
 
         // 快照与增量并发：快照在途时到达的 depthUpdate 必须先缓存，否则丢衔接事件
         let snapshot = tokio::time::timeout(SNAPSHOT_TIMEOUT, self.fetch_snapshot());
@@ -273,6 +283,10 @@ impl BookMaintenance {
                     }
                 }
                 msg = read.next() => {
+                    // 任意成功入站帧（衔接增量 / 服务器 Ping / Pong）刷新看门狗
+                    if matches!(msg, Some(Ok(_))) {
+                        stall.on_frame();
+                    }
                     match msg {
                         Some(Ok(Message::Text(text))) => {
                             if let Some(delta) =
@@ -306,6 +320,19 @@ impl BookMaintenance {
                         _ => {}
                     }
                 }
+                _ = ws_ping.tick() => {
+                    // 快照阶段的活性敲钟：写失败由读侧很快感知，这里不额外处理
+                    let _ = sink.send(Message::Ping(Vec::new())).await;
+                }
+                _ = tokio::time::sleep_until(stall.deadline()) => {
+                    return Attempt::Ended {
+                        reason: format!(
+                            "快照阶段死流超时（{}s 无入站帧）",
+                            super::WS_STALL_TIMEOUT.as_secs()
+                        ),
+                        applied: false,
+                    };
+                }
                 _ = self.shutdown.notified() => return Attempt::Stop,
             }
         };
@@ -323,11 +350,16 @@ impl BookMaintenance {
             let _ = tx.send(());
         }
 
-        // 持续读流（本轮唯一稳态）：apply 校验在前，失败不改簿
+        // 持续读流（本轮唯一稳态）：apply 校验在前，失败不改簿。
+        // 稳态阶段同挂看门狗：冷门标的 depth 可以几分钟无变化，活性由本连接
+        // 自己的 Ping → 对端 Pong 维护（每次 Pong 都会刷新 stall）。
         loop {
             tokio::select! {
                 _ = self.shutdown.notified() => return Attempt::Stop,
                 msg = read.next() => {
+                    if matches!(msg, Some(Ok(_))) {
+                        stall.on_frame();
+                    }
                     match msg {
                         None => {
                             return Attempt::Ended {
@@ -375,6 +407,18 @@ impl BookMaintenance {
                         }
                         _ => {}
                     }
+                }
+                _ = ws_ping.tick() => {
+                    let _ = sink.send(Message::Ping(Vec::new())).await;
+                }
+                _ = tokio::time::sleep_until(stall.deadline()) => {
+                    return Attempt::Ended {
+                        reason: format!(
+                            "稳态死流超时（{}s 无入站帧）",
+                            super::WS_STALL_TIMEOUT.as_secs()
+                        ),
+                        applied: true,
+                    };
                 }
             }
         }

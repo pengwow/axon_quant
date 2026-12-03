@@ -145,13 +145,16 @@ impl BinanceSession {
         Ok(())
     }
 
-    /// Ping 保活任务：定时向 ws 写入 ping 帧，断线时退出
+    /// Ping 保活任务：定时向 ws 写入 ping 帧，断线时退出。
+    ///
+    /// 对端 WS 栈按 RFC 6455 自动回 Pong（与订阅无关），Pong 到达读循环即刷新
+    /// StallWatch（M6 死流看门狗）——本任务只负责敲钟，判定在读循环侧。
     fn spawn_ping_task(
         writer: Arc<Mutex<super::rest::WsSink>>,
         shutdown: Arc<Notify>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let mut ticker = interval(Duration::from_secs(30));
+            let mut ticker = interval(super::WS_PING_INTERVAL);
             loop {
                 tokio::select! {
                     _ = shutdown.notified() => break,
@@ -172,6 +175,10 @@ impl BinanceSession {
     /// M5：文本消息先经 deri 分流（markPrice 推流 → 事件口），未命中才走
     /// 行情解析。deri 事件走 try_send——时效性信息，事件通道满时丢弃本条
     /// 绝不背压阻塞 WS 读循环（与行情通道丢帧同哲学）。
+    ///
+    /// M6：死流看门狗——任何成功入站帧（数据帧 / 服务器 Ping / 本方 Ping 的
+    /// Pong）刷新 StallWatch；超过 [`super::WS_STALL_TIMEOUT`] 无入站帧即判死流
+    /// （半开连接的唯一可靠特征），主动 return 走上方监督任务的清理 + 重连。
     async fn run_read_loop(
         mut ws_read: super::rest::WsRead,
         tx: mpsc::Sender<WsMessage>,
@@ -181,11 +188,23 @@ impl BinanceSession {
         ticker_cache: Arc<std::sync::Mutex<HashMap<String, Ticker>>>,
         shutdown: Arc<Notify>,
     ) {
+        let mut stall = super::StallWatch::new();
         loop {
             tokio::select! {
                 _ = shutdown.notified() => return,
+                _ = tokio::time::sleep_until(stall.deadline()) => {
+                    tracing::warn!(
+                        timeout_secs = super::WS_STALL_TIMEOUT.as_secs(),
+                        "Binance 行情 WS 死流超时（连接在但入站静止），主动断开重连"
+                    );
+                    return;
+                }
                 msg = ws_read.next() => {
                     let Some(msg) = msg else { return; };
+                    // Err 说明 TCP 层已报错，交给下方分支走断线路径，无需刷新看门狗
+                    if msg.is_ok() {
+                        stall.on_frame();
+                    }
                     match msg {
                         Ok(Message::Text(text)) => {
                             if let Some(deri_event) = super::deri_stream::parse_deri_event(&text) {
