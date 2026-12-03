@@ -1,9 +1,9 @@
 # Kernel Internals: Nine-Step Orchestration and the Strategy Contract
 
-> Applies to: AXON v0.22.1+ ── Readers: strategy developers / platform integrators
+> Applicable version: AXON v0.22.1+ ── Readers: strategy developers / platform integrators
 > Prerequisites: [Architecture Overview](architecture.md) (system overview), [Strategy Development Pipeline](strategy-development.md) (getting started)
 
-## Three questions this page answers
+## The Three Questions This Page Answers
 
 **① What is the nine-step orchestration?**
 Whenever a batch of closed bars arrives, the kernel does not run a two-step "compute signal → place order": it always walks a fixed nine steps (snapshot → decision → budget → execution → funding → margin check …). In one sentence: the nine-step orchestration is the per-bar main-loop skeleton of the kernel's `BarLifecycle::on_bar_closed`, and the step order itself is the semantics. Expanded in **§2**.
@@ -14,9 +14,9 @@ Once a strategy emits an intent, order registration, matching and booking, and s
 **③ What does "event-driven" actually mean?**
 Not polling, and not placing orders directly inside strategy callbacks. In one sentence: "event-driven" means the main loop is advanced by the `EventQueue` on "bar closed" events, and hosts only emit intents for bars that have closed. The precise meaning is in **§5**.
 
-## The nine-step orchestration
+## The Nine-Step Orchestration
 
-### Position in the main loop
+### Position in the Main Loop
 
 The event pipeline of the outer `Kernel::run()` looks like this: the `EventQueue` (binary heap) pulls events in ascending timestamp order → journal event sourcing persists them to disk → `BarGridBarrier` collects all instruments **with a real bar** at the same grid point into one `GridFrame` → hands it to `BarLifecycle::on_bar_closed` for the nine-step orchestration (source `crates/axon-kernel/src/lifecycle.rs`) → orchestration results flow back into the kernel through the `ExecutionSink`.
 
@@ -30,7 +30,7 @@ Journal (event sourcing, persisted to disk)
 BarGridBarrier ── all instruments with a real bar at this grid point ──► GridFrame
       │
       ▼
-BarLifecycle::on_bar_closed (one nine-step pass per frame, see "The nine steps at a glance" below)
+BarLifecycle::on_bar_closed (one nine-step pass per frame, see "The Nine Steps at a Glance" below)
       │
       ▼
 ExecutionSink (register / match / settle) ── results flow back into the kernel
@@ -40,7 +40,7 @@ The six-parameter signature of `on_bar_closed` — `(frame, config, core, ctx, h
 
 `HostCtx` is back-filled by the accounting core with `equity / positions / last_price` after step 3, ready for host decision-making — the decision sees the accounting view **after this bar has been processed**, not stale state left over from the previous frame.
 
-### The nine steps at a glance
+### The Nine Steps at a Glance
 
 Step-by-step breakdown (excerpted from the `lifecycle.rs` header comment):
 
@@ -56,9 +56,9 @@ Step-by-step breakdown (excerpted from the `lifecycle.rs` header comment):
 | 8 | post_bar | check_margin (forced liquidation) |
 | 9 | post_bar | sample_bar_nav (already done inside step 3; do not repeat) |
 
-> Note: the object each "step" processes is a frame (`GridFrame`, composition in "Position in the main loop"), not a single instrument's bar.
+> Note: the object each "step" processes is a frame (`GridFrame`, composition in "Position in the Main Loop"), not a single instrument's bar.
 
-### Ordering is semantics: four causal design points
+### Ordering Is Semantics: Four Causal Design Points
 
 The nine steps are not a process description but a set of causal constraints — reverse one and it is a bug. The four critical orderings:
 
@@ -70,16 +70,16 @@ The nine steps are not a process description but a set of causal constraints —
 
 **⑨ is an idempotency note**: `sample_bar_nav` is already done inside step 3's `begin_bar_multi`; step 9 does **not** call it again. The comment specifically warns future maintainers: this entry exists only so the numbering is complete — sampling twice would produce a doubled NAV series.
 
-### What Hold really means: resolve_hold
+### What Hold Really Means: resolve_hold
 
-Instruments with a real bar this frame but no `SetTarget` from any host are closed out by `resolve_hold`, with two outcomes:
+Instruments with a real bar this frame but no `SetTarget` from any host are resolved by `resolve_hold`, with two outcomes:
 
 - **Not in the liquidation snapshot**: the instrument keeps its current `effective_targets` — i.e. "do nothing": last frame's target is this frame's target (an explicit decision, not an omission);
 - **In the liquidation snapshot**: the target is zeroed. Otherwise a single Hold would "revive" the position that was just liquidated, directly conflicting with the liquidation semantics of steps 2 and 8.
 
 This semantics (paraphrased from the post-step-4 comment, `crates/axon-kernel/src/lifecycle.rs`) is guarded by kernel unit tests: `test_hold_keeps_previous_effective_target` / `test_hold_after_liquidation_resolves_to_zero`.
 
-### Execution details
+### Execution Details
 
 - **Single point of target conversion**: the conversion from `target_ratio` (equity fraction) to absolute quantity happens **only** in the sink. Neither the kernel nor hosts converts quantities, preventing the conversion convention from drifting apart at multiple sites.
 
@@ -89,19 +89,19 @@ This semantics (paraphrased from the post-step-4 comment, `crates/axon-kernel/sr
 
 - **Multi-instrument broadcast**: every `BarClosedEvent` of a frame is delivered to **all** hosts; each host must filter by `ev.instrument` itself (verbatim from `on_bar_closed`'s doc comment, `crates/axon-kernel/src/lifecycle.rs`: "hosts must filter by ev.instrument themselves (symbol-fixed adapters do so naturally)").
 
-### The three consistency contracts
+### The Three Consistency Contracts
 
 CHANGELOG 0.22.0 (2026-10-26) declared it the moment axon-kernel was introduced: the nine-step per-bar orchestration replicates `BacktestRunner` semantics; from 0.26.0 onward a canonical golden fingerprint regression additionally locks the numeric results of fixed workloads as baselines (details below). In terms of behavior, this means three contracts:
 
 1. **Hold carries the last effective target forward**;
-2. **Hold after liquidation resolves to zero** — the mechanisms and guard tests for both Hold outcomes are covered in "What Hold really means" above; not repeated here;
+2. **Hold after liquidation resolves to zero** — the mechanisms and guard tests for both Hold outcomes are covered in "What Hold Really Means" above; not repeated here;
 3. **Multi-instrument alignment per frame** (each frame decides only the instruments with a real bar this frame).
 
 These three are backed by layered guards: the kernel unit tests named above, the canonical golden fingerprint regression (five fixed workloads, each run through `Kernel` + `BacktestSink`, comparing `RunResult` field-by-field against persisted fingerprints — source `crates/axon-integration-tests/src/canonical.rs`), and `crates/axon-worker/tests/kernel_parity.rs`, which compares the unified kernel against the legacy `BacktestRunner` field-by-field. Change any one of the nine steps, and these guards must pass before it merges.
 
-### A minimal Python example: an intent-style host
+### A Minimal Python Example: An Intent-Style Host
 
-The host contract on the Python side is thin: a custom strategy **needs no base class** — implement `decide(bar)` or `on_bar(bar)` returning a dict with `action_type` (`"buy"` / `"sell"` / `"hold"`) / `confidence` / `target_position`; the registration entry point is `kernel.add_strategy(strategy, name=None, symbol=None)`.
+The host contract on the Python side is thin: a custom strategy **needs no base class** — implement `decide(bar)` or `on_bar(bar)` returning a dict with `action_type` (`"buy"` / `"sell"` / `"hold"`) / `confidence` / `target_position`; the registration entry point is `kernel.add_strategy(strategy, name=None, symbol=None)`. The complete, runnable shape of that contract:
 
 ```python
 from axon_quant import worker
@@ -134,9 +134,9 @@ result = kernel.run(bars_by_symbol={"BTC/USDT": bars})
 
 This example differs in viewpoint from the one in [strategy-development.md](strategy-development.md) — that one shows how to write a strategy, this one stresses the **host contract surface**: emit intents only, hold no orders, no callbacks. The example is deliberately minimal; for richer usage (RL / LLM hosts) see the `axon-worker` and `axon-strategy` sections of [modules.md](modules.md).
 
-## The kernel owns the order lifecycle
+## The Kernel Owns the Order Lifecycle
 
-### The StrategyHost contract surface
+### The StrategyHost Contract Surface
 
 All interaction between a strategy and the kernel converges on a single trait, `StrategyHost` (source `crates/axon-kernel/src/host.rs`). Its header comment opens bluntly (verbatim, translated): "to the kernel, rule strategies, RL inference, and LLM signal strategies are all the same kind of thing: **after a closed bar arrives, synchronously emit a set of `OrderIntent`s**".
 
@@ -169,7 +169,7 @@ The signature reveals two things:
 - **The inputs are only the closed-bar event and a read-only book snapshot**: `&BarClosedEvent` is the decision trigger; `&HostCtx` (three read-only views — positions / equity / last price — back-filled after step 3, see §2) is the entire book information available to a decision. Nothing else.
 - **There is no order-receipt callback entry point**: the return value is `Vec<OrderIntent>` (pushing intents downstream); the trait has no `on_order_update` / `on_fill`-style methods. The trait docs also pin down two disciplines (verbatim): "`on_event` is called only on **bar-closed** events, once per bar"; "returning an **empty `Vec<OrderIntent>` means 'keep the last effective target'**, not close the position" — how the empty return ties into `resolve_hold` is in §2.
 
-### Five lifecycle stages and their owners
+### Five Lifecycle Stages and Their Owners
 
 Split an order's journey from "idea" to "booked" and the five stages are owned as follows:
 
@@ -185,42 +185,44 @@ The matching and bookkeeping stages are not a documentation convention but a bou
 
 This ownership table can be verified directly from the API surface. Scan `core.rs`'s public API (31 `pub fn`s) and group by name: the nine-step orchestration advance surface (`begin_bar_multi` / `push_funding` / `check_margin` / `step` / `run` etc.), the clock (`set_clock` / `frame_ts`), read-only book views (`equity` / `positions` / `get_position` / the `last_price` family), effective-target registration and scaling (`set_effective_target` / `scale_effective_targets` / `resolve_hold` / `apply_effective_targets`), liquidation snapshots (`snapshot_liquidated` / `liquidated_before`), and fill/trade history lookup (`fills_since` / `trades_since`, paired with the `fills_len` / `trades_len` cursors). **There is no query-order / modify-order-style order-operation entry point.** Fill history can be queried — but that is a read-only lookup of **already-landed facts** (for callers to assemble fill details), not an operational surface of an order state machine.
 
-### Contrast: the order-event-callback paradigm
+### Contrast: The Order-Event-Callback Paradigm
 
 Another common trading-engine paradigm hands order objects to strategies: the engine pushes receipt events (submitted / partially filled / fully filled / rejected) to the strategy as callbacks; the order state machine is self-recorded and self-managed by the strategy, so execution details become part of strategy code. This kernel chose the intent-style contract: the strategy states a target, the kernel answers for the account — the reasons are in §4.
 
-## Why strategies get no callbacks
+## Why Strategies Get No Callbacks
 
-### Reason 1: AI strategies are not consumers of order events
+### Reason 1: AI Strategies Are Not Consumers of Order Events
 
 None of the three host strategy classes has "orders" in its mental model. Rule strategies compute indicators and target positions; RL inference is a pure function — observation in, target out (`add_rl_strategy` produces the target_ratio through an SB3 `predict` callback; see modules.md); one decision of an LLM signal strategy is a single expensive inference call, and having it interrupted by asynchronous execution details like "partial fill" only makes context management uncontrollable. Order receipts are an execution-layer detail; pushing them at any of the three classes forces it to carry its own execution bookkeeping, while "closed bar in, intent out" is the one shape all three classes can unify on (for the host.rs header quote see §3.1). Design doc 4.4 also adds a performance footnote for the synchronous signature — `on_event` comment verbatim: "synchronous call: deliberately no async, avoiding a runtime switch once per bar".
 
-### Reason 2: deterministic replay requires a single owner for the order state machine
+### Reason 2: Deterministic Replay Requires a Single Owner for the Order State Machine
 
-From 0.22.0 the kernel is event-sourced: an append-only JSONL journal + RunManifest + stateful replay, and resume reconciliation holds only because "the same event stream replays into the same book" (CHANGELOG 0.22.0, original text: `resume_replay` is "field-by-field equal to the full run after replay"). For that sentence to hold, order state transitions must have exactly **one** owner: if the state machine were scattered across strategies — each recording its own open orders, each computing its own partial fills — journal replay could restore only the kernel's book, not the strategies' memory, and reconciliation would never line up. The hard evidence comes from fixing resume reconciliation: the reconciliation false-positive fixes recorded in CHANGELOG 0.23.0 (routing replayed fills through `add_fill_replay` to grow the order mirror, skipping the set-difference comparison for the unverified open-order set, and the start of the fill-reconciliation window) are all kernel-side order / fill state accuracy issues. With the state machine collapsed to a kernel single point, replay correctness is backed by the three guard layers introduced in §2: kernel unit tests (including the two-branch Hold cases), the canonical golden fingerprint regression (0.26.0), and the unified-kernel ↔ legacy `BacktestRunner` field-by-field comparison in `crates/axon-worker/tests/kernel_parity.rs` (no `#[ignore]`; it runs with the full test suite).
+From 0.22.0 the kernel is event-sourced: an append-only JSONL journal + RunManifest + stateful replay, and resume reconciliation holds only because "the same event stream replays into the same book" (CHANGELOG 0.22.0, original text: `resume_replay` is "field-by-field equal to the full run after replay"). For that sentence to hold, order state transitions must have exactly **one** owner: if the state machine were scattered across strategies — each recording its own open orders, each computing its own partial fills — journal replay could restore only the kernel's book, not the strategies' memory, and reconciliation would never line up.
 
-### Reason 3: one implementation, zero differences across backtest / paper / live
+The hard evidence comes from fixing resume reconciliation: the reconciliation false-positive fixes recorded in CHANGELOG 0.23.0 (routing replayed fills through `add_fill_replay` to grow the order mirror, skipping the set-difference comparison for the unverified open-order set, and the start of the fill-reconciliation window) are all kernel-side order / fill state accuracy issues. With the state machine collapsed to a kernel single point, replay correctness is backed by the three guard layers introduced in §2: kernel unit tests (including the two-branch Hold cases), the canonical golden fingerprint regression (0.26.0), and the unified-kernel ↔ legacy `BacktestRunner` field-by-field comparison in `crates/axon-worker/tests/kernel_parity.rs` (no `#[ignore]`; it runs with the full test suite).
+
+### Reason 3: One Implementation, Zero Differences across Backtest / Paper / Live
 
 The three modes share the same main loop (§2); differences are compressed into exactly two places: the data pump and the `ExecutionSink`. Historical backtesting feeds bar sequences straight in as `BarClosed` events via `build_frames` (`crates/axon-kernel/src/pump.rs`); the real-time path uses `KernelPump` on top of a WS feed; on the execution side, per the sink.rs quote, "the differences in matching fidelity across the three tiers all converge inside implementations; the main loop is unaware". For strategies this is a hard promise: the same `StrategyHost` runs in paper / live exactly as it ran in backtest.
 
-Run it the other way: if strategies subscribed to receipt callbacks, three things would each have to be aligned — receipt **timing** (live reports are naturally out of order, backtest knows the frame already), **partial-fill granularity** (the three matching tiers differ), and **rejection-reason formats** (a real counterparty venue and local matching cannot be isomorphic). Each of the three would need per-mode adaptation — three execution adaptations per strategy. Under the intent-style contract that adaptation lives only in the sink: change it in one place and all three modes get it at once.
+Run it the other way: if strategies subscribed to receipt callbacks, three things would each have to be aligned — receipt **timing** (live reports are naturally out of order, backtest knows the frame already), **partial-fill granularity** (the three matching tiers differ), and **rejection-reason formats** (a real counterparty venue and local matching cannot be made to behave identically). Each of the three would need per-mode adaptation — three execution adaptations per strategy. Under the intent-style contract that adaptation lives only in the sink: change it in one place and all three modes get it at once.
 
-### Reason 4: a smaller error surface
+### Reason 4: A Smaller Error Surface
 
 Open orders, cancellations, and partial fills are the disaster zone of strategy bugs: forgetting to cancel stale orders after forced liquidation (orphan orders), duplicate orders from one signal, Hold-semantics drift moving positions it should not touch. Once execution is collapsed, this logic exists in exactly one place — in the kernel and the sink — covered by kernel unit tests and the three consistency contracts of §2; the strategy layer never gets a chance to write a second state machine that fights the first.
 
 The shrinkage has type-level evidence too: what a strategy can express is narrowed to the finite set of the three `OrderIntent` variants (submit / cancel / set target), with no backdoors such as "set position directly" or "set cash directly" — the API surface scanned in §3.2 is the proof. The room for error is removed by the architecture, not caught by review.
 
-### The cost and the boundary
+### The Cost and the Boundary
 
 The trade-off is not free: the intent-style contract gives up the ability to "react immediately to fill events". Actions that only make sense within a bar — market-making repricing, iceberg replenishment — must wait for the next bar's decision or be approximated with a limit-price intent (`OrderSpec.price`). How large is the cost? Two cases:
 
 - **When the bar period equals the decision period** (this repository's default shape), the cost is roughly zero — decisions already happen after bar close, and the real-timing gap between "react on the next bar" and the callback paradigm is bounded within a single bar;
 - **Intra-bar triggers** (tick-level repricing, order-book event driving) are genuinely the boundary of the intent-style contract. That path belongs to the future extension direction of the kernel and bookkeeping layer, not to strategy-layer permissions — only by sinking into the kernel can the four reasons above be preserved.
 
-## The layered meaning of "event-driven"
+## The Layered Meaning of "Event-Driven"
 
-### Claim ↔ implementation-layer mapping
+### Claim ↔ Implementation-Layer Mapping
 
 "Event-driven trading engine" is the repository's self-description in several places. Read literally, it maps onto the three implementation layers as follows:
 
@@ -235,7 +237,7 @@ The trade-off is not free: the intent-style contract gives up the ability to "re
 
 This mapping is not this page's own interpretation — the README's own strategy-paradigm note already spells it out (English README verbatim): "the event-driven design lives in the scheduling layer (EventQueue main loop + deterministic journal replay) and the matching layer (`BacktestEngine` order events). Order lifecycle is managed by the kernel and not exposed to strategy callbacks." The same position as §3 / §4.
 
-### Relation to the project's own evolution
+### Relation to the Project's Own Evolution
 
 On the timeline this is not a "change of mind" but consistency:
 
