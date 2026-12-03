@@ -702,7 +702,7 @@ impl PyBacktestEngine {
 
     /// 手动设置模拟时钟(0.6.0 新增 Phase 2)
     ///
-    /// 回测跳秒场景:quantcell 跨 8h 调度 / 测试用例构造特定 timestamp。
+    /// 回测跳秒场景:应用层跨 8h 调度 / 测试用例构造特定 timestamp。
     /// 等价 `engine.config.clock.set(ts)`,但**只暴露只写 timestamp**。
     ///
     /// Args:
@@ -877,7 +877,7 @@ impl PyRunResult {
     #[getter]
     fn trades<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         // ponytail:简化为 dict 列表(每个 TradeRecord → dict)
-        // 若 quantcell 需要 Arrow / numpy 可后续加 trades_arrow
+        // 如需 Arrow / numpy 可后续加 trades_arrow
         let list = PyList::empty(py);
         for tr in &self.inner.trades {
             let d = PyDict::new(py);

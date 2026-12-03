@@ -57,7 +57,7 @@ use crate::reconcile::{
 /// Python 端 BacktestResult（DTO，纯数据）
 ///
 /// 字段与 `axon_backtest::RunResult`（Python 暴露的 `RunResult`）对齐，
-/// QuantCell 可复用 `_convert_backtest_result` 的读取契约。
+/// 宿主应用可复用 `_convert_backtest_result` 的读取契约。
 #[pyclass(name = "BacktestResult", module = "axon_worker", skip_from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyBacktestResult {
@@ -1825,8 +1825,8 @@ impl PyLiveDriver {
 ///
 /// 装配链对齐 [`PyLiveDriver`]（同一的 `host_chain` 组装），执行换成
 /// `PaperSink` 虚拟撮合：不下真实单、无 journal / resume，账面重启即重置
-/// （对齐 QuantCell paper 语义）。行情走 [`PyPaperDriver::feed_bar`] 手工灌
-/// 收市 bar（QuantCell 拉自有行情服务后逐根灌入）；接 testnet WS 的
+/// （对齐应用层 paper 语义）。行情走 [`PyPaperDriver::feed_bar`] 手工灌
+/// 收市 bar（宿主应用拉自有行情后逐根灌入）；接 testnet WS 的
 /// gateway 模式只在 Rust 侧开放，需要时再把 adapter 参数补进 `new`。
 #[pyclass(name = "PaperDriver", module = "axon_worker")]
 pub struct PyPaperDriver {

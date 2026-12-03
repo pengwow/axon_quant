@@ -316,7 +316,7 @@ impl KernelPump {
     /// 单条 kline：未收市只更新聚合器，收市产出 `BarClosed` 并做缺口检测
     fn on_kline(&mut self, kline: &Kline, skipped_duplicates: &mut usize) -> Vec<Event> {
         // 先按交易所原始写法归一化成带分隔符的 key（复用 `instrument_key_for`，
-        // 与 QuantCell 的 `_normalize_symbol` 同口径），再按构造口径解析成
+        // 与上游 Python 的 `_normalize_symbol` 同口径），再按构造口径解析成
         // Spot / Swap 品种——live 永续的屏障与账务都按 Swap instrument 走。
         let instrument = self
             .instrument_mode

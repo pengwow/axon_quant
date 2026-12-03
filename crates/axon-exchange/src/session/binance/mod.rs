@@ -204,7 +204,7 @@ impl ExchangeSession for BinanceSession {
     }
 
     fn take_event_rx(&self) -> Option<Receiver<ExchangeEvent>> {
-        // ponytail: mpsc 单订阅者；需要多订阅者时换 broadcast（升级路径：QuantCell
+        // ponytail: mpsc 单订阅者；需要多订阅者时换 broadcast（升级路径：宿主应用
         // 前端直接订阅）。装配期 take 一次，try_lock 争用仅出现在与装配动作并发时。
         self.event_rx.try_lock().ok()?.take()
     }

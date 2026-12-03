@@ -295,7 +295,7 @@ pub struct PaperSink {
     last_price: HashMap<Instrument, f64>,
     /// 最近一根收市 bar 的品种——Tick / Depth 载荷不带 instrument，用它归因
     active: Option<Instrument>,
-    /// pre-trade 风控（ QuantCell B3 接线点；无配置时 [`AllowAllRisk`] 放行）
+    /// pre-trade 风控（宿主应用接线点；无配置时 [`AllowAllRisk`] 放行）
     risk: Box<dyn RiskCheck>,
 }
 

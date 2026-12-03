@@ -3,7 +3,7 @@
 //! ## 与旧 `PyBinanceAdapter` 的关系
 //!
 //! - **py 面 100% 保留**：方法名 / 参数 / 返回形态与旧 `PyBinanceAdapter`
-//!   完全一致（QuantCell 调用方零改动）；旧名 `BinanceAdapter` 在
+//!   完全一致（调用方零改动）；旧名 `BinanceAdapter` 在
 //!   `python/mod.rs` 注册为本类的兼容 alias。
 //! - **方法体全部改走 session 四域 trait**（plan Task 0.7）：行情走
 //!   `market_data()`、下单/撤单走 `execution()`、账户走 `account()`、

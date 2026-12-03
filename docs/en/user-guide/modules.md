@@ -236,13 +236,13 @@ println!("Sharpe = {}, MaxDD = {}", result.sharpe(), result.max_drawdown());
 - **SdmStrategyImpl (fast path)**: chains `DecisionBackend` → `SdmCascadeDecisionLayer` → (optional) `HarnessBridge.adjudicate`. Default passes `None` for harness (backtests usually do not need the governance layer); when live, after wiring in CircuitBreaker / PositionGuard, `adjudicate` returns `Rejected` / `NeedRevision` / `CircuitBreak` and the Strategy immediately surfaces `StrategyError::HarnessRejected` without propagating an Action downstream.
 - **RuleStrategyImpl (rule fallback)**: opens a position only when the dual moving-average signal (`state.features.sma5_vs_sma20`) and the recent bar return (`state.features.ret_1`) point in the same direction; otherwise `Hold`. Used as a baseline when `DecisionBackend` is not wired up, or as the slow-path fallback of `SwarmRouteStrategyImpl`.
 - **SwarmRouteStrategyImpl (fast/slow router)**: runs the `fast` Strategy (typically the SDM fast path, ~70 ms) on every bar; if `confidence >= upgrade_threshold` the result is returned immediately; otherwise upgrades to the `slow` Strategy (typically an LLM slow path or rule fallback). SDM `sub_signals` stay decoupled — the slow Strategy decides independently whether to reuse them.
-- **PythonStrategyImpl (`#[cfg(feature = "python")]`)**: bridges Python objects that expose `decide(bar_dict)` or `on_bar(bar_dict)`. Converts the Rust `Bar` into a Python dict (`timestamp / open / high / low / close / volume / symbol / state`), parses the return into `action_type / confidence / target_position`. Lets QuantCell users plug custom Python strategies into the Rust `BacktestRunner` / `PyKernel`.
+- **PythonStrategyImpl (`#[cfg(feature = "python")]`)**: bridges Python objects that expose `decide(bar_dict)` or `on_bar(bar_dict)`. Converts the Rust `Bar` into a Python dict (`timestamp / open / high / low / close / volume / symbol / state`), parses the return into `action_type / confidence / target_position`. Lets applications plug custom Python strategies into the Rust `BacktestRunner` / `PyKernel`.
 
 ### Applicable Scenarios
 - You want the same Strategy to run unmodified across backtest, paper and live driver chains (the Strategy trait is mode-agnostic; consumer-side wiring lives in `axon-worker`)
 - You want the SDM fast path (~70 ms) to run on every bar, upgrading to an LLM slow path only when confidence is low (`SwarmRouteStrategyImpl`)
 - `DecisionBackend` is not yet wired up and you need a baseline or CI fallback (`RuleStrategyImpl`)
-- You want to plug QuantCell-side custom Python strategies into the Rust backtest engine (`PythonStrategyImpl`)
+- You want to plug application-side custom Python strategies into the Rust backtest engine (`PythonStrategyImpl`)
 
 ### Non-applicable Scenarios
 - Matching / execution (that is `axon-backtest` / `axon-kernel`; Strategy only emits Actions)
@@ -331,7 +331,7 @@ let route = Arc::new(SwarmRouteStrategyImpl::new(
 - **LiveSink + ExchangeGateway**: `LiveSink` holds an OMS shadow ledger (`OrderManager`) and turns order replies into `VenueUpdate`s for the kernel; `ExchangeGateway` uses `tokio::block_on` to bridge an async `ExchangeAdapter` into a sync `LiveOrderGateway`, so the kernel's synchronous call sites never see async
 - **Shadow Oracle (M3)**: `run_shadow(ShadowInput)` runs the same bars/states through both the legacy `BacktestRunner` (old path) and kernel `PyKernel` (new path); `ShadowReport` diffs `equity / positions / fills / nav` by category; CI blocks on any diff beyond an acceptable drift tolerance
 - **Three-way reconciliation**: on crash recovery, `LiveRecovery` replays the journal to get a local OMS snapshot → `LocalSnapshot::from_sink(LiveSink)` → alongside a `VenueSnapshot` fetched from the exchange (`fetch_positions` / `fetch_my_trades`) → `reconcile()` does a diff over positions, fill IDs, and cash; symbols exceeding the tolerance threshold enter `frozen_instruments` to block new opens; `resume_guard` is the gatekeeper that decides whether to let the process continue — **it reports only, it never mutates the books**
-- **Python bindings**: all three driver chains live in `python.rs` under the `axon_worker` module; `BacktestRunner` is the frozen legacy path (triggered by QuantCell's `engine_config['runner']='legacy'`), `Kernel` is the new path (default), and `LiveDriver` / `PaperDriver` / `LiveRecovery` are thin wrappers over the kernel assemblies
+- **Python bindings**: all three driver chains live in `python.rs` under the `axon_worker` module; `BacktestRunner` is the frozen legacy path (triggered by the application's `engine_config['runner']='legacy'`), `Kernel` is the new path (default), and `LiveDriver` / `PaperDriver` / `LiveRecovery` are thin wrappers over the kernel assemblies
 
 ### Applicable Scenarios
 - You want to write a Rust-side scratch: assemble `KernelPump` + `BarGridBarrier` + `PaperSink` to build a minimal paper engine
@@ -422,7 +422,7 @@ assert!(resume_guard(&report));  // fails if diff exceeds threshold
 
 ### Key Dependencies
 - **Depends on**: `axon-core` (types), `axon-kernel` (kernel main loop + `BarGridBarrier` + `PaperSink`), `axon-backtest` (legacy `BacktestRunner` + `BacktestSink`), `axon-exchange` (WS + order replies), `axon-oms` (shadow ledger), `axon-strategy` (`Strategy` → `StrategyHost` bridge), `axon-rl` (入参 types for `add_rl_strategy`), `axon-llm::decision` (decision feature), `axon-harness` (assembly components)
-- **Depended on by**: `axon-python` (aggregates into `axon_worker` sub-module), QuantCell (`runner` switch dispatches legacy vs kernel path)
+- **Depended on by**: `axon-python` (aggregates into `axon_worker` sub-module), host applications (`runner` switch dispatches legacy vs kernel path)
 
 ---
 

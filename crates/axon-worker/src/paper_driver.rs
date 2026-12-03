@@ -2,7 +2,7 @@
 //!
 //! [`LiveDriver`] 的孪生：行情侧同构（gateway 模式用 [`KernelPump`] 泵实时 WS
 //! 行情），执行侧换成 `PaperSink`（虚拟撮合，不下真实单），无 journal / resume——
-//! paper 账面纯内存，重启即重置（对齐 QuantCell paper 语义）。
+//! paper 账面纯内存，重启即重置（对齐应用层 paper 语义）。
 //!
 //! # 两种行情通道
 //!

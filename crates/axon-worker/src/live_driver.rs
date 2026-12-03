@@ -6,7 +6,7 @@
 //!
 //! # tick 节奏
 //!
-//! 外层（QuantCell 的 Python 线程）按固定周期（建议 1s）调 [`LiveDriver::tick`]。
+//! 外层（宿主应用的 Python 线程）按固定周期（建议 1s）调 [`LiveDriver::tick`]。
 //! 注意回报有「落定落后一拍」的语义：WS 消息在 tick 尾部 `poll_external`
 //! 时才被拉取处理，其产生的回流事件要等下一 tick 的 `step()` 才被内核消化。
 //! 行情断流期间的缺口由泵记录，tick 中段用 REST 网关拉历史 bar 补灌
@@ -67,7 +67,7 @@ const FANOUT_CHANNEL_CAPACITY: usize = 4096;
 const TRADES_PAGE_LIMIT: u32 = 1000;
 /// 单次缺口补灌的最大拉取根数（`fetch_ohlcv` 无 since 参数、只能取最近 N 根）
 const MAX_GAP_FETCH: usize = 1000;
-/// resume 守卫拒绝错误的固定前缀。QuantCell Python 侧
+/// resume 守卫拒绝错误的固定前缀。宿主 Python 侧
 ///（worker/resume_auto_recovery.py）按该前缀识别「可自动归档重启」，
 /// 属跨语言弱契约：改前缀会静默破坏自动恢复。测试锁定。
 const RESUME_GUARD_REJECT_PREFIX: &str = "恢复守卫拒绝继续交易";
@@ -549,7 +549,7 @@ impl LiveDriver {
     }
 
     /// M5 衍生数据最近值视图（独立通道，不并入 reconcile 快照）：
-    /// OI 轮询池 + 推流资金费（仅受管品种）。QuantCell 经 py `deri_view()`
+    /// OI 轮询池 + 推流资金费（仅受管品种）。宿主 Python 经 py `deri_view()`
     /// 读取；两缓存都与账务无关，只作前端表格列与诊断。
     pub fn deri_view(
         &self,

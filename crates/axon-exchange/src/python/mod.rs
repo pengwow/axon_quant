@@ -10,7 +10,7 @@
 //!
 //! 本模块另挂: `CapabilitySet`(能力披露只读展示)、`create_session(name, config)`
 //! provider 工厂、旧名兼容 alias(`BinanceAdapter` / `OkxAdapter` → Session 类,
-//! 供 QuantCell 平滑过渡, M0 收口后下个版本删)。
+//! 供调用方平滑过渡, M0 收口后下个版本删)。
 //!
 //! 设计约束:
 //! - `ExchangeError` 继承 builtin `PyException` 而非 `AxonError`,避免
@@ -167,8 +167,8 @@ pub fn register_module(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     rate_limiter::register(parent)?;
     parent.add_class::<PyCapabilitySet>()?;
     parent.add_function(wrap_pyfunction!(create_session, parent)?)?;
-    // 旧名 alias：spec §4.6 允许破坏,但 QuantCell 同包先给一个 alias 窗口
-    //（QuantCell 平滑期兼容导出,迁移收口后下个版本删）
+    // 旧名 alias：spec §4.6 允许破坏,但同包先给调用方一个 alias 窗口
+    //（平滑期兼容导出,迁移收口后下个版本删）
     parent.add("BinanceAdapter", parent.getattr("BinanceSession")?)?;
     parent.add("OkxAdapter", parent.getattr("OkxSession")?)?;
     Ok(())

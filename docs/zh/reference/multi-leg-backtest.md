@@ -345,7 +345,7 @@ assert result.total_funding_pnl == pytest.approx(5.01, abs=1e-6)
 - `funding_rate < 0`:perp 低于 spot,short 付 / long 收
 
 **调度**:引擎不内置 8h 时钟,需数据源 / 调度器按需调
-`push_funding`;`axon-data` / quantcell 应用层可挂 cron 推送。
+`push_funding`;`axon-data` / 宿主应用层可挂 cron 推送。
 
 ## 自动 Leg 平衡(0.5.0 Phase D 新增)
 

@@ -1,7 +1,7 @@
 """RL 内核回测设施 — worker.Kernel + RL host 的一段式执行包装。
 
-2026-11-11 从 QuantCell ``backend/services/rl_service.py::_run_kernel_backtest``
-的执行段下沉（spec: rl-backtest-sink-axon-quant）。应用层保留模型 IO / 数据
+2026-11-11 从上游 Python 服务层的 ``_run_kernel_backtest``
+执行段下沉（spec: rl-backtest-sink-axon-quant）。应用层保留模型 IO / 数据
 清洗 / symbol 归一化；费率等口径全部 pass-through，设施不内置任何应用默认数字。
 
 不提供 slippage 参数：worker.Kernel 的 RL 回测面只有 fee_rate，

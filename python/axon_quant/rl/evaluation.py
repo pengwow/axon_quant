@@ -4,7 +4,7 @@
 包一层适配；原 backend 版本固定调用 ``model.predict(obs, deterministic=True)``）。
 设施不感知应用默认费率、模型 IO、数据加载——pass-through 原则。
 
-2026-11-11 从 QuantCell ``backend/rl/evaluation.py`` 的 ``evaluate_model`` +
+2026-11-11 从上游 Python backend 的评估设施 ``evaluate_model`` +
 ``_compute_metrics`` 下沉（spec: rl-backtest-sink-axon-quant），数值口径逐行对齐：
 √252 年化（仅 len(returns)>1 且 std>0 才算）、returns 先 nan_to_num、
 profit_factor 基于收益率分母（非 NAV 增量）、无亏损且盈利 999.99 哨兵、

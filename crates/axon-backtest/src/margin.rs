@@ -46,7 +46,7 @@ pub struct MarginSpec {
     /// 档位来源：`db` / `snapshot` / `default`
     ///
     /// 只在结果回显时使用（前端展示"档位来自哪里"），不参与任何计算；
-    /// 由 QuantCell 侧 `build_margin_specs` 记录后随 spec 传入。
+    /// 由应用层 `build_margin_specs` 记录后随 spec 传入。
     pub bracket_source: String,
 }
 

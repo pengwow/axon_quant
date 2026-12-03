@@ -649,7 +649,7 @@ impl Default for LegConfig {
 /// - 在 `half_spread` 价差阶梯上递增/递减
 ///
 /// 由 `BacktestEngine::begin_bar(price, symbol)` 触发(每根 bar 调一次),
-/// quantcell 应用层在每根 bar push 订单事件**之前**调用 `begin_bar`,
+/// 应用层在每根 bar push 订单事件**之前**调用 `begin_bar`,
 /// 即可让策略单"瞬时有对手盘"成交。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SeedLiquidityConfig {
@@ -1264,7 +1264,7 @@ impl BacktestEngine {
 
     /// 0.6.0 新增(Phase 2):直接设置模拟时钟到指定时间
     ///
-    /// 用途:回测跳秒场景(quantcell 跨 8h 调度 / 测试用例构造特定 timestamp)。
+    /// 用途:回测跳秒场景(应用层跨 8h 调度 / 测试用例构造特定 timestamp)。
     /// 内部等价 `self.config.clock.set(ts)`,但**只暴露只读 + 写时间戳的接口**,
     /// 避免外部直接改 `clock.time_scale` 等高级字段。
     ///
@@ -1459,7 +1459,7 @@ impl BacktestEngine {
         let initial_cash = self.config.initial_cash;
 
         // 防止重复 run:若已 finished 且队列耗尽,直接返回上次结果。
-        // 但 finished 后若继续 push_event / push_funding(quantcell 跨 bar
+        // 但 finished 后若继续 push_event / push_funding(应用层跨 bar
         // 调度场景),队列会重新有事件 → reset finished 继续 dispatch。
         // 0.5.0 改:之前 `if self.finished { return ... }` 会吞掉 rebalance_to_target
         // 之后 push 的 funding 事件。
@@ -2128,7 +2128,7 @@ impl BacktestEngine {
     /// 边界:
     /// - **spot instrument 收到 FundingEvent 会被忽略**(spot 无 funding)
     /// - **无持仓时 cash_delta = 0**,仍写 `total_funding_pnl += 0`(无副作用)
-    /// - **8h 调度不在引擎内**(plan 决策),由 quantcell / 数据源按需 push
+    /// - **8h 调度不在引擎内**(plan 决策),由应用层 / 数据源按需 push
     fn handle_funding(&mut self, funding: FundingEvent) {
         // spot 无 funding 概念,直接跳过(保持 cash 不动,total_funding_pnl 不变)
         if matches!(funding.instrument, Instrument::Spot(_)) {

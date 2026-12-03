@@ -4,7 +4,7 @@
 //! 数据泵（灌 `BarClosed` vs 聚合 tick）与 `ExecutionSink` 实现（回测撮合 vs
 //! 交易所），主回路本身没有任何 mode 分支。
 //!
-//! 设计依据：[`2026-10-23-unified-kernel-design.md`](../../../QuantCell/docs/superpowers/specs/2026-10-23-unified-kernel-design.md)。
+//! 设计依据：内部统一内核设计文档（2026-10-23，已归档）。
 //!
 //! # 模块
 //!
@@ -49,7 +49,7 @@
 //!
 //! - `axon_worker::python::PyBacktestRunner`：直接走 `axon_worker::BacktestRunner`
 //!   的旧编排（M6 不删，只冻结实现），内核路径改用 `PyKernel`；
-//! - QuantCell 侧开关 `engine_config['runner']`：默认 `kernel`；`'legacy'` / 旧名
+//! - 应用侧开关 `engine_config['runner']`：默认 `kernel`；`'legacy'` / 旧名
 //!   `'rust'` → `PyBacktestRunner`，`'python'` → Python `BacktestLoop` 回退。
 //!
 //! ## 仍处于废弃中
