@@ -34,13 +34,20 @@ impl BookSampler {
     ///
     /// - 锁被占用（正在应用增量）：本次返回 None，不阻塞事件线程；
     /// - 簿为空/尚未完成快照：返回 None（不注入误导性的空 mid）；
-    /// - 成功：返回限档快照并刷新 TTL。
+    /// - 成功：返回限档快照。已过期且序号未推进的簿返回 None（tombstone），
+    ///   只有 `last_update_id` 前进才重新激活，避免过期后同序号循环复活。
     pub fn sample(&mut self, key: &str, book: &SharedBook, now: Instant) -> Option<BookSnapshot> {
         let guard = book.try_read().ok()?;
         if guard.bids.levels.is_empty() || guard.asks.levels.is_empty() {
             return None;
         }
         let sequence = guard.last_update_id as u64;
+        if let Some((last_seq, last_progress)) = self.last_progress.get(key)
+            && *last_seq == sequence
+            && now.duration_since(*last_progress) > BOOK_TTL
+        {
+            return None;
+        }
         let snapshot = BookSnapshot {
             // axon-book 只保留 update id，没有源事件时间；用取样时刻的墙钟
             // 纳秒填充（仅展示用），TTL 由 last_progress 的 Instant 独立判断。
@@ -160,6 +167,24 @@ mod tests {
             expired.contains(&"BTC/USDT".to_string()),
             "序号停滞的簿必须按首次进展时间过期：{expired:?}"
         );
+    }
+
+    #[test]
+    fn expired_book_stays_suppressed_until_sequence_advances() {
+        let mut sampler = BookSampler::default();
+        let shared = book();
+        let t0 = Instant::now();
+        sampler.sample("BTC/USDT", &shared, t0).expect("首次取样");
+        let after_ttl = t0 + BOOK_TTL + Duration::from_nanos(1);
+        assert!(sampler.sample("BTC/USDT", &shared, after_ttl).is_none());
+
+        // 同 seq 更晚时间仍被抑制
+        let later = after_ttl + Duration::from_secs(1);
+        assert!(sampler.sample("BTC/USDT", &shared, later).is_none());
+
+        // seq 前进后重新激活
+        shared.try_write().expect("写锁").last_update_id += 1;
+        assert!(sampler.sample("BTC/USDT", &shared, later).is_some());
     }
 
     #[test]

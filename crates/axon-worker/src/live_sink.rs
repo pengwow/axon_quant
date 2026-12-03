@@ -330,6 +330,9 @@ pub struct LiveSink {
     /// 本会话涉及的品种（下单/初始持仓注册）：用于把 OMS symbol 持仓投影回
     /// 内核 Instrument，避免在 strategy_positions 里猜测交易对格式。
     tracked_instruments: HashSet<Instrument>,
+    /// 品种解析口径（spot / swap + settle/contract_size）。初始持仓只有
+    /// 交易所 symbol，必须用与驱动一致的 mode 还原，否则 Swap 会被误判为 Spot。
+    instrument_mode: axon_kernel::InstrumentMode,
     /// poll 内攒下的回报状态（内核 `drain_external` 落盘 journal 用）
     pending_update_states: Vec<serde_json::Value>,
     /// poll 拉到、**尚未应用**的回报（两段式落盘后再应用，见 `poll_staged`）
@@ -363,6 +366,7 @@ impl LiveSink {
             next_order_id: 1,
             last_price: HashMap::new(),
             tracked_instruments: HashSet::new(),
+            instrument_mode: axon_kernel::InstrumentMode::Spot,
             pending_update_states: Vec::new(),
             pending_applies: Vec::new(),
             min_notional: 0.0,
@@ -382,11 +386,18 @@ impl LiveSink {
     /// fresh start 时由 [`crate::live_driver::LiveDriver::start`] 注入交易所残留持仓；resume 重演时
     /// 注入 manifest 读回的同一份，保证重演带仓起点与首跑一致。只动持仓不动 cash
     /// （cash 已由 `deposit(shadow_cash)` 钉好）。
+    /// 设置品种解析口径（必须与驱动 KernelConfig.instrument_mode 一致）
+    pub fn with_instrument_mode(mut self, mode: axon_kernel::InstrumentMode) -> Self {
+        self.instrument_mode = mode;
+        self
+    }
+
     pub fn with_initial_positions(mut self, positions: Vec<OmsPosition>) -> Self {
         for position in &positions {
-            // OMS Position 只有 symbol；用与下单相同的解析口径还原 Instrument。
-            let instrument =
-                Instrument::from_symbol(&axon_core::Symbol::from(position.symbol.as_str()));
+            // 用驱动同一口径解析，Swap 初始仓不能退化成 Spot。
+            let instrument = self
+                .instrument_mode
+                .instrument(&crate::backtest::instrument_key_for(&position.symbol));
             self.tracked_instruments.insert(instrument);
         }
         if !positions.is_empty() {
@@ -535,8 +546,16 @@ impl LiveSink {
         target_ratio: f64,
         core: &mut KernelCore,
     ) -> Result<Vec<Event>, KernelError> {
-        let Some(price) = core.last_price(instrument) else {
-            tracing::debug!(instrument = ?instrument, "live sink: 无最新价，跳过目标调仓");
+        // 与风控/策略视图同一价格口径：优先使用 sink 实时价（tick/depth），
+        // 缺失时才退回 core 的 bar 收盘价，避免按旧价换算目标数量。
+        let price = self
+            .last_price
+            .get(instrument)
+            .copied()
+            .or_else(|| core.last_price(instrument))
+            .filter(|price| *price > 0.0 && price.is_finite());
+        let Some(price) = price else {
+            tracing::debug!(instrument = ?instrument, "live sink: 无有效最新价，跳过目标调仓");
             return Ok(Vec::new());
         };
         let equity = core.equity();

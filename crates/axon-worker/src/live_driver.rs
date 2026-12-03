@@ -337,6 +337,7 @@ impl LiveDriver {
         };
         let sink = LiveSink::new(Box::new(gateway), shadow_cash)
             .with_accounting_mode(self.accounting)
+            .with_instrument_mode(self.config.instrument_mode)
             .with_initial_positions(oms_positions)
             .with_min_notional(self.min_notional);
         // B3：有风控配置则装配 EngineRiskCheck 并留出句柄供 pnl 回灌；
@@ -459,6 +460,7 @@ impl LiveDriver {
         // ② 重演期用假网关的 sink（避免重演的 place_order 打真实交易所）
         let sink = LiveSink::for_replay(replay_cash)
             .with_accounting_mode(accounting)
+            .with_instrument_mode(config.instrument_mode)
             .with_initial_positions(replay_positions);
         // ③ 建内核并重演
         let mut kernel = Kernel::new(config.clone(), Box::new(sink));
@@ -570,7 +572,7 @@ impl LiveDriver {
             {
                 kernel.remove_book(instrument);
             }
-            self.book_sampler.forget(&key);
+            // 不 forget：保留 tombstone，直至 last_update_id 前进才重新激活。
         }
         while kernel.step().map_err(kerr)? {}
         // 3.5 统一事件口：SessionRebuilt 触发排空 + 全量对账，账户域事件上
