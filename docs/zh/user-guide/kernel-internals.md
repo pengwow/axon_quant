@@ -30,13 +30,13 @@ Journal（事件溯源落盘）
 BarGridBarrier ── 同一网格点所有有真实 bar 的品种 ──► GridFrame
       │
       ▼
-BarLifecycle::on_bar_closed（一帧 = 一轮九步，见下方「九步总览」）
+BarLifecycle::on_bar_closed（一轮九步处理一帧，见下方「九步总览」）
       │
       ▼
 ExecutionSink（登记 / 撮合 / 入账）── 结果流回内核
 ```
 
-`on_bar_closed` 的六参数签名 `(frame, config, core, ctx, hosts, sink)` 是设计文档 4.8 编排签名的直接映射。源码处带有 `#[allow(too_many_arguments)]`，注释写明了理由：拆成结构体只会把同一组依赖再包一层，不降低耦合，故保留长参数列表。
+`on_bar_closed` 的六参数签名 `(frame, config, core, ctx, hosts, sink)` 是设计文档 4.8 编排签名的直接映射。源码处带有 `#[allow(clippy::too_many_arguments)]`，注释写明了理由：拆成结构体只会把同一组依赖再包一层，不降低耦合，故保留长参数列表。
 
 `HostCtx` 在第 3 步之后按账务核心回填 `equity / positions / last_price`，供 Host 决策使用——决策看到的是**本 bar 处理后**的账务视图，而非上一帧残留状态。
 
@@ -56,7 +56,7 @@ ExecutionSink（登记 / 撮合 / 入账）── 结果流回内核
 | 8 | post_bar | check_margin(强平) |
 | 9 | post_bar | sample_bar_nav(第 3 步内部已完成,不要重复) |
 
-> 注：每"步"的处理对象是一**帧**（同一网格点所有有真实 bar 的品种），不是单个品种的 bar。
+> 注：每"步"的处理对象是一帧（`GridFrame`，构成见「主回路中的位置」），不是单个品种的 bar。
 
 ### 顺序即语义：四处因果设计
 
@@ -77,7 +77,7 @@ ExecutionSink（登记 / 撮合 / 入账）── 结果流回内核
 - **未命中强平快照**：沿用该品种当前的 `effective_targets`——即"什么都不做"，上一帧的目标就是本帧的目标（这是显式决策，不是遗漏）；
 - **命中强平快照**：目标清零。否则一个 Hold 就会把刚被强平的仓位"复活"，与步 2/步 8 的强平语义直接冲突。
 
-上述语义（`lifecycle.rs` 步 4 后注释原话大意）由内核单测守护：`test_hold_keeps_previous_effective_target` / `test_hold_after_liquidation_resolves_to_zero`。
+上述语义（`lifecycle.rs` 步 4 后注释大意）由内核单测守护：`test_hold_keeps_previous_effective_target` / `test_hold_after_liquidation_resolves_to_zero`。
 
 ### 执行细节
 
@@ -91,13 +91,13 @@ ExecutionSink（登记 / 撮合 / 入账）── 结果流回内核
 
 ### 三条一致性契约
 
-CHANGELOG 0.22.0（2026-10-26）引入 axon-kernel 时即声明：九步 per-bar 编排复刻 `BacktestRunner` 语义；0.27.0 起又以 golden 指纹护栏守护三条执行路径逐字段一致。落实到行为，是三条契约：
+CHANGELOG 0.22.0（2026-10-26）引入 axon-kernel 时即声明：九步 per-bar 编排复刻 `BacktestRunner` 语义；0.26.0 起又建了 canonical golden 指纹回归，把固定负载的数值结果锁为基线（细节见下）。落实到行为，是三条契约：
 
 1. **Hold 沿用上次生效目标**；
-2. **强平后 Hold 归零**；
+2. **强平后 Hold 归零**——两条 Hold 结局的机制与守护用例见上文「Hold 的真实语义」，此处不赘述；
 3. **多品种按帧对齐**（每帧只决策本帧有真实 bar 的品种）。
 
-这三条由内核单测（含 Hold 双分支测试）与 conformance 门禁 / golden 指纹护栏共同守护：改九步的任何一步，都必须先过这些守护再合入。
+这三条由多层守护兜底：上文点名的内核单测、canonical golden 指纹回归（五个固定负载各跑一遍 `Kernel` + `BacktestSink`，把 `RunResult` 与落盘指纹逐字段比对，源码 `crates/axon-integration-tests/src/canonical.rs`），以及 `crates/axon-worker/tests/kernel_parity.rs` 对统一内核与 legacy `BacktestRunner` 的逐字段对拍。改九步的任何一步，都必须先过这些守护再合入。
 
 ### Python 最小示例：意图式宿主
 
@@ -127,7 +127,7 @@ class DualMAStrategy:
 
 kernel = worker.Kernel(initial_cash=100_000.0)
 kernel.add_strategy(DualMAStrategy(), name="dual_ma", symbol="BTC/USDT")
-# bars_by_symbol 构造见 strategy-development.md；states_by_symbol 注入同口径
+# bars_by_symbol 构造示例见 modules.md 的 axon-worker 章节；states_by_symbol 注入同口径
 result = kernel.run(bars_by_symbol={"BTC/USDT": bars})
 # 成交结果不经回调送达：下一次 on_bar 拿到的 bar 与内核回填的账面(持仓/权益)即最新事实
 ```
