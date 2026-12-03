@@ -318,6 +318,9 @@ Kernel
     └── axon-monitor (metrics / alerts)
 ```
 
+> For a step-by-step walkthrough of the nine-step orchestration and the
+> order-lifecycle ownership contract, see [Kernel Internals](kernel-internals.md).
+
 ## Concurrency Model
 
 ```text

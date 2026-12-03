@@ -2678,6 +2678,7 @@ axon-core ◄── axon-backtest ◄── axon-kernel ◄── axon-worker
   7. `push_funding` + drain the engine queue
   8. `check_margin` liquidation (tier-wise partial → zero at the lowest tier)
   9. `sample_bar_nav` (already done in step 3; skip)
+  - For the step-by-step breakdown and the ownership contract, see [Kernel Internals](kernel-internals.md).
 - **GridFrame / build_frames / BarGridBarrier**: multi-symbol backtests require bar-wise grid alignment; `build_frames(bars, InstrumentMode, states)` pivots the per-symbol sequence into `Vec<GridFrame>`; `BarGridBarrier` aggregates same-timestamp frames incrementally in paper / live mode and only triggers one `on_bar_closed` when full
 - **StrategyHost / OrderIntent**: synchronous trait; `on_event(&BarClosedEvent, &HostCtx) -> Vec<OrderIntent>`; `HostCtx` is backfilled with `equity / positions / last_price` at the end of step 3 before Hosts decide. Returning an empty `Vec` means "keep the last effective target" — **not** flattening (flattening requires explicit `OrderIntent::SetTarget { target_ratio: 0.0 }`)
 - **Three ExecutionSink implementations**:
