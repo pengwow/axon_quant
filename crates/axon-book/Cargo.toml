@@ -1,0 +1,17 @@
+[package]
+name = "axon-book"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+authors.workspace = true
+description = "订单簿增量维护器：REST 快照 + 增量流 → 双侧盘口，U/u/pu 序列校验，断链即废簿"
+
+[dependencies]
+rust_decimal.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

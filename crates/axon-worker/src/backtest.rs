@@ -42,7 +42,7 @@ use serde::Serialize;
 
 // 撮合种子流动性 + 自动 rebalance 参数。
 //
-// ponytail: 这几个值硬编码对齐 QuantCell `backtest_loop.py` 的 `_DEFAULT_*`
+// ponytail: 这几个值硬编码对齐上游 Python 回测原型的 `_DEFAULT_*`
 // 常量，使 Rust 编排路径与现有 Python 编排路径撮合口径一致（parity）。
 // 上限：跨项目耦合，多消费者或需调参时改走 `BacktestRunner` 构造参数下发。
 const REBALANCE_THRESHOLD: f64 = 0.001; // 对应 _DEFAULT_AUTO_REBALANCE_THRESHOLD
@@ -473,7 +473,7 @@ fn action_to_target(act: axon_llm::decision::Action) -> f64 {
 
 /// 把 "BTCUSDT" / "BTC-USDT" 归一化为引擎/保证金模块使用的 "BTC/USDT"
 ///
-/// 与 QuantCell `_normalize_symbol` 同规则：已有分隔符原样保留，否则去掉
+/// 与上游 Python 侧 `_normalize_symbol` 同规则：已有分隔符原样保留，否则去掉
 /// "-"/"_" 后按已知计价币后缀切分（长的优先，避免 USDC 被 USD 抢先截断）。
 pub(crate) fn instrument_key_for(sym: &str) -> String {
     let s = sym.to_uppercase();
@@ -493,7 +493,7 @@ pub(crate) fn instrument_key_for(sym: &str) -> String {
 
 /// BacktestRunner 最终输出（扩展自 Phase 1，加入 RunResult 撮合统计）
 ///
-/// 字段与 `axon_backtest::RunResult` 对齐（QuantCell 结果契约依赖这些字段），
+/// 字段与 `axon_backtest::RunResult` 对齐（Python 结果契约依赖这些字段），
 /// 平铺存储以避免 `HashMap<Instrument, _>` 的 serde map-key 问题。
 #[derive(Debug, Clone, Serialize)]
 pub struct BacktestResult {

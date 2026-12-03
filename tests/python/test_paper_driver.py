@@ -92,7 +92,7 @@ def test_rule_strategy_action_object_produces_fill():
        PyActionType pyclass 枚举实例失败，曾静默降级 Hold。
 
     内核契约：add_strategy 收到的 target_position 是**绝对数量**
-    （ratio→数量的换算在 QuantCell 侧 RustStrategyAdapter，内核不做）；
+    （ratio→数量的换算在 Python 侧适配层 RustStrategyAdapter，内核不做）；
     策略对象需带 `symbol` 属性（wrap_strategy 以此确定品种路由）。
     bar0 close=100，目标 10 BTC：买单价 = 100 + 0.0005（绝对价差），
     equity = (10000 − 10×100.0005) + 10×100 = 9999.995。

@@ -595,7 +595,7 @@ def test_sharpe_ratio_multi_bar_with_pnl_is_finite() -> None:
     """0.7.1 PR-D:多 bar 真实回测,sharpe_ratio 应为有限数(无 NaN/Inf)。
 
     关键回归:0.7.0 错传 `35_040_f64.sqrt()` 时,多 bar 场景虽然能算出
-    数值,但年化因子比正确小 13.7 倍,quantcell 看到 0.0X 的数量级。
+    数值,但年化因子比正确小 13.7 倍,应用层看到 0.0X 的数量级。
     0.7.1 用 `sharpe_ratio_annualized(900.0)` 后,数量级恢复正常(0~10)。
     """
     from axon_quant.backtest import BacktestEngine, limit_order, spot_instrument

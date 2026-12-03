@@ -5,7 +5,8 @@
 - 本模块负责:
   * 重新导出 9 个核心类 / 异常:
     - 配置:`ExchangeConfig` / `ExchangeId` / `RateLimitConfig` / `ReconnectConfig`
-    - 适配器:`BinanceAdapter` / `OkxAdapter`
+    - 适配器:`BinanceAdapter` / `OkxAdapter`(旧名 alias,指向 Session 类)
+    - Session 面:`BinanceSession` / `OkxSession` / `create_session` / `CapabilitySet`
     - 状态管理:`OrderLifecycleManager`
     - 限流:`TokenBucketRateLimiter`
     - 异常:`ExchangeError`(继承 builtin ``PyException`` 而非 ``AxonError``)
@@ -89,6 +90,12 @@ RateLimitConfig = _native_exchange_module.RateLimitConfig
 ReconnectConfig = _native_exchange_module.ReconnectConfig
 BinanceAdapter = _native_exchange_module.BinanceAdapter
 OkxAdapter = _native_exchange_module.OkxAdapter
+# Session 面（ability 四域）：Session 类 + provider 工厂 + 能力集。
+# BinanceAdapter/OkxAdapter 原生层已别名指向 Session 类，平滑期共存。
+BinanceSession = _native_exchange_module.BinanceSession
+OkxSession = _native_exchange_module.OkxSession
+CapabilitySet = _native_exchange_module.CapabilitySet
+create_session = _native_exchange_module.create_session
 OrderLifecycleManager = _native_exchange_module.OrderLifecycleManager
 TokenBucketRateLimiter = _native_exchange_module.TokenBucketRateLimiter
 
@@ -115,9 +122,14 @@ __all__ = [
     "ExchangeId",
     "RateLimitConfig",
     "ReconnectConfig",
-    # 适配器
+    # 适配器（旧名 alias，指向 Session 类）
     "BinanceAdapter",
     "OkxAdapter",
+    # Session 面（ability 四域）
+    "BinanceSession",
+    "OkxSession",
+    "CapabilitySet",
+    "create_session",
     # 状态管理
     "OrderLifecycleManager",
     "TokenBucketRateLimiter",

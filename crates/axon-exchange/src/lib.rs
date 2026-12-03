@@ -1,14 +1,14 @@
 //! # axon-exchange
 //!
-//! 交易所对接：REST + WebSocket，Binance/OKX 适配器。
+//! 交易所对接：REST + WebSocket，Binance/OKX 会话。
 //!
 //! ## 核心功能
 //!
-//! - **ExchangeAdapter trait**：统一的交易所接口
+//! - **能力域 trait**（ability/）：行情 / 执行 / 账户 / 衍生品四域会话面
 //! - **WebSocket 管理**：指数退避重连 + 熔断器
 //! - **令牌桶限流**：符合交易所 API 限制
 //! - **订单生命周期**：状态机管理、崩溃恢复
-//! - **多交易所**：Binance、OKX 适配器
+//! - **多交易所**：Binance、OKX 会话
 //!
 //! ## 使用示例
 //!
@@ -39,9 +39,6 @@
 //!         circuit_breaker_reset: Duration::from_secs(60),
 //!     },
 //!     proxy: None,
-//!     position_endpoint: "/fapi/v2/positionRisk".into(),
-//!     fapi_base_url: None,
-//!     spot_base_url: None,
 //! };
 //! ```
 //!
@@ -60,12 +57,13 @@
 //! | 行情接收 | < 5ms |
 //! | 重连恢复 | < 5s |
 
+pub mod ability;
 pub mod adapters;
 pub mod error;
 pub mod lifecycle;
 pub mod rate_limiter;
+pub mod session;
 pub mod sign;
-pub mod traits;
 pub mod types;
 pub mod ws;
 
@@ -76,7 +74,6 @@ pub use error::ExchangeError;
 pub use lifecycle::{OrderLifecycleManager, OrderRecord, TrackedOrder};
 pub use rate_limiter::TokenBucketRateLimiter;
 pub use sign::{binance as sign_binance, okx as sign_okx};
-pub use traits::ExchangeAdapter;
 pub use types::*;
 pub use ws::manager::WebSocketManager;
 
@@ -125,9 +122,6 @@ mod tests {
                 circuit_breaker_reset: Duration::from_secs(1),
             },
             proxy: None,
-            position_endpoint: "/fapi/v2/positionRisk".into(),
-            fapi_base_url: None,
-            spot_base_url: None,
         }
     }
 

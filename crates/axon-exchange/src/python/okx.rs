@@ -1,116 +1,103 @@
-//! Python 端 `OkxAdapter` —— 委托 `adapters::okx::OkxAdapter`。
+//! Python 端 `OkxSession` —— 委托 `session::okx::OkxSession`（ability 四域 face）。
 //!
-//! ## 与 Rust API 的关键差异
+//! ## 与 binance.rs 的关系（Task 0.7 迁移）
 //!
-//! - **同步包装**:Rust 端 `OkxAdapter` 所有方法都是 `async`(基于 tokio),
-//!   Python 端用 `tokio::runtime::Runtime::block_on` 同步包装,符合 Python
-//!   端无 asyncio 的调用习惯(同 `axon-data::python::PyDataService`)。
+//! 旧 `PyOkxAdapter` → 冻结层 `OkxAdapter` 的直连已替换为统一会话
+//! `OkxSession`：pymethod 名字/参数/返回的 py 面 **100% 保留**，方法体改为
+//! 委托四个能力域 trait（`ExchangeSession` → market_data / execution /
+//! account / derivatives）。模块顶部原注释中的适配仍是事实：
 //!
-//! - **Order 字典协议**:Python 端不直接构造 `Order` struct,通过 `dict`
-//!   注入,内部 `dict_to_order` 转换(同 `binance.rs` 风格)。
-//!   OKX 的 `clOrdId` 字段就是 `client_order_id`(UUID),与 Binance
-//!   `newClientOrderId` 等价。
+//! - **同步包装**：Rust 端方法都是 `async`，Python 端用
+//!   `tokio::runtime::Runtime::block_on` 同步包装；IO 段 `py.detach` 释放 GIL。
+//! - **Order 字典协议**：dict → `OrderSpec` 同名搬运；`exchange` 由会话身份
+//!   决定（丢弃）；`meta` 保留旧面类型校验后丢弃；`reduce_only`/`post_only`
+//!   旧面本就不读，保持忽略。
+//! - **类型输出字典化**：Decimal 字段全部 `str`（精度无损）。
+//! - **OKX 特有差异**：必须 `passphrase`；symbol 格式 `"BTC-USDT"`；
+//!   dict 协议只接受 `"market"` / `"limit"`（stop 单 M2 后暴露）。
 //!
-//! - **类型输出字典化**:`get_balance` / `get_positions` / `get_ticker` /
-//!   `get_depth` / 合约相关方法返回 `dict` / `list[dict]`,Decimal 字段
-//!   全部用 `str` 表示(精度无损)。
+//! ## M0 能力收窄（诚实缺口，不伪造数据）
 //!
-//! - **`&mut self.inner` 方法用 `PyRefMut<Self>` 包装**:同 `binance.rs`,
-//!   通过 destructure 把 `slf` 拆成 `inner` + `rt` 两个独立借用,避免
-//!   `&mut self.inner` 与 `self.rt.block_on(&self)` 同时借用冲突。
-//!
-//! - **安全**:`ExchangeConfig.api_secret` 不暴露到 `__repr__`(详见
-//!   `config.rs`);调用方应使用 `python/axon_quant/exchange.py` 提供的
-//!   `okx_testnet_config()` 工厂从环境变量读 key + passphrase。
-//!
-//! ## 当前实现覆盖
-//!
-//! - `connect` / `disconnect` / `subscribe` / `place_order` / `cancel_order`
-//! - `get_balance` / `get_positions` / `get_depth` / `get_ticker`
-//! - `set_leverage` / `set_margin_type` / `get_leverage_brackets` /
-//!   `set_position_mode` / `get_funding_rate` / `get_account_info` /
-//!   `get_open_interest` / `get_long_short_ratio`
-//!
-//! ## OKX 特有差异
-//!
-//! - **passphrase**:OKX 必须,通过 `ExchangeConfig.passphrase` 传入
-//!   (已在 `config.rs` 暴露 getter)
-//! - **symbol 格式**:OKX 用 `"BTC-USDT"`(中划线)而非 Binance 的 `"BTCUSDT"`
-//!   (无中划线);`dict_to_order` 不强制,直接透传字符串
-//! - **撤单需 instId**:OKX 撤单 API 需要 `instId` + `clOrdId`,
-//!   内部维护 `clOrdId -> instId` 映射,`place_order` 时写入,
-//!   `cancel_order` 时查找;若找不到返回 `OrderNotFound`
+//! - `get_depth`：四域 M0 未披露 `order_book` 能力（stage1 全 false），改为
+//!   报 `ApiError(code=-1)`；原 books5 缓存读后会话面重开时恢复。
+//! - `fetch_ohlcv` 等委托 `market_data()`，symbol/interval 原样透传
+//!   （OKX 中划线格式由冻结层处理）。
 
 use std::str::FromStr;
 use std::sync::Arc;
 
-use pyo3::PyRefMut;
-use pyo3::exceptions::PyKeyError;
+use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList};
 use rust_decimal::Decimal;
 use tokio::runtime::Runtime;
+use tokio::sync::mpsc::Receiver;
 
-use axon_core::dict_field;
-use axon_core::parse_py_enum;
+use axon_core::{dict_field, parse_py_enum};
 
-use crate::adapters::okx::OkxAdapter;
-use crate::traits::ExchangeAdapter;
+use crate::ability::ExchangeSession;
+use crate::ability::types::{ExchangeEvent, OrderRef, OrderSpec};
+use crate::error::ExchangeError as RustExchangeError;
+use crate::session::okx::OkxSession;
 use crate::types::{
-    MarginType as RustMarginType, Order as RustOrder, OrderId as RustOrderId,
-    OrderType as RustOrderType, Side as RustSide, Symbol as RustSymbol, TimeInForce as RustTif,
+    AccountBalance, AccountInfo, Kline, MarginType as RustMarginType, OrderId as RustOrderId,
+    OrderType as RustOrderType, Side as RustSide, Symbol as RustSymbol, Ticker,
+    TimeInForce as RustTif,
 };
 
 use super::config::PyExchangeConfig;
 use super::error::to_py_err;
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 主类: PyOkxAdapter
+// 主类: PyOkxSession
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Python 端 `OkxAdapter` —— OKX 现货 / 合约 REST + WebSocket。
+/// Python 端 `OkxSession` —— OKX 现货 / 合约 REST + WebSocket（统一会话形态）。
 ///
-/// 内部持有 `OkxAdapter` 与一个 current-thread tokio Runtime,
-/// 所有 async 方法走 `rt.block_on` 同步包装。
+/// 内部持有 `OkxSession`、统一事件流 receiver（装配期单次配发）与一个
+/// current-thread tokio Runtime，所有 async 方法走 `rt.block_on` 同步包装。
 ///
-/// **生命周期**:用户用 `OkxAdapter(config)` 构造;`connect` 启动
-/// WebSocket 监督任务;`disconnect` 优雅关闭。用完应 `disconnect()` 释放
-/// 网络资源。
+/// **passphrase**：构造时需在 `ExchangeConfig.passphrase` 传入 OKX
+/// passphrase（可通过 `okx_testnet_config()` 工厂从 `OKX_PASSPHRASE`
+/// 环境变量读）。
 ///
-/// **passphrase**:构造时需在 `ExchangeConfig.passphrase` 传入 OKX
-/// passphrase(可通过 `okx_testnet_config()` 工厂从 `OKX_PASSPHRASE`
-/// 环境变量读)。
-///
-/// `skip_from_py_object`:Python 端不传 `OkxAdapter` 实例给其他
-/// Python 函数(只通过构造 + 调方法使用);`__init__` 收 `ExchangeConfig`
-/// 已经通过 `from_py_object` 实现。
-#[pyclass(name = "OkxAdapter", skip_from_py_object)]
-pub struct PyOkxAdapter {
-    /// Rust 端 `OkxAdapter`(持有 config + client + ws supervisor + order_inst_ids 映射)
-    inner: OkxAdapter,
-    /// Tokio current-thread 运行时(`block_on` 包装 async API)
+/// `skip_from_py_object`：Python 端不传 `OkxSession` 实例给其他 Python
+/// 函数（只通过构造 + 调方法使用）；`__init__` 收 `ExchangeConfig` 已经
+/// 通过 `from_py_object` 实现。
+#[pyclass(name = "OkxSession", skip_from_py_object)]
+pub struct PyOkxSession {
+    /// 统一会话（ability 四域 face 的 OKX 装配，冻结层持 config + client + ws）
+    session: OkxSession,
+    /// 统一事件流（`take_event_rx_json` 首次调用从 session 单次配发取得）
+    event_rx: Option<Receiver<ExchangeEvent>>,
+    /// Tokio current-thread 运行时（`block_on` 包装 async API）
     rt: Arc<Runtime>,
 }
 
 #[pymethods]
-impl PyOkxAdapter {
-    /// 构造一个未连接的 `OkxAdapter`。
+impl PyOkxSession {
+    /// 构造一个未连接的 `OkxSession`。
     ///
     /// 构造后**必须**调用 `connect()` 才会启动 WebSocket 监督任务。
     /// 多次 `connect()` / `disconnect()` 切换安全。
     #[new]
-    fn new(config: PyExchangeConfig) -> PyResult<Self> {
+    pub(crate) fn new(config: PyExchangeConfig) -> PyResult<Self> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("tokio: {e}")))?;
+        // （无网络副作用；WS 监督在 connect() 才起）
+        let session = rt
+            .block_on(OkxSession::new(config.inner))
+            .map_err(to_py_err)?;
         Ok(Self {
-            inner: OkxAdapter::new(config.inner),
+            session,
+            event_rx: None,
             rt: Arc::new(rt),
         })
     }
 
-    /// 返回交易所 ID(`"okx"`)。
+    /// 返回交易所 ID（`"okx"`，同旧 face 小写形态）。
     #[getter]
     fn exchange_id(&self) -> String {
         "okx".to_string()
@@ -122,21 +109,17 @@ impl PyOkxAdapter {
     fn connect(mut slf: PyRefMut<'_, Self>, py: Python<'_>) -> PyResult<()> {
         // 并发语义：block_on 同步等待交易所 REST/WS IO，段内不触碰 Python 对象，
         // detach 释放 GIL 多线程可真并行；PyRefMut 的借用标记由 slf 保持
-        let Self { inner, rt } = &mut *slf;
-        py.detach(|| {
-            rt.block_on(async move { inner.connect().await })
-                .map_err(to_py_err)
-        })
+        let Self { session, rt, .. } = &mut *slf;
+        let session = &mut *session;
+        py.detach(|| rt.block_on(session.connect()).map_err(to_py_err))
     }
 
     /// 断开连接:关闭 WebSocket 监督任务。
     fn disconnect(mut slf: PyRefMut<'_, Self>, py: Python<'_>) -> PyResult<()> {
         // 同 connect：block_on 同步交易所 IO，detach 释放 GIL
-        let Self { inner, rt } = &mut *slf;
-        py.detach(|| {
-            rt.block_on(async move { inner.disconnect().await })
-                .map_err(to_py_err)
-        })
+        let Self { session, rt, .. } = &mut *slf;
+        let session = &mut *session;
+        py.detach(|| rt.block_on(session.disconnect()).map_err(to_py_err))
     }
 
     /// 订阅行情:WebSocket 订阅 Tickers / books5 / trades 多路流。
@@ -152,45 +135,49 @@ impl PyOkxAdapter {
         symbols: Vec<String>,
     ) -> PyResult<()> {
         // 同 connect：block_on 同步交易所 IO，detach 释放 GIL
+        // 四域 subscribe(symbol, interval) 单 symbol；interval 为占位参数被
+        // 冻结层忽略（实际频道由 OKX 装配层决定），逐 symbol 逐个订阅
         let rust_symbols: Vec<RustSymbol> = symbols.into_iter().map(RustSymbol::new).collect();
-        let Self { inner, rt } = &mut *slf;
+        let Self { session, rt, .. } = &mut *slf;
+        let md = session.market_data();
         py.detach(|| {
-            rt.block_on(async move { inner.subscribe(&rust_symbols).await })
-                .map_err(to_py_err)
+            rt.block_on(async {
+                for sym in &rust_symbols {
+                    md.subscribe(sym.clone(), "1m").await?;
+                }
+                Ok(())
+            })
+            .map_err(to_py_err)
         })
     }
 
-    /// 下单:接受 dict,返回 `order_id` (UUID 字符串)。
+    /// 下单:接受 dict,返回 `client_order_id` (UUID 字符串,对应 OKX `clOrdId`)。
     ///
     /// dict 必填字段:
     /// - `symbol` (str): 交易对(OKX 格式,如 `"BTC-USDT"`)
     /// - `side` (str): `"buy"` / `"sell"`
-    /// - `type` (str): `"market"` / `"limit"`
+    /// - `type` (str): `"market"` / `"limit"`（OKX M0 限制）
     /// - `quantity` (str/Decimal): 下单数量
     /// - `tif` (str): `"GTC"` / `"IOC"` / `"FOK"`
     ///
     /// dict 可选字段:
     /// - `price` (str/Decimal,Optional): 限价单必填
     /// - `client_order_id` (str,Optional): 客户端订单 ID(UUID 字符串),
-    ///   OKX 端映射为 `clOrdId`;缺省时自动生成
-    /// - `meta` (dict,Optional): 透传给交易所的元数据
-    ///
-    /// **错误**:`ConnectionFailed` (未连接) / `OrderRejected` /
-    /// `InsufficientBalance` / `ApiError` / `ParseError`。
+    ///   缺省时自动生成
+    /// - `meta` (dict,Optional): 旧面透传元数据——保留类型校验，内容丢弃
     fn place_order<'py>(
         mut slf: PyRefMut<'py, Self>,
         py: Python<'py>,
         order_dict: &Bound<'py, PyDict>,
     ) -> PyResult<String> {
-        // 解析段：dict → RustOrder 触碰 Python dict，持 GIL 留在闭包外
-        let rust_order = dict_to_order(order_dict, crate::types::ExchangeId::Okx)?;
+        // 解析段：dict → OrderSpec 触碰 Python dict，持 GIL 留在闭包外
+        let spec = dict_to_order_spec(order_dict)?;
         // 纯 Rust 段：block_on REST 下单，detach 释放 GIL；返回构造持 GIL
-        let Self { inner, rt } = &mut *slf;
-        let order_id = py.detach(|| {
-            rt.block_on(async move { inner.send_order(rust_order).await })
-                .map_err(to_py_err)
-        })?;
-        Ok(order_id.to_string())
+        let Self { session, rt, .. } = &mut *slf;
+        let exec = session.execution();
+        let ack = py.detach(|| rt.block_on(exec.submit_order(spec)).map_err(to_py_err))?;
+        // 同旧面：默认返回我方 client_order_id（UUID 串）
+        Ok(ack.client_order_id.to_string())
     }
 
     /// 取消订单。
@@ -198,17 +185,21 @@ impl PyOkxAdapter {
     /// Args:
     /// - `order_id` (str): 订单 ID(UUID 字符串,对应 OKX `clOrdId`)
     ///
-    /// **注意**:OKX 撤单需要 `instId` + `clOrdId`,我们通过
-    /// `client_order_id` → `instId` 内部映射查找;若该订单不在本地映射,
-    /// 返回 `OrderNotFound`。
-    fn cancel_order(mut slf: PyRefMut<'_, Self>, py: Python<'_>, order_id: &str) -> PyResult<()> {
-        // 同 connect：block_on 同步交易所 IO，detach 释放 GIL
+    /// **注意**:四域撤单统一 `OrderRef` 入口;OKX 冻结层按 `client_order_id`
+    /// 自行定位 `instId`(内部 clOrdId→instId 映射);找不到映射时返回
+    /// `OrderNotFound`。
+    fn cancel_order(&self, py: Python<'_>, order_id: &str) -> PyResult<()> {
         let oid = parse_order_id(order_id)?;
-        let Self { inner, rt } = &mut *slf;
+        // 四域 OrderRef 需要 symbol 定位;py 旧面不带 symbol → 传空串由冻结层
+        // 依赖 client_order_id 本地映射找回 instId
+        let locate = OrderRef::by_client(RustSymbol::new(String::new()), oid);
+        let exec = self.session.execution();
         py.detach(|| {
-            rt.block_on(async move { inner.cancel_order(oid).await })
+            self.rt
+                .block_on(exec.cancel_order(locate))
                 .map_err(to_py_err)
-        })
+        })?;
+        Ok(())
     }
 
     /// 查询余额:返回 `dict[currency, dict]`。
@@ -221,7 +212,7 @@ impl PyOkxAdapter {
         // 纯 Rust 段：block_on REST 查询，detach 释放 GIL；dict 构造持 GIL
         let balances = py.detach(|| {
             self.rt
-                .block_on(async { self.inner.get_balance().await })
+                .block_on(self.session.account().balances())
                 .map_err(to_py_err)
         })?;
         let d = PyDict::new(py);
@@ -236,7 +227,7 @@ impl PyOkxAdapter {
         // 同 get_balance：block_on REST 查询，detach 释放 GIL；list 构造持 GIL
         let positions = py.detach(|| {
             self.rt
-                .block_on(async { self.inner.get_positions().await })
+                .block_on(self.session.account().positions())
                 .map_err(to_py_err)
         })?;
         let list = PyList::empty(py);
@@ -246,21 +237,17 @@ impl PyOkxAdapter {
         Ok(list)
     }
 
-    /// 同步读深度缓存(WebSocket 收到 books5 时更新)。
+    /// 深度快照（books5 缓存读）。
     ///
-    /// `None` 表示该 symbol 还没有深度数据。
-    /// 注：实现为本地缓存读（无 block_on），亚微秒级，不释放 GIL。
+    /// M0 收窄：四域未披露 `order_book` 能力，统一报 `ApiError(code=-1)`；
+    /// 统一事件流/深度通道在会话面重开时恢复。
     fn get_depth<'py>(
         &self,
-        py: Python<'py>,
+        _py: Python<'py>,
         symbol: &str,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let rust_symbol = RustSymbol::new(symbol);
-        let snap = self.inner.get_depth(&rust_symbol);
-        match snap {
-            Some(s) => Ok(Some(depth_snapshot_to_dict(py, &s)?)),
-            None => Ok(None),
-        }
+        let _ = symbol;
+        Err(closing_gap_error("get_depth", "order_book"))
     }
 
     /// 同步读 Ticker 缓存(WebSocket 收到 tickers 时更新)。
@@ -271,7 +258,7 @@ impl PyOkxAdapter {
         symbol: &str,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
         let rust_symbol = RustSymbol::new(symbol);
-        let ticker = self.inner.get_ticker(&rust_symbol);
+        let ticker = self.session.market_data().ticker_snapshot(&rust_symbol);
         match ticker {
             Some(t) => Ok(Some(ticker_to_dict(py, &t)?)),
             None => Ok(None),
@@ -283,10 +270,9 @@ impl PyOkxAdapter {
     /// 设置杠杆倍数(OKX 范围 1-125)。
     fn set_leverage(&self, py: Python<'_>, symbol: &str, leverage: u8) -> PyResult<()> {
         // 同 get_balance：block_on REST 写操作，detach 释放 GIL
-        let sym = symbol.to_string();
         py.detach(|| {
             self.rt
-                .block_on(async move { self.inner.set_leverage(&sym, leverage).await })
+                .block_on(self.session.account().set_leverage(symbol, leverage))
                 .map_err(to_py_err)
         })
     }
@@ -295,10 +281,9 @@ impl PyOkxAdapter {
     fn set_margin_type(&self, py: Python<'_>, symbol: &str, margin_type: &str) -> PyResult<()> {
         // 同 get_balance：block_on REST 写操作，detach 释放 GIL
         let mt = parse_margin_type(margin_type)?;
-        let sym = symbol.to_string();
         py.detach(|| {
             self.rt
-                .block_on(async move { self.inner.set_margin_type(&sym, mt).await })
+                .block_on(self.session.account().set_margin_type(symbol, mt))
                 .map_err(to_py_err)
         })
     }
@@ -310,10 +295,9 @@ impl PyOkxAdapter {
         symbol: &str,
     ) -> PyResult<Bound<'py, PyList>> {
         // 同 get_balance：block_on REST 查询，detach 释放 GIL；list 构造持 GIL
-        let sym = symbol.to_string();
         let brackets = py.detach(|| {
             self.rt
-                .block_on(async move { self.inner.get_leverage_brackets(&sym).await })
+                .block_on(self.session.account().leverage_brackets(Some(symbol)))
                 .map_err(to_py_err)
         })?;
         let list = PyList::empty(py);
@@ -334,7 +318,7 @@ impl PyOkxAdapter {
         // 同 get_balance：block_on REST 写操作，detach 释放 GIL
         py.detach(|| {
             self.rt
-                .block_on(async move { self.inner.set_position_mode(hedge_mode).await })
+                .block_on(self.session.account().set_position_mode(hedge_mode))
                 .map_err(to_py_err)
         })
     }
@@ -342,14 +326,13 @@ impl PyOkxAdapter {
     /// 获取资金费率(SWAP 合约)。
     fn get_funding_rate<'py>(&self, py: Python<'py>, symbol: &str) -> PyResult<Bound<'py, PyDict>> {
         // 同 get_balance：block_on REST 查询，detach 释放 GIL；dict 构造持 GIL
-        let sym = symbol.to_string();
         let rate = py.detach(|| {
             self.rt
-                .block_on(async move { self.inner.get_funding_rate(&sym).await })
+                .block_on(self.session.derivatives().funding_rate(symbol))
                 .map_err(to_py_err)
         })?;
         let d = PyDict::new(py);
-        d.set_item("symbol", &rate.symbol)?;
+        d.set_item("symbol", rate.symbol)?;
         d.set_item("rate", rate.rate.to_string())?;
         d.set_item("next_funding_ms", rate.next_funding_ms)?;
         d.set_item("mark_price", rate.mark_price.to_string())?;
@@ -360,12 +343,12 @@ impl PyOkxAdapter {
     /// 获取完整账户信息(余额 + 盈亏 + 保证金 + 持仓模式)。
     fn get_account_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         // 同 get_balance：block_on REST 查询，detach 释放 GIL；dict 构造持 GIL
-        let info = py.detach(|| {
+        let view = py.detach(|| {
             self.rt
-                .block_on(async { self.inner.get_account_info().await })
+                .block_on(self.session.account().account_view())
                 .map_err(to_py_err)
         })?;
-        account_info_to_dict(py, &info)
+        account_info_to_dict(py, &view.info)
     }
 
     /// 获取未平仓合约数。
@@ -375,14 +358,13 @@ impl PyOkxAdapter {
         symbol: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
         // 同 get_balance：block_on REST 查询，detach 释放 GIL；dict 构造持 GIL
-        let sym = symbol.to_string();
         let oi = py.detach(|| {
             self.rt
-                .block_on(async move { self.inner.get_open_interest(&sym).await })
+                .block_on(self.session.derivatives().open_interest(symbol))
                 .map_err(to_py_err)
         })?;
         let d = PyDict::new(py);
-        d.set_item("symbol", &oi.symbol)?;
+        d.set_item("symbol", oi.symbol)?;
         d.set_item("contracts", oi.contracts)?;
         d.set_item("notional", oi.notional.to_string())?;
         d.set_item("timestamp_ms", oi.timestamp_ms)?;
@@ -396,14 +378,13 @@ impl PyOkxAdapter {
         symbol: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
         // 同 get_balance：block_on REST 查询，detach 释放 GIL；dict 构造持 GIL
-        let sym = symbol.to_string();
         let r = py.detach(|| {
             self.rt
-                .block_on(async move { self.inner.get_long_short_ratio(&sym).await })
+                .block_on(self.session.derivatives().long_short_ratio(symbol))
                 .map_err(to_py_err)
         })?;
         let d = PyDict::new(py);
-        d.set_item("symbol", &r.symbol)?;
+        d.set_item("symbol", r.symbol)?;
         d.set_item("long_ratio", r.long_ratio)?;
         d.set_item("short_ratio", r.short_ratio)?;
         d.set_item("long_short_ratio", r.long_short_ratio)?;
@@ -419,51 +400,98 @@ impl PyOkxAdapter {
         interval: &str,
         limit: usize,
     ) -> PyResult<Bound<'py, PyList>> {
-        // 同 get_balance：block_on REST 查询，detach 释放 GIL；list 构造持 GIL
-        let sym = RustSymbol::new(symbol);
-        let bars = py.detach(|| {
+        // 同 get_balance：block_on REST 查询，detach 释放 GIL；list 构造持 GIL。
+        // dict 构造需要 GIL，都在 detach 外做，闭包只负责收集原生数据并传播错误
+        let list: Vec<_> = py.detach(|| {
             self.rt
-                .block_on(async move { self.inner.fetch_ohlcv(&sym, interval, limit).await })
+                .block_on(self.session.market_data().fetch_ohlcv(
+                    symbol,
+                    interval,
+                    limit as u32,
+                    None,
+                    None,
+                ))
                 .map_err(to_py_err)
         })?;
-        let list = PyList::empty(py);
-        for bar in &bars {
-            list.append(bar_to_dict(py, bar)?)?;
+        let out = PyList::empty(py);
+        for k in &list {
+            out.append(kline_to_dict(py, k)?)?;
         }
-        Ok(list)
+        Ok(out)
+    }
+
+    /// 统一事件流直读（JSON lines 协议，与 binance 同构）。
+    ///
+    /// 返回:
+    /// - `None`: 统一事件流已被其他装配方取走（单次配发语义）
+    /// - `list[str]`: 当前就绪的事件，每项为 serde JSON（带 type tag）
+    ///
+    /// 首次调用从 session 单次配发取得 receiver 并缓存；后续调用只抽干
+    /// 当前就绪的事件（非阻塞轮询语义）。
+    fn take_event_rx_json<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+    ) -> PyResult<Option<Bound<'py, PyList>>> {
+        let Self {
+            session, event_rx, ..
+        } = &mut *slf;
+        if event_rx.is_none() {
+            // 装配期单次配发：session 层保证只发一次；被其他装配方抢先则返回 None
+            *event_rx = session.take_event_rx();
+        }
+        let Some(event_rx) = event_rx.as_mut() else {
+            return Ok(None);
+        };
+        let out = PyList::empty(py);
+        // ponytail: 就绪即取的非阻塞轮询,不做 push 模式;上限受 ws 吞吐自然约束,
+        // 需要背压时升级为批量 chan 分发
+        while let Ok(ev) = event_rx.try_recv() {
+            let json =
+                serde_json::to_string(&ev).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            out.append(json)?;
+        }
+        Ok(Some(out))
     }
 
     fn __repr__(&self) -> String {
-        "OkxAdapter(...)".to_string()
+        "OkxSession(...)".to_string()
     }
 }
 
-/// Bar → Python dict（timestamp 为毫秒，OHLCV 为 f64）
-fn bar_to_dict<'py>(py: Python<'py>, bar: &axon_core::Bar) -> PyResult<Bound<'py, PyDict>> {
-    use pyo3::types::PyDict;
+/// 四域 M0 未覆盖的旧方法统一报错（ApiError code=-1，交易所无关）。
+fn closing_gap_error(method: &str, capability: &str) -> PyErr {
+    to_py_err(RustExchangeError::ApiError {
+        code: -1,
+        message: format!(
+            "{method} not available on the unified session face (M0): capability '{capability}' not disclosed"
+        ),
+    })
+}
+
+/// `Kline` → dict（timestamp 毫秒 + OHLCV f64；与旧 bar dict 同 schema）。
+fn kline_to_dict<'py>(py: Python<'py>, k: &Kline) -> PyResult<Bound<'py, PyDict>> {
+    use rust_decimal::prelude::ToPrimitive;
     let d = PyDict::new(py);
-    d.set_item("timestamp", bar.timestamp.nanos / 1_000_000)?;
-    d.set_item("open", bar.open.as_f64())?;
-    d.set_item("high", bar.high.as_f64())?;
-    d.set_item("low", bar.low.as_f64())?;
-    d.set_item("close", bar.close.as_f64())?;
-    d.set_item("volume", bar.volume.as_f64())?;
+    d.set_item("timestamp", k.timestamp_ms)?;
+    d.set_item("open", k.open.to_f64().unwrap_or(0.0))?;
+    d.set_item("high", k.high.to_f64().unwrap_or(0.0))?;
+    d.set_item("low", k.low.to_f64().unwrap_or(0.0))?;
+    d.set_item("close", k.close.to_f64().unwrap_or(0.0))?;
+    d.set_item("volume", k.volume.to_f64().unwrap_or(0.0))?;
     Ok(d)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// dict ↔ Order / 输出字典化 helper(与 binance.rs 风格一致,exchange 字段写 OKX)
+// dict ↔ OrderSpec / 输出字典化 helper(与 binance.rs 风格一致,exchange 由会话决定)
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Python dict → Rust [`RustOrder`](OKX 模式)。
+/// Python dict → [`OrderSpec`](OKX 模式)。
 ///
 /// 必填:`symbol` / `side` / `type` / `quantity` / `tif`
 /// 可选:`price`(限价单必填)/ `client_order_id`(UUID str,缺省自动生成)/
-///      `meta`(dict,OKX 可透传 `tag` 等额外字段)
-fn dict_to_order(
-    dict: &Bound<'_, PyDict>,
-    exchange: crate::types::ExchangeId,
-) -> PyResult<RustOrder> {
+///      `meta`(dict,保留旧面类型校验,内容丢弃)
+fn dict_to_order_spec(dict: &Bound<'_, PyDict>) -> PyResult<OrderSpec> {
+    // 必填字段走 dict_field!（缺缺失文案与旧面 dict 协议一致）
     let symbol: String = dict_field!(dict, "symbol", String);
     let side_str: String = dict_field!(dict, "side", String);
     let side = parse_side(&side_str)?;
@@ -492,13 +520,11 @@ fn dict_to_order(
 
     // order_type + 校验 price 一致性
     // 注:OKX 官方支持 market / limit;stop_loss / stop_limit 在 OKX 用
-    // `orderToOrderType=conditional` 模式,Stage 5 不暴露,限制到 market/limit
+    // conditional 模式,M2 再暴露,限制到 market/limit（同旧面）
     let order_type = match type_str.to_lowercase().as_str() {
         "market" => {
             if price.is_some() {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "market order must not have 'price'",
-                ));
+                return Err(PyValueError::new_err("market order must not have 'price'"));
             }
             RustOrderType::Market
         }
@@ -509,41 +535,42 @@ fn dict_to_order(
             RustOrderType::Limit
         }
         other => {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "OKX unsupported order type: {other} (supported: market / limit)"
             )));
         }
     };
 
-    // meta: 可选 dict[str, str]
-    let mut meta = std::collections::HashMap::new();
+    // meta: 旧协议可选 dict[str, str]。OrderSpec 无 meta 字段（冻结层自管），
+    // 这里仅保留旧面的类型校验行为，内容丢弃。
     if let Some(m) = dict.get_item("meta")? {
         let m_dict: &Bound<'_, PyDict> = m.cast()?;
         for (k, v) in m_dict.iter() {
-            let ks: String = k.extract()?;
-            let vs: String = v.extract()?;
-            meta.insert(ks, vs);
+            let _: String = k.extract()?;
+            let _: String = v.extract()?;
         }
     }
 
-    Ok(RustOrder {
+    Ok(OrderSpec {
         client_order_id,
         symbol: RustSymbol::new(symbol),
         side,
         order_type,
-        price,
         quantity,
-        time_in_force,
-        exchange,
-        meta,
+        price,
+        time_in_force: Some(time_in_force),
+        reduce_only: false,
+        post_only: false,
+        // 触发字段：OKX py 面契约仍限 market/limit（conditional 单 M2 后再暴露），
+        // 字段补 None 保持 OrderSpec 字面量完整
+        stop_price: None,
+        callback_rate: None,
+        working_type: None,
     })
 }
 
 /// Rust `AccountBalance` → Python dict
-fn balance_to_dict<'py>(
-    py: Python<'py>,
-    b: &crate::types::AccountBalance,
-) -> PyResult<Bound<'py, PyDict>> {
+fn balance_to_dict<'py>(py: Python<'py>, b: &AccountBalance) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("currency", &b.currency)?;
     d.set_item("available", b.available.to_string())?;
@@ -551,7 +578,7 @@ fn balance_to_dict<'py>(
     Ok(d)
 }
 
-/// Rust `Position` → Python dict
+/// Rust `Position` → Python dict（同旧 face：基础五键，Decimal→str）
 fn position_to_dict<'py>(
     py: Python<'py>,
     p: &crate::types::Position,
@@ -566,50 +593,19 @@ fn position_to_dict<'py>(
 }
 
 /// Rust `Ticker` → Python dict
-fn ticker_to_dict<'py>(py: Python<'py>, t: &crate::types::Ticker) -> PyResult<Bound<'py, PyDict>> {
+fn ticker_to_dict<'py>(py: Python<'py>, t: &Ticker) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("symbol", t.symbol.to_string())?;
     d.set_item("bid", t.bid.to_string())?;
     d.set_item("ask", t.ask.to_string())?;
     d.set_item("last", t.last.to_string())?;
     d.set_item("volume_24h", t.volume_24h.to_string())?;
-    d.set_item("timestamp", t.timestamp.to_rfc3339())?;
+    d.set_item("timestamp", super::ms_to_rfc3339(t.timestamp_ms))?;
     Ok(d)
-}
-
-/// Rust `DepthSnapshot` → Python dict
-fn depth_snapshot_to_dict<'py>(
-    py: Python<'py>,
-    s: &crate::types::DepthSnapshot,
-) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("symbol", s.symbol.to_string())?;
-    d.set_item("bids", depth_levels_to_list(py, &s.bids)?)?;
-    d.set_item("asks", depth_levels_to_list(py, &s.asks)?)?;
-    d.set_item("timestamp", s.timestamp.to_rfc3339())?;
-    Ok(d)
-}
-
-/// 深度层 `Vec<(Decimal, Decimal)>` → Python `list[[price, qty]]`
-fn depth_levels_to_list<'py>(
-    py: Python<'py>,
-    levels: &[(Decimal, Decimal)],
-) -> PyResult<Bound<'py, PyList>> {
-    let list = PyList::empty(py);
-    for (price, qty) in levels {
-        let pair = PyList::empty(py);
-        pair.append(price.to_string())?;
-        pair.append(qty.to_string())?;
-        list.append(pair)?;
-    }
-    Ok(list)
 }
 
 /// Rust `AccountInfo` → Python dict
-fn account_info_to_dict<'py>(
-    py: Python<'py>,
-    info: &crate::types::AccountInfo,
-) -> PyResult<Bound<'py, PyDict>> {
+fn account_info_to_dict<'py>(py: Python<'py>, info: &AccountInfo) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("total_balance", info.total_balance.to_string())?;
     d.set_item("available_balance", info.available_balance.to_string())?;
@@ -617,6 +613,7 @@ fn account_info_to_dict<'py>(
     d.set_item("margin_used", info.margin_used.to_string())?;
     d.set_item("initial_margin", info.initial_margin.to_string())?;
     d.set_item("maintenance_margin", info.maintenance_margin.to_string())?;
+    // 同旧面：Debug 形态（"Net"/"Hedge"）
     d.set_item("position_mode", format!("{:?}", info.position_mode))?;
     d.set_item("as_of_ms", info.as_of_ms)?;
     Ok(d)
@@ -629,8 +626,7 @@ fn account_info_to_dict<'py>(
 /// Python `Decimal` / `int` / `float` / `str` → Rust `Decimal`(精度无损)
 fn py_to_decimal(obj: &Bound<'_, PyAny>) -> PyResult<Decimal> {
     let s: String = obj.call_method0("__str__")?.extract()?;
-    Decimal::from_str(&s)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("invalid decimal: {e}")))
+    Decimal::from_str(&s).map_err(|e| PyValueError::new_err(format!("invalid decimal: {e}")))
 }
 
 parse_py_enum!(parse_side, RustSide, [
@@ -649,7 +645,7 @@ fn parse_margin_type(s: &str) -> PyResult<RustMarginType> {
     match s.to_lowercase().as_str() {
         "isolated" => Ok(RustMarginType::Isolated),
         "cross" => Ok(RustMarginType::Cross),
-        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+        other => Err(PyValueError::new_err(format!(
             "invalid margin type: {other} (expected 'isolated' or 'cross')"
         ))),
     }
@@ -659,16 +655,16 @@ fn parse_margin_type(s: &str) -> PyResult<RustMarginType> {
 fn parse_order_id(s: &str) -> PyResult<RustOrderId> {
     uuid::Uuid::from_str(s)
         .map(RustOrderId)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("invalid order id: {e}")))
+        .map_err(|e| PyValueError::new_err(format!("invalid order id: {e}")))
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 注册
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// 在 `_native.exchange` 下注册 `OkxAdapter`
+/// 在 `_native.exchange` 下注册 `OkxSession`
 pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
-    parent.add_class::<PyOkxAdapter>()
+    parent.add_class::<PyOkxSession>()
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -678,22 +674,18 @@ pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ExchangeId;
+    use crate::ability::session::CapabilitySet;
+    use crate::types::{ExchangeId, RateLimitConfig as RustRate, ReconnectConfig as RustReconnect};
     use rust_decimal_macros::dec;
+    use std::time::Duration;
 
     /// 测试用 OKX testnet 配置(带 passphrase)
     ///
-    /// 直接构造 `PyExchangeConfig { inner: ... }`,避免依赖 `#[pymethods]`
-    /// 的 `new` 方法可见性(`#[new]` 只对 Python 端可见,Rust 端调用需要
-    /// 单独的 `pub fn`)。inner 字段是 `pub` 允许这样做。
+    /// 直接构造 `PyExchangeConfig { inner: ... }`,inner 字段是 `pub`。
     fn test_config() -> PyExchangeConfig {
-        use crate::types::{
-            ExchangeId as RustId, RateLimitConfig as RustRate, ReconnectConfig as RustReconnect,
-        };
-        use std::time::Duration;
         PyExchangeConfig {
             inner: crate::types::ExchangeConfig {
-                exchange_id: RustId::Okx,
+                exchange_id: ExchangeId::Okx,
                 api_key: "test_key".into(),
                 api_secret: "test_secret".into(),
                 passphrase: Some("test_pass".into()),
@@ -714,23 +706,34 @@ mod tests {
                     circuit_breaker_reset: Duration::from_secs(60),
                 },
                 proxy: None,
-                position_endpoint: "/api/v5/account/positions".into(),
-                fapi_base_url: None,
-                spot_base_url: None,
             },
         }
     }
 
-    /// 构造 + `__repr__` 不泄漏 + 交易所 ID 正确
+    /// 构造 + `__repr__` 不泄漏 + 交易所 ID 正确 + 事件流单次配发
     #[test]
-    fn okx_adapter_construct_and_repr() {
-        let adapter = PyOkxAdapter::new(test_config()).unwrap();
-        let r = adapter.__repr__();
-        assert!(r.contains("OkxAdapter"), "got: {r}");
+    fn okx_session_construct_and_repr() {
+        let sess = PyOkxSession::new(test_config()).unwrap();
+        let r = sess.__repr__();
+        assert!(r.contains("OkxSession"), "got: {r}");
         // 关键:__repr__ 不含 api_secret / api_key
         assert!(!r.contains("test_secret"), "repr leaked secret: {r}");
         assert!(!r.contains("test_key"), "repr leaked key: {r}");
-        assert_eq!(adapter.exchange_id(), "okx");
+        assert_eq!(sess.exchange_id(), "okx");
+        // 事件流未取前为空;session 层单次配发语义成立
+        assert!(sess.event_rx.is_none());
+        assert!(sess.session.take_event_rx().is_some());
+        assert!(sess.session.take_event_rx().is_none());
+    }
+
+    /// 四域面可达：会话身份 + OKX 第二批前不披露任何能力位
+    #[test]
+    fn okx_session_capabilities_not_disclosed_before_second_batch() {
+        let sess = PyOkxSession::new(test_config()).unwrap();
+        assert!(matches!(sess.session.exchange(), ExchangeId::Okx));
+        let caps: CapabilitySet = sess.session.capabilities();
+        assert!(!caps.user_events, "第二批前 OKX 不披露回报流");
+        assert!(!caps.account_view, "第二批前 OKX 不披露 account_view");
     }
 
     /// 限价单 dict 解析正确(OKX symbol 格式 `BTC-USDT`)
@@ -744,13 +747,19 @@ mod tests {
             d.set_item("quantity", "0.1").unwrap();
             d.set_item("price", "50000").unwrap();
             d.set_item("tif", "GTC").unwrap();
-            let order = dict_to_order(&d, ExchangeId::Okx).unwrap();
-            assert_eq!(order.symbol, RustSymbol::new("BTC-USDT"));
-            assert_eq!(order.side, RustSide::Buy);
-            assert!(matches!(order.order_type, RustOrderType::Limit));
-            assert_eq!(order.quantity, dec!(0.1));
-            assert_eq!(order.price, Some(dec!(50000)));
-            assert_eq!(order.exchange, ExchangeId::Okx);
+            d.set_item("client_order_id", "00000000-0000-0000-0000-000000000001")
+                .unwrap();
+            let spec = dict_to_order_spec(&d).unwrap();
+            assert_eq!(spec.symbol, RustSymbol::new("BTC-USDT"));
+            assert_eq!(spec.side, RustSide::Buy);
+            assert!(matches!(spec.order_type, RustOrderType::Limit));
+            assert_eq!(spec.quantity, dec!(0.1));
+            assert_eq!(spec.price, Some(dec!(50000)));
+            assert_eq!(spec.time_in_force, Some(RustTif::Gtc));
+            assert_eq!(
+                spec.client_order_id.0.to_string(),
+                "00000000-0000-0000-0000-000000000001"
+            );
         });
     }
 
@@ -764,9 +773,11 @@ mod tests {
             d.set_item("type", "market").unwrap();
             d.set_item("quantity", "1.5").unwrap();
             d.set_item("tif", "IOC").unwrap();
-            let order = dict_to_order(&d, ExchangeId::Okx).unwrap();
-            assert!(matches!(order.order_type, RustOrderType::Market));
-            assert!(order.price.is_none());
+            let spec = dict_to_order_spec(&d).unwrap();
+            assert!(matches!(spec.order_type, RustOrderType::Market));
+            assert!(spec.price.is_none());
+            // client_order_id 自动生成（UUID v7，语义同旧面）
+            assert_ne!(spec.client_order_id.0, uuid::Uuid::nil());
         });
     }
 
@@ -781,8 +792,9 @@ mod tests {
             d.set_item("quantity", "0.1").unwrap();
             d.set_item("price", "50000").unwrap();
             d.set_item("tif", "GTC").unwrap();
-            let err = dict_to_order(&d, ExchangeId::Okx).unwrap_err();
-            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            let err = dict_to_order_spec(&d).unwrap_err();
+            assert!(err.is_instance_of::<PyValueError>(py));
+            assert!(err.to_string().contains("OKX unsupported order type"));
         });
     }
 
@@ -796,7 +808,7 @@ mod tests {
             d.set_item("type", "limit").unwrap();
             d.set_item("quantity", "0.1").unwrap();
             d.set_item("tif", "GTC").unwrap();
-            let err = dict_to_order(&d, ExchangeId::Okx).unwrap_err();
+            let err = dict_to_order_spec(&d).unwrap_err();
             assert!(err.is_instance_of::<PyKeyError>(py));
         });
     }
@@ -811,8 +823,8 @@ mod tests {
             d.set_item("type", "market").unwrap();
             d.set_item("quantity", "0.1").unwrap();
             d.set_item("tif", "GTC").unwrap();
-            let err = dict_to_order(&d, ExchangeId::Okx).unwrap_err();
-            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            let err = dict_to_order_spec(&d).unwrap_err();
+            assert!(err.is_instance_of::<PyValueError>(py));
         });
     }
 
@@ -824,16 +836,58 @@ mod tests {
             d.set_item("symbol", "BTC-USDT").unwrap();
             d.set_item("side", "buy").unwrap();
             // 缺 type / quantity / tif
-            let err = dict_to_order(&d, ExchangeId::Okx).unwrap_err();
+            let err = dict_to_order_spec(&d).unwrap_err();
             assert!(err.is_instance_of::<PyKeyError>(py));
+            assert!(err.to_string().contains("missing 'type'"));
+        });
+    }
+
+    /// meta 保留旧面类型校验，内容丢弃（OrderSpec 无 meta 字段）
+    #[test]
+    fn dict_to_order_meta_validated_but_dropped() {
+        Python::attach(|py| {
+            let d = PyDict::new(py);
+            for (k, v) in [
+                ("symbol", "BTC-USDT"),
+                ("side", "buy"),
+                ("type", "limit"),
+                ("quantity", "0.1"),
+                ("price", "50000"),
+                ("tif", "GTC"),
+            ] {
+                d.set_item(k, v).unwrap();
+            }
+            // 合法 meta：通过校验，内容不进入 spec
+            let meta = PyDict::new(py);
+            meta.set_item("tag", "v1").unwrap();
+            d.set_item("meta", meta).unwrap();
+            let spec = dict_to_order_spec(&d).unwrap();
+            assert!(matches!(spec.order_type, RustOrderType::Limit));
+
+            // 非法 meta（值非 str）：保持旧面报错行为
+            let d2 = PyDict::new(py);
+            for (k, v) in [
+                ("symbol", "BTC-USDT"),
+                ("side", "buy"),
+                ("type", "limit"),
+                ("quantity", "0.1"),
+                ("price", "50000"),
+                ("tif", "GTC"),
+            ] {
+                d2.set_item(k, v).unwrap();
+            }
+            let meta2 = PyDict::new(py);
+            meta2.set_item("bad", 123).unwrap();
+            d2.set_item("meta", meta2).unwrap();
+            assert!(dict_to_order_spec(&d2).is_err());
         });
     }
 
     /// `parse_order_id` 合法 UUID → 成功
     #[test]
     fn parse_order_id_valid_uuid() {
-        let oid = parse_order_id("00000000-0000-0000-0000-000000000000").unwrap();
-        assert_eq!(oid.to_string(), "00000000-0000-0000-0000-000000000000");
+        let oid = parse_order_id("00000000-0000-0000-0000-000000000009").unwrap();
+        assert_eq!(oid.0.to_string(), "00000000-0000-0000-0000-000000000009");
     }
 
     /// `parse_order_id` 非法字符串 → PyValueError
@@ -841,7 +895,7 @@ mod tests {
     fn parse_order_id_invalid_str_raises() {
         Python::attach(|py| {
             let err = parse_order_id("not-a-uuid").unwrap_err();
-            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert!(err.is_instance_of::<PyValueError>(py));
         });
     }
 
@@ -893,13 +947,42 @@ mod tests {
         Python::attach(|py| {
             let none = py.None().into_bound(py);
             let err = py_to_decimal(&none).unwrap_err();
-            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert!(err.is_instance_of::<PyValueError>(py));
         });
     }
 
-    /// `register` 函数签名稳定
+    /// `register` 函数签名稳定；类名注册为 OkxSession
     #[test]
     fn register_signature() {
         let _f: fn(&Bound<'_, PyModule>) -> PyResult<()> = register;
+        Python::attach(|py| {
+            let m = pyo3::types::PyModule::new(py, "axon_quant.exchange").unwrap();
+            register(&m).unwrap();
+            let cls = m.getattr("OkxSession").unwrap();
+            assert_eq!(
+                cls.getattr("__name__")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "OkxSession"
+            );
+        });
+    }
+
+    /// take_event_rx_json 首次从 session 单次配发，之后缓存服务
+    #[test]
+    fn take_event_rx_json_single_dispatch() {
+        Python::attach(|py| {
+            let py_sess = Py::new(py, PyOkxSession::new(test_config()).unwrap()).unwrap();
+            let b = py_sess.bind(py);
+            let first = PyOkxSession::take_event_rx_json(b.borrow_mut(), py)
+                .unwrap()
+                .expect("first dispatch must return list");
+            assert!(first.extract::<Vec<String>>().unwrap().is_empty());
+            let second = PyOkxSession::take_event_rx_json(b.borrow_mut(), py)
+                .unwrap()
+                .expect("cached receiver keeps serving");
+            assert!(second.extract::<Vec<String>>().unwrap().is_empty());
+        });
     }
 }

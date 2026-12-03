@@ -1,6 +1,6 @@
 //! SDM v2 状态与问题模板（quant_questions）。
 //!
-//! 与 QuantCell `backend/decision/quant_questions.py` 逐字段同构：
+//! 与上游 Python 原型的决策问题集逐字段同构：
 //! - 特征集：v1 全部 5 个 + 新增 3 个 = 8 个
 //! - 问题：v1 全部 4 个（键名不变，cascade 层硬编码依赖）+ 新增 4 个
 //!
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 /// v2 特征名冻结表（顺序与 Python 版 FEATURE_NAMES_V2 完全一致）
 ///
 /// 前 5 个为 v1 既有（cascade / stub / RuleFallback 已硬编码读取）；
-/// 后 3 个为 v2 新增。改名或增减特征必须同步 QuantCell Python 层。
+/// 后 3 个为 v2 新增。改名或增减特征必须同步宿主 Python 绑定层。
 pub const FEATURE_NAMES_V2: [&str; 8] = [
     // —— v1 既有 —— //
     "ret_1",

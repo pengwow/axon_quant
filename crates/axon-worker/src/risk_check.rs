@@ -1,6 +1,6 @@
 //! 内核风控接缝的引擎实现：`axon-risk::DefaultRiskEngine` → `RiskCheck`
 //!
-//! QuantCell B3 风控接线：paper / live 驱动配置 [`axon_risk::config::RiskConfig`] 后，把
+//! 宿主应用风控接线：paper / live 驱动配置 [`axon_risk::config::RiskConfig`] 后，把
 //! [`EngineRiskCheck`] 装进 `PaperSink::with_risk` / `LiveSink::with_risk`，
 //! 三环境（回测除外，历史结果一致性优先）共用同一套 pre-trade 风控。
 //!
@@ -10,7 +10,7 @@
 //! [`axon_risk::engine::RiskEngine::check_order`]（熔断 → 限价单名义额 → 杠杆 → 回撤）。
 //!
 //! 口径注记：引擎的 `max_position_per_instrument` 是**数量**口径，而
-//! QuantCell 的 `worker_risk_control` 是**金额/比例**口径，桥层把前者置
+//! 宿主应用的风控层是**金额/比例**口径，桥层把前者置
 //! `f64::INFINITY` 禁用，另以运行时可热更的 `max_position_value` 做目标净仓
 //! 名义额检查。paper 侧当日盈亏由 Python 经 [`RiskHandle::update_daily_pnl`]
 //! 回灌，累计亏损触达 `max_daily_loss` 时联动熔断；跨日调用
@@ -186,7 +186,7 @@ impl EngineRiskCheck {
     }
 
     /// 金额口径名义额上限（引擎 `max_position_per_instrument` 是数量口径，
-    /// 桥层已禁用，这里代管 QuantCell 的金额/比例语义；运行时可热更）
+    /// 桥层已禁用，这里代管宿主应用的金额/比例语义；运行时可热更）
     fn check_notional(&self, net_qty: f64, price: f64, label: &str) -> Result<(), String> {
         if let Some(limit) = self.shared.read_max_position_value() {
             let notional = (net_qty * price).abs();

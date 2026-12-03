@@ -2,10 +2,18 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// 当前 unix 毫秒时间戳（i64）。
+///
+/// 事件时间统一收口：交易所回报以毫秒 wire 精度到达，事件面全量承载 `*_ms`
+/// 字段（不再引入 chrono 类型）；需要呈现层格式化时由消费方自行转换。
+pub fn now_ms() -> i64 {
+    // ponytail: 系统时钟直读；单调时钟需求（NTP 回拨容差）到对账层再升级
+    chrono::Utc::now().timestamp_millis()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -94,8 +102,13 @@ impl From<Side> for axon_core::Side {
 pub enum OrderType {
     Limit,
     Market,
+    /// 存量语义保留：触发定价单（映射沿用旧面 price 通道，见 order_to_binance_params）
     StopLoss,
     StopLimit,
+    /// 触发市价（Binance STOP_MARKET：stopPrice 触发后按市价成交）
+    StopMarket,
+    /// 追踪触发市价（Binance TRAILING_STOP_MARKET：callbackRate 万分比回调追踪）
+    TrailingStopMarket,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,7 +128,6 @@ pub struct Order {
     pub price: Option<Decimal>,
     pub quantity: Decimal,
     pub time_in_force: TimeInForce,
-    pub exchange: ExchangeId,
     pub meta: HashMap<String, String>,
 }
 
@@ -159,7 +171,8 @@ pub struct Ticker {
     pub ask: Decimal,
     pub last: Decimal,
     pub volume_24h: Decimal,
-    pub timestamp: DateTime<Utc>,
+    /// 事件毫秒时间戳（wire 原始精度，不再持 chrono 类型）
+    pub timestamp_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,7 +184,8 @@ pub struct Kline {
     pub low: Decimal,
     pub close: Decimal,
     pub volume: Decimal,
-    pub timestamp: DateTime<Utc>,
+    /// 事件毫秒时间戳（wire 原始精度，不再持 chrono 类型）
+    pub timestamp_ms: i64,
     pub is_closed: bool,
 }
 
@@ -181,7 +195,8 @@ pub struct Trade {
     pub price: Decimal,
     pub quantity: Decimal,
     pub side: Side,
-    pub timestamp: DateTime<Utc>,
+    /// 事件毫秒时间戳（wire 原始精度，不再持 chrono 类型）
+    pub timestamp_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,7 +204,8 @@ pub struct DepthSnapshot {
     pub symbol: Symbol,
     pub bids: Vec<(Decimal, Decimal)>,
     pub asks: Vec<(Decimal, Decimal)>,
-    pub timestamp: DateTime<Utc>,
+    /// 事件毫秒时间戳（wire 原始精度，不再持 chrono 类型）
+    pub timestamp_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,7 +228,11 @@ pub struct OrderUpdate {
     /// `None`，由 exchange gateway 按旧格式（订单号:纳秒:增量）合成。
     #[serde(default)]
     pub trade_id: Option<String>,
-    pub timestamp: DateTime<Utc>,
+    /// 事件毫秒时间戳（wire 原始精度，不再持 chrono 类型）
+    ///
+    /// 仅用于事件传递，不在提交面：status / filled_qty / timestamp 三者都只
+    /// 出现在事件通道（回报态），派单面（OrderSpec/Order）不携带任何回报态字段。
+    pub timestamp_ms: i64,
 }
 
 /// 交易所成交明细（`fetch_my_trades` 返回，REST 独立数据源）
@@ -272,44 +292,6 @@ pub struct ExchangeConfig {
     /// 代理地址，None 时使用系统环境变量（https_proxy / http_proxy）
     #[serde(default)]
     pub proxy: Option<String>,
-    /// 持仓查询 REST 端点。
-    /// - Binance 合约：`/fapi/v2/positionRisk`（默认）
-    /// - OKX：`/api/v5/account/positions`
-    /// - Binance 现货（不支持期货时）：留空则回退为空 Vec
-    #[serde(default = "default_position_endpoint")]
-    pub position_endpoint: String,
-    /// 合约 REST API 基础 URL（Binance USDⓈ-M 专用）。
-    /// - 默认：`https://fapi.binance.com`（生产）或 `https://testnet.binancefuture.com`（测试网，根据 `testnet` 推断）
-    /// - OKX 忽略此字段（OKX 合约与现货共享 `rest_base_url`）
-    #[serde(default)]
-    pub fapi_base_url: Option<String>,
-    /// 现货 REST API 基础 URL（Binance 专用）。
-    /// - None → `https://api.binance.com`（生产）或 `https://testnet.binance.vision`（测试网，根据 `testnet` 推断）
-    /// - OKX 忽略此字段（OKX 现货与合约共享 `rest_base_url`）
-    #[serde(default)]
-    pub spot_base_url: Option<String>,
-}
-
-impl ExchangeConfig {
-    /// 现货 REST 基址解析：显式配置 > rest_base_url（非合约域时）> 按 testnet 推断。
-    /// 现货签名端点（/api/v3）必须与合约基址（/fapi）分离，走本方法取值。
-    /// 优先回落 rest_base_url 是为了让代理/备用域名场景下现货与 get_balance 同主机：
-    /// 仅当 rest_base_url 本身是合约交易域（fapi/binancefuture）时才按 testnet 推断。
-    pub fn spot_base_url_or_default(&self) -> &str {
-        match self.spot_base_url.as_deref() {
-            Some(url) => url,
-            None if self.rest_base_url.contains("fapi")
-                || self.rest_base_url.contains("binancefuture") =>
-            {
-                if self.testnet {
-                    "https://testnet.binance.vision"
-                } else {
-                    "https://api.binance.com"
-                }
-            }
-            None => &self.rest_base_url,
-        }
-    }
 }
 
 // 手写 Debug 而非 derive：api_key / api_secret / passphrase 是明文凭证，
@@ -339,15 +321,8 @@ impl fmt::Debug for ExchangeConfig {
             .field("rate_limit", &self.rate_limit)
             .field("reconnect", &self.reconnect)
             .field("proxy", &self.proxy)
-            .field("position_endpoint", &self.position_endpoint)
-            .field("fapi_base_url", &self.fapi_base_url)
-            .field("spot_base_url", &self.spot_base_url)
             .finish()
     }
-}
-
-fn default_position_endpoint() -> String {
-    "/fapi/v2/positionRisk".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -450,10 +425,11 @@ pub enum MarginType {
 }
 
 /// 持仓模式(对冲 vs 单向)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PositionMode {
     /// 单向模式(一个 symbol 一个净持仓)
+    #[default]
     Net,
     /// 对冲模式(多空分别持仓)
     Hedge,
@@ -490,7 +466,7 @@ pub struct FundingRate {
 }
 
 /// 全账户信息(余额 + 盈亏 + 保证金)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AccountInfo {
     /// 总余额(含未实现盈亏)
     pub total_balance: Decimal,

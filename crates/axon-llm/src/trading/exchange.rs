@@ -1,4 +1,4 @@
-//! `ExchangeTradingBackend`:把 `ExchangeAdapter` 适配为 `TradingBackend`。
+//! `ExchangeTradingBackend`:把 `ExchangeSession`(ability 四域装配面)适配为 `TradingBackend`。
 //!
 //! 启用需 `--features trading-exchange`,默认不引入 `axon-exchange` 依赖。
 //!
@@ -109,26 +109,26 @@ use crate::trading::types::{
     PositionSnapshot,
 };
 #[cfg(feature = "trading-exchange")]
+use axon_exchange::ability::OrderSpec as ExOrderSpec;
+#[cfg(feature = "trading-exchange")]
 use axon_exchange::{
-    AccountBalance as ExBalance, ExchangeId, Order as ExOrder, OrderId, OrderType as ExOrderType,
+    AccountBalance as ExBalance, ExchangeId, OrderId, OrderType as ExOrderType,
     Position as ExPosition, Side as ExSide, Symbol as ExSymbol,
 };
 
-/// `PlaceOrderArgs` + 已标准化的 ex_symbol + exchange_id -> `ExOrder`
+/// `PlaceOrderArgs` + 已标准化的 ex_symbol → `ExOrderSpec`(ability 四域下单意图)
 ///
-/// `Order::client_order_id` 优先从 `extras.client_order_id` 取,否则用 `OrderId::new()`。
-/// `Order::meta` 仅收集白名单 key(`leverage` / `margin_type` / `reduce_only` /
-/// `stop_loss` / `take_profit` 等),其它 extras 字段忽略。
+/// `OrderSpec::client_order_id` 优先从 `extras.client_order_id` 取,否则用 `OrderId::new()`。
+/// `extras.reduce_only`(字符串 "true"/"false")映射到 `OrderSpec::reduce_only`。
 ///
-/// **不能用 `impl TryFrom<...> for ExOrder`** — orphan rule 不允许
-/// 在 axon-llm 中为外部类型 ExOrder 实现外部 trait TryFrom(均为 std / axon-exchange 定义)。
+/// **不能用 `impl TryFrom<...> for ExOrderSpec`** — orphan rule 不允许
+/// 在 axon-llm 中为外部类型 ExOrderSpec 实现外部 trait TryFrom(均为 std / axon-exchange 定义)。
 /// 改用 free function,签名类似 TryFrom。
 #[cfg(feature = "trading-exchange")]
-fn args_to_ex_order(
+fn args_to_order_spec(
     args: &PlaceOrderArgs,
     ex_symbol: String,
-    exchange_id: ExchangeId,
-) -> Result<ExOrder, ExchangeError> {
+) -> Result<ExOrderSpec, ExchangeError> {
     // client_order_id 从 extras 取(LLM 可透传),缺省自动生成 Uuid v7
     let client_order_id = args
         .extras
@@ -137,23 +137,7 @@ fn args_to_ex_order(
         .and_then(|s| uuid::Uuid::parse_str(s).ok())
         .map_or_else(OrderId::new, OrderId);
 
-    // meta:仅取白名单 key(string -> string)
-    let mut meta = HashMap::new();
-    for key in [
-        "leverage",
-        "margin_type",
-        "reduce_only",
-        "stop_loss",
-        "take_profit",
-    ] {
-        if let Some(v) = args.extras.get(key)
-            && let Some(s) = v.as_str()
-        {
-            meta.insert(key.to_string(), s.to_string());
-        }
-    }
-
-    Ok(ExOrder {
+    Ok(ExOrderSpec {
         client_order_id,
         symbol: ExSymbol::new(&ex_symbol),
         side: match args.side {
@@ -171,10 +155,18 @@ fn args_to_ex_order(
             .map(decimal_from_f64)
             .transpose()
             .map_err(|e| ExchangeError::ParseError(format!("price: {}", e)))?,
-        time_in_force: ex_tif_from(&args.time_in_force)?,
-        exchange: exchange_id,
-        meta,
+        time_in_force: Some(ex_tif_from(&args.time_in_force)?),
+        reduce_only: args
+            .extras
+            .get("reduce_only")
+            .and_then(|v| v.as_str())
+            .map(|s| s == "true")
+            .unwrap_or(false),
+        post_only: false,
     })
+    // ponytail: extras 里的 leverage / margin_type / stop_loss / take_profit 在
+    // OrderSpec 无承载位（M0），静默丢弃；升级路径 = account 域显式 API +
+    // 复合单支持接入后再恢复透传
 }
 
 // ==================== 类型转换(balance / position) ====================
@@ -279,52 +271,48 @@ fn map_exchange_error(e: ExchangeError) -> TradingError {
 #[cfg(feature = "trading-exchange")]
 use async_trait::async_trait;
 #[cfg(feature = "trading-exchange")]
-use axon_exchange::ExchangeAdapter;
+use axon_exchange::ability::ExchangeSession;
 #[cfg(feature = "trading-exchange")]
 use std::sync::Arc;
 #[cfg(feature = "trading-exchange")]
 use tokio::sync::RwLock;
 
-/// 真实交易所后端:包装 `ExchangeAdapter` 提供 `TradingBackend` 接口。
+/// 真实交易所后端:包装 `ExchangeSession` 提供 `TradingBackend` 接口。
 ///
-/// 用 `Arc<RwLock<Box<dyn ExchangeAdapter>>>` 解决 `ExchangeAdapter::send_order` 需 `&mut self`
-/// 与 `TradingBackend` `&self` 的签名冲突。读路径(`get_balance` / `get_positions`)
-/// 走 `read().await` 共享锁,写路径(`send_order`)走 `write().await` 独占锁。
+/// 用 `Arc<RwLock<Box<dyn ExchangeSession>>>` 承载:四域读/写方法全部 `&self`
+/// (_execution()/account() 域方法不再需要独占可变)，read 路径共享锁足够；
+/// `connect` / `disconnect` 契约仍是 `&mut self`，write 锁为其保留。
 ///
 /// **为什么是 `Arc<RwLock<Box<dyn ...>>>` 而非 `Arc<RwLock<Arc<dyn ...>>>`**:
-/// - `RwLock::new` 要求 `T: Sized`,而 `dyn ExchangeAdapter` 是 `!Sized`,
-///   `Box<dyn ExchangeAdapter>` 是 Sized(指针),可直接 `RwLock::new`。
-/// - **关键**:`write().await.send_order(...)` 需 `&mut dyn ExchangeAdapter`。
-///   `RwLockWriteGuard<Box<dyn>>` 通过 `&mut **guard` 解 Box 一次 → `&mut dyn`。
-///   `Arc<dyn>` 没有 `DerefMut`,无法直接拿到 `&mut dyn`。
-/// - caller 传 `Box<dyn ExchangeAdapter>`,内部 `Arc::new(RwLock::new(adapter))` 即可。
+/// - `RwLock::new` 要求 `T: Sized`,而 `dyn ExchangeSession` 是 `!Sized`,
+///   `Box<dyn ExchangeSession>` 是 Sized(指针),可直接 `RwLock::new`。
+/// - caller 传 `Box<dyn ExchangeSession>`,内部 `Arc::new(RwLock::new(session))` 即可。
 #[cfg(feature = "trading-exchange")]
 pub struct ExchangeTradingBackend {
-    adapter: Arc<RwLock<Box<dyn ExchangeAdapter>>>,
-    /// 缓存的交易所 ID,下单时 `Order::exchange` 字段需要
-    /// (避免每个 place_order 都需 &mut self 调 exchange_id())。
+    session: Arc<RwLock<Box<dyn ExchangeSession>>>,
+    /// 缓存的交易所 ID,构造时从 `ExchangeSession::exchange()` 一次性读取。
     exchange_id: ExchangeId,
     symbol_map: SymbolMap,
 }
 
 #[cfg(feature = "trading-exchange")]
 impl ExchangeTradingBackend {
-    /// 包装一个已初始化的 `ExchangeAdapter`。
+    /// 包装一个已初始化的 `ExchangeSession`。
     ///
-    /// 调用方需在传入前 `adapter.connect().await` 完成认证握手
-    /// (具体见 `axon-exchange::traits::ExchangeAdapter::connect`)。
-    pub fn new(adapter: Box<dyn ExchangeAdapter>, symbol_map: SymbolMap) -> Self {
-        let exchange_id = adapter.exchange_id();
+    /// 调用方需在传入前 `session.connect().await` 完成认证握手
+    /// (具体见 `axon-exchange::ability::ExchangeSession::connect`)。
+    pub fn new(session: Box<dyn ExchangeSession>, symbol_map: SymbolMap) -> Self {
+        let exchange_id = session.exchange();
         Self {
-            adapter: Arc::new(RwLock::new(adapter)),
+            session: Arc::new(RwLock::new(session)),
             exchange_id,
             symbol_map,
         }
     }
 
-    /// 当前底层 adapter 的 Arc 引用(用于在 LLM 工具外调 leverage / funding 等端点)。
-    pub fn adapter(&self) -> Arc<RwLock<Box<dyn ExchangeAdapter>>> {
-        self.adapter.clone()
+    /// 当前底层 session 的 Arc 引用(用于在 LLM 工具外调 leverage / funding 等端点)。
+    pub fn session(&self) -> Arc<RwLock<Box<dyn ExchangeSession>>> {
+        self.session.clone()
     }
 
     /// 当前缓存的交易所 ID
@@ -350,22 +338,20 @@ impl TradingBackend for ExchangeTradingBackend {
             TradingError::InvalidArguments(format!("未知 symbol: {}", req.symbol))
         })?;
 
-        // 2. 高阶 `PlaceOrderArgs` → 底层 `ExOrder`
-        let ex_order =
-            args_to_ex_order(req, ex_symbol, self.exchange_id).map_err(map_exchange_error)?;
+        // 2. 高阶 `PlaceOrderArgs` → 四域 `OrderSpec`
+        let spec = args_to_order_spec(req, ex_symbol).map_err(map_exchange_error)?;
 
-        // 3. 调底层(需 `&mut self`,用 `write().await` 独占锁)
-        //    `&mut **guard`:RwLockWriteGuard 解 Box 一次 → `&mut Box<dyn>`,
-        //    再解 Box → `&mut dyn ExchangeAdapter`(因 Box 实现了 DerefMut)。
-        let mut guard = self.adapter.write().await;
-        let ex_order_id = guard
-            .send_order(ex_order)
+        // 3. 调执行域（`Execution::submit_order` 是 `&self`，read 锁足够）
+        let guard = self.session.read().await;
+        let ack = guard
+            .execution()
+            .submit_order(spec)
             .await
             .map_err(map_exchange_error)?;
 
-        // 4. 底层 `OrderId` → 高阶 `OrderAck`
+        // 4. `SubmitAck::client_order_id`(OrderId/Uuid) → 高阶 `OrderAck`
         Ok(OrderAck {
-            order_id: ex_order_id.0.to_string(),
+            order_id: ack.client_order_id.0.to_string(),
             symbol: req.symbol.clone(),
             side: req.side,
             quantity: req.quantity,
@@ -376,15 +362,23 @@ impl TradingBackend for ExchangeTradingBackend {
     }
 
     async fn get_balance(&self) -> Result<BalanceSnapshot, TradingError> {
-        let guard = self.adapter.read().await;
-        let raw = guard.get_balance().await.map_err(map_exchange_error)?;
+        let guard = self.session.read().await;
+        let raw = guard
+            .account()
+            .balances()
+            .await
+            .map_err(map_exchange_error)?;
         drop(guard);
         balance_map_to_snapshot(raw).map_err(map_exchange_error)
     }
 
     async fn get_positions(&self) -> Result<Vec<PositionSnapshot>, TradingError> {
-        let guard = self.adapter.read().await;
-        let raw = guard.get_positions().await.map_err(map_exchange_error)?;
+        let guard = self.session.read().await;
+        let raw = guard
+            .account()
+            .positions()
+            .await
+            .map_err(map_exchange_error)?;
         drop(guard);
         raw.into_iter()
             .map(ex_position_to_snapshot)
@@ -562,7 +556,7 @@ mod tests {
         }
     }
 
-    // ==================== TryFrom<...> for ExOrder 测试 ====================
+    // ==================== args_to_order_spec 测试 ====================
 
     fn make_args(side: OrderSide, qty: f64, price: Option<f64>) -> PlaceOrderArgs {
         PlaceOrderArgs {
@@ -579,99 +573,88 @@ mod tests {
     }
 
     #[test]
-    fn try_from_args_to_ex_order_translates_side() {
+    fn args_to_order_spec_translates_side() {
         // 验证:Buy -> Buy / Sell -> Sell
         let args = make_args(OrderSide::Buy, 1.0, Some(50000.0));
-        let ex = args_to_ex_order(&args, "BTCUSDT".into(), ExchangeId::Binance).unwrap();
+        let ex = args_to_order_spec(&args, "BTCUSDT".into()).unwrap();
         assert_eq!(ex.side, ExSide::Buy);
 
         let args = make_args(OrderSide::Sell, 1.0, Some(50000.0));
-        let ex = args_to_ex_order(&args, "BTCUSDT".into(), ExchangeId::Binance).unwrap();
+        let ex = args_to_order_spec(&args, "BTCUSDT".into()).unwrap();
         assert_eq!(ex.side, ExSide::Sell);
     }
 
     #[test]
-    fn try_from_args_to_ex_order_translates_order_type() {
+    fn args_to_order_spec_translates_order_type() {
         // 验证:Limit -> Limit / Market -> Market
         let args = PlaceOrderArgs {
             order_type: OrderKind::Market,
             price: None,
             ..make_args(OrderSide::Buy, 1.0, None)
         };
-        let ex = args_to_ex_order(&args, "BTCUSDT".into(), ExchangeId::Binance).unwrap();
+        let ex = args_to_order_spec(&args, "BTCUSDT".into()).unwrap();
         assert_eq!(ex.order_type, ExOrderType::Market);
     }
 
     #[test]
-    fn try_from_args_to_ex_order_passes_exchange_id() {
-        // 验证:ExchangeId 透传
-        let args = make_args(OrderSide::Buy, 1.0, Some(50000.0));
-        let ex = args_to_ex_order(&args, "BTCUSDT".into(), ExchangeId::Okx).unwrap();
-        assert_eq!(ex.exchange, ExchangeId::Okx);
-    }
-
-    #[test]
-    fn try_from_args_to_ex_order_passes_client_order_id_from_extras() {
+    fn args_to_order_spec_passes_client_order_id_from_extras() {
         // 验证:extras.client_order_id 解析为 OrderId
         let mut args = make_args(OrderSide::Buy, 1.0, Some(50000.0));
         let uuid = uuid::Uuid::new_v4();
         args.extras = json!({ "client_order_id": uuid.to_string() });
-        let ex = args_to_ex_order(&args, "BTCUSDT".into(), ExchangeId::Binance).unwrap();
+        let ex = args_to_order_spec(&args, "BTCUSDT".into()).unwrap();
         assert_eq!(ex.client_order_id, OrderId(uuid));
     }
 
     #[test]
-    fn try_from_args_to_ex_order_generates_client_order_id_when_extras_empty() {
+    fn args_to_order_spec_generates_client_order_id_when_extras_empty() {
         // 验证:extras 无 client_order_id 时,OrderId::new() 自动生成
         let args = make_args(OrderSide::Buy, 1.0, Some(50000.0));
-        let ex = args_to_ex_order(&args, "BTCUSDT".into(), ExchangeId::Binance).unwrap();
+        let ex = args_to_order_spec(&args, "BTCUSDT".into()).unwrap();
         // OrderId::new() 用 Uuid::now_v7,只验证非零即可
         assert!(!ex.client_order_id.0.is_nil());
     }
 
     #[test]
-    fn try_from_args_to_ex_order_rejects_nan_quantity() {
+    fn args_to_order_spec_rejects_nan_quantity() {
         // 验证:NaN quantity 失败
         let args = make_args(OrderSide::Buy, f64::NAN, Some(50000.0));
-        let result = args_to_ex_order(&args, "BTCUSDT".into(), ExchangeId::Binance);
+        let result = args_to_order_spec(&args, "BTCUSDT".into());
         assert!(result.is_err());
     }
 
     #[test]
-    fn try_from_args_to_ex_order_meta_picks_whitelist_keys() {
-        // 验证:extras 中 leverage/margin_type/reduce_only/stop_loss/take_profit 收集到 meta
+    fn args_to_order_spec_reduce_only_from_extras() {
+        // 验证:extras.reduce_only("true") 透传到 spec;其余上下文键
+        //（leverage/margin_type/stop_loss/take_profit）在 OrderSpec 无承载位,静默丢弃
         let mut args = make_args(OrderSide::Buy, 1.0, Some(50000.0));
         args.extras = json!({
+            "reduce_only": "true",
             "leverage": "10",
             "margin_type": "isolated",
-            "reduce_only": "true",
             "stop_loss": "49000",
             "take_profit": "51000",
-            "ignored_key": "should_not_appear"  // 白名单外
+            "ignored_key": "should_not_matter"
         });
-        let ex = args_to_ex_order(&args, "BTCUSDT".into(), ExchangeId::Binance).unwrap();
-        assert_eq!(ex.meta.get("leverage"), Some(&"10".to_string()));
-        assert_eq!(ex.meta.get("margin_type"), Some(&"isolated".to_string()));
-        assert_eq!(ex.meta.get("reduce_only"), Some(&"true".to_string()));
-        assert_eq!(ex.meta.get("stop_loss"), Some(&"49000".to_string()));
-        assert_eq!(ex.meta.get("take_profit"), Some(&"51000".to_string()));
-        assert!(!ex.meta.contains_key("ignored_key"));
+        let ex = args_to_order_spec(&args, "BTCUSDT".into()).unwrap();
+        assert!(ex.reduce_only);
+        assert!(!ex.post_only);
     }
 
     #[test]
-    fn try_from_args_to_ex_order_translates_time_in_force() {
+    fn args_to_order_spec_translates_time_in_force() {
         // 验证:TimeInForce::GTC -> ExTif::Gtc 等
         let mut args = make_args(OrderSide::Buy, 1.0, Some(50000.0));
         args.time_in_force = TimeInForce::IOC;
-        let ex = args_to_ex_order(&args, "BTCUSDT".into(), ExchangeId::Binance).unwrap();
-        assert_eq!(ex.time_in_force, axon_exchange::TimeInForce::Ioc);
+        let ex = args_to_order_spec(&args, "BTCUSDT".into()).unwrap();
+        assert_eq!(ex.time_in_force, Some(axon_exchange::TimeInForce::Ioc));
     }
 
     #[test]
-    fn try_from_args_to_ex_order_symbol_uses_exchange_format() {
-        // 验证:传 "BTCUSDT"(已标准化)后,Order.symbol 是该字符串
+    fn args_to_order_spec_symbol_uses_exchange_format() {
+        // 验证:传 "BTCUSDT"(已标准化)后,OrderSpec.symbol 是该字符串
         let args = make_args(OrderSide::Buy, 1.0, Some(50000.0));
-        let ex = args_to_ex_order(&args, "BTCUSDT".into(), ExchangeId::Binance).unwrap();
+        let ex = args_to_order_spec(&args, "BTCUSDT".into()).unwrap();
         assert_eq!(ex.symbol, ExSymbol::new("BTCUSDT"));
     }
 
@@ -737,6 +720,12 @@ mod tests {
             quantity: Decimal::from_str(qty).unwrap(),
             avg_entry_price: Decimal::from_str(entry).unwrap(),
             unrealized_pnl: Decimal::from_str("0").unwrap(),
+            // 富化字段:mock 场景不提供,断言重点在基础字段
+            leverage: None,
+            mark_price: None,
+            liquidation_price: None,
+            break_even_price: None,
+            initial_margin: None,
         }
     }
 
@@ -776,26 +765,46 @@ mod tests {
             quantity: Decimal::from_str("1.0").unwrap(),
             avg_entry_price: Decimal::from_str("49000.5").unwrap(),
             unrealized_pnl: Decimal::from_str("0").unwrap(),
+            leverage: None,
+            mark_price: None,
+            liquidation_price: None,
+            break_even_price: None,
+            initial_margin: None,
         };
         let snap = ex_position_to_snapshot(p).unwrap();
         assert!((snap.entry_price - 49000.5).abs() < 1e-9);
     }
 
-    // ==================== Task 9: ExchangeTradingBackend struct + MockAdapter ====================
+    // ==================== ExchangeTradingBackend + MockSession ====================
 
     use async_trait::async_trait;
     use tokio::sync::mpsc;
 
-    /// 测试用最小 `ExchangeAdapter` 实现。
-    /// 完整 mock 集成测试见 `tests/trading_exchange_integration.rs`(Task 12)。
-    struct MockAdapter {
+    /// 测试用最小 `ExchangeSession` 实现：四域 accessors 返回自身，
+    /// execution 域记录 submit 的 OrderSpec 供断言，其余方法按契约给空值/占位。
+    ///
+    /// 完整 mock 集成测试见 `tests/trading_exchange_integration.rs`。
+    struct MockSession {
         id: ExchangeId,
+        sent_orders: std::sync::Mutex<Vec<ExOrderSpec>>,
     }
 
+    use axon_exchange::ability::ExchangeEvent as ExEvent;
+
     #[async_trait]
-    impl ExchangeAdapter for MockAdapter {
-        fn exchange_id(&self) -> ExchangeId {
+    impl ExchangeSession for MockSession {
+        fn exchange(&self) -> ExchangeId {
             self.id
+        }
+        fn capabilities(&self) -> axon_exchange::ability::CapabilitySet {
+            axon_exchange::ability::CapabilitySet::default()
+        }
+        fn take_event_rx(&self) -> Option<tokio::sync::mpsc::Receiver<ExEvent>> {
+            None
+        }
+        fn event_sink(&self) -> tokio::sync::mpsc::Sender<ExEvent> {
+            let (tx, _rx) = mpsc::channel(1);
+            tx
         }
         async fn connect(&mut self) -> Result<(), ExchangeError> {
             Ok(())
@@ -803,34 +812,148 @@ mod tests {
         async fn disconnect(&mut self) -> Result<(), ExchangeError> {
             Ok(())
         }
-        async fn subscribe(&mut self, _symbols: &[ExSymbol]) -> Result<(), ExchangeError> {
+        fn market_data(&self) -> &dyn axon_exchange::ability::MarketDataStream {
+            self
+        }
+        fn execution(&self) -> &dyn axon_exchange::ability::Execution {
+            self
+        }
+        fn account(&self) -> &dyn axon_exchange::ability::AccountQuery {
+            self
+        }
+        fn derivatives(&self) -> &dyn axon_exchange::ability::DerivativesData {
+            self
+        }
+    }
+
+    #[async_trait]
+    impl axon_exchange::ability::MarketDataStream for MockSession {
+        async fn subscribe(
+            &self,
+            _symbol: axon_exchange::Symbol,
+            _interval: &str,
+        ) -> Result<(), ExchangeError> {
             Ok(())
         }
-        async fn send_order(&mut self, _order: ExOrder) -> Result<OrderId, ExchangeError> {
-            Ok(OrderId::new())
-        }
-        async fn cancel_order(&mut self, _order_id: OrderId) -> Result<(), ExchangeError> {
-            Ok(())
-        }
-        async fn get_balance(&self) -> Result<HashMap<String, ExBalance>, ExchangeError> {
-            Ok(HashMap::new())
-        }
-        async fn get_positions(&self) -> Result<Vec<ExPosition>, ExchangeError> {
-            Ok(Vec::new())
-        }
-        fn get_depth(&self, _symbol: &ExSymbol) -> Option<axon_exchange::DepthSnapshot> {
-            None
-        }
-        fn get_ticker(&self, _symbol: &ExSymbol) -> Option<axon_exchange::Ticker> {
-            None
-        }
-        fn market_data_rx(&self) -> mpsc::Receiver<axon_exchange::WsMessage> {
+        fn take_market_rx(
+            &self,
+        ) -> Result<mpsc::Receiver<axon_exchange::WsMessage>, ExchangeError> {
             // 永不发送消息的 channel
             let (_tx, rx) = mpsc::channel(1);
-            rx
+            Ok(rx)
         }
-        async fn set_leverage(&self, _symbol: &str, _leverage: u8) -> Result<(), ExchangeError> {
-            Ok(())
+        fn ticker_snapshot(
+            &self,
+            _symbol: &axon_exchange::Symbol,
+        ) -> Option<axon_exchange::Ticker> {
+            None
+        }
+        async fn instrument_rules(
+            &self,
+            _symbol: &axon_exchange::Symbol,
+        ) -> Result<axon_exchange::ability::InstrumentRules, ExchangeError> {
+            unimplemented!("backend 适配层不走 instrument_rules")
+        }
+        async fn fetch_ohlcv(
+            &self,
+            _symbol: &str,
+            _interval: &str,
+            _limit: u32,
+            _start_ms: Option<i64>,
+            _end_ms: Option<i64>,
+        ) -> Result<Vec<axon_exchange::Kline>, ExchangeError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[async_trait]
+    impl axon_exchange::ability::Execution for MockSession {
+        async fn submit_order(
+            &self,
+            spec: axon_exchange::ability::OrderSpec,
+        ) -> Result<axon_exchange::ability::SubmitAck, ExchangeError> {
+            self.sent_orders.lock().expect("poisoned").push(spec);
+            Ok(axon_exchange::ability::SubmitAck {
+                client_order_id: OrderId::new(),
+                venue_order_id: None,
+                timestamp_ms: now_ms(),
+            })
+        }
+        async fn cancel_order(
+            &self,
+            _locate: axon_exchange::ability::OrderRef,
+        ) -> Result<axon_exchange::ability::CancelReport, ExchangeError> {
+            unimplemented!("backend 适配层不走 cancel")
+        }
+        async fn cancel_batch(
+            &self,
+            _locates: Vec<axon_exchange::ability::OrderRef>,
+        ) -> Result<Vec<axon_exchange::ability::CancelReport>, ExchangeError> {
+            unimplemented!("backend 适配层不走 cancel_batch")
+        }
+        async fn cancel_all(&self, _symbol: &str) -> Result<u32, ExchangeError> {
+            unimplemented!("backend 适配层不走 cancel_all")
+        }
+        async fn amend_order(
+            &self,
+            _amend: axon_exchange::ability::AmendOrder,
+        ) -> Result<axon_exchange::ability::SubmitAck, ExchangeError> {
+            unimplemented!("backend 适配层不走 amend")
+        }
+        async fn fetch_order(
+            &self,
+            _locate: axon_exchange::ability::OrderRef,
+        ) -> Result<axon_exchange::OrderUpdate, ExchangeError> {
+            unimplemented!("backend 适配层不走 fetch_order")
+        }
+        async fn open_orders(
+            &self,
+            _symbol: Option<&str>,
+        ) -> Result<Vec<axon_exchange::OrderUpdate>, ExchangeError> {
+            unimplemented!("backend 适配层不走 open_orders")
+        }
+        async fn my_trades(
+            &self,
+            _symbol: &str,
+            _start_time_ms: Option<i64>,
+            _end_time_ms: Option<i64>,
+            _limit: u32,
+        ) -> Result<Vec<axon_exchange::UserTrade>, ExchangeError> {
+            unimplemented!("backend 适配层不走 my_trades")
+        }
+        async fn order_history(
+            &self,
+            _symbol: &str,
+            _start_time_ms: Option<i64>,
+            _end_time_ms: Option<i64>,
+            _limit: u32,
+        ) -> Result<Vec<axon_exchange::OrderUpdate>, ExchangeError> {
+            unimplemented!("backend 适配层不走 order_history")
+        }
+        fn latest_order_status(
+            &self,
+            _client_order_id: &axon_exchange::ability::ClientOrderId,
+        ) -> Option<axon_exchange::OrderStatus> {
+            None
+        }
+    }
+
+    #[async_trait]
+    impl axon_exchange::ability::AccountQuery for MockSession {
+        fn exchange(&self) -> ExchangeId {
+            self.id
+        }
+        async fn balances(&self) -> Result<HashMap<String, ExBalance>, ExchangeError> {
+            Ok(HashMap::new())
+        }
+        async fn futures_balances(&self) -> Result<HashMap<String, ExBalance>, ExchangeError> {
+            Ok(HashMap::new())
+        }
+        async fn positions(&self) -> Result<Vec<ExPosition>, ExchangeError> {
+            Ok(Vec::new())
+        }
+        async fn account_view(&self) -> Result<axon_exchange::ability::AccountView, ExchangeError> {
+            unimplemented!("backend 适配层不走 account_view")
         }
         async fn set_margin_type(
             &self,
@@ -839,198 +962,91 @@ mod tests {
         ) -> Result<(), ExchangeError> {
             Ok(())
         }
-        async fn get_leverage_brackets(
+        async fn set_leverage(&self, _symbol: &str, _leverage: u8) -> Result<(), ExchangeError> {
+            Ok(())
+        }
+        async fn set_position_mode(&self, _hedge: bool) -> Result<(), ExchangeError> {
+            Ok(())
+        }
+        async fn leverage_brackets(
             &self,
-            _symbol: &str,
+            _symbol: Option<&str>,
         ) -> Result<Vec<axon_exchange::LeverageBracket>, ExchangeError> {
             Ok(Vec::new())
         }
-        async fn set_position_mode(&self, _hedge_mode: bool) -> Result<(), ExchangeError> {
-            Ok(())
-        }
-        async fn get_funding_rate(
+    }
+
+    #[async_trait]
+    impl axon_exchange::ability::DerivativesData for MockSession {
+        async fn funding_rate(
             &self,
             _symbol: &str,
         ) -> Result<axon_exchange::FundingRate, ExchangeError> {
-            unimplemented!("Task 9 不测试 funding_rate")
+            unimplemented!("Task 本节不测试 funding_rate")
         }
-        async fn get_account_info(&self) -> Result<axon_exchange::AccountInfo, ExchangeError> {
-            unimplemented!("Task 9 不测试 account_info")
-        }
-        async fn get_open_interest(
+        async fn open_interest(
             &self,
             _symbol: &str,
         ) -> Result<axon_exchange::OpenInterest, ExchangeError> {
-            unimplemented!("Task 9 不测试 open_interest")
+            unimplemented!("Task 本节不测试 open_interest")
         }
-        async fn get_long_short_ratio(
+        async fn long_short_ratio(
             &self,
             _symbol: &str,
         ) -> Result<axon_exchange::LongShortRatio, ExchangeError> {
-            unimplemented!("Task 9 不测试 long_short_ratio")
+            unimplemented!("Task 本节不测试 long_short_ratio")
         }
-        async fn fetch_ohlcv(
-            &self,
-            _symbol: &ExSymbol,
-            _interval: &str,
-            _limit: usize,
-        ) -> Result<Vec<axon_core::Bar>, ExchangeError> {
-            Ok(Vec::new())
-        }
+    }
+
+    fn make_mock(id: ExchangeId) -> Box<dyn ExchangeSession> {
+        Box::new(MockSession {
+            id,
+            sent_orders: std::sync::Mutex::new(Vec::new()),
+        })
     }
 
     #[test]
     fn exchange_trading_backend_new_caches_exchange_id() {
-        // 验证:new() 一次性缓存 exchange_id,后续不需 &mut self 调 exchange_id()
-        let adapter: Box<dyn ExchangeAdapter> = Box::new(MockAdapter {
-            id: ExchangeId::Binance,
-        });
-        let map = SymbolMap::new();
-        let backend = ExchangeTradingBackend::new(adapter, map);
-        // exchange_id 通过 getter 验证
+        // 验证:new() 一次性缓存 exchange_id,后续不需 &mut self 调 exchange()
+        let backend = ExchangeTradingBackend::new(make_mock(ExchangeId::Binance), SymbolMap::new());
         assert_eq!(backend.exchange_id(), ExchangeId::Binance);
     }
 
     #[test]
-    fn exchange_trading_backend_adapter_returns_clone() {
-        // 验证:adapter() 返回 Arc 克隆,调用方与 backend 共享同一 RwLock<Box<dyn ExchangeAdapter>>
+    fn exchange_trading_backend_session_returns_clone() {
+        // 验证:session() 返回 Arc 克隆,调用方与 backend 共享同一 RwLock<Box<dyn ExchangeSession>>
         // (Arc::clone 产生相同指针的多个引用,底层指向同一 RwLock)
-        let adapter: Box<dyn ExchangeAdapter> = Box::new(MockAdapter {
-            id: ExchangeId::Binance,
-        });
-        let map = SymbolMap::new();
-        let backend = ExchangeTradingBackend::new(adapter, map);
-        let a1 = backend.adapter();
-        let a2 = backend.adapter();
+        let backend = ExchangeTradingBackend::new(make_mock(ExchangeId::Binance), SymbolMap::new());
+        let s1 = backend.session();
+        let s2 = backend.session();
         // 两次 Arc::clone 共享同一指针
-        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(Arc::ptr_eq(&s1, &s2));
     }
 
-    // ==================== Task 10: TradingBackend::place_order / get_balance / get_positions ====================
+    // ==================== TradingBackend::place_order / get_balance / get_positions ====================
 
     use crate::trading::backend::TradingBackend;
 
-    /// 增强版 MockAdapter,记录调用参数,验证 place_order 路径
-    struct MockAdapterWithRecorder {
-        id: ExchangeId,
-        sent_orders: std::sync::Mutex<Vec<ExOrder>>,
-    }
-
-    #[async_trait]
-    impl ExchangeAdapter for MockAdapterWithRecorder {
-        fn exchange_id(&self) -> ExchangeId {
-            self.id
-        }
-        async fn connect(&mut self) -> Result<(), ExchangeError> {
-            Ok(())
-        }
-        async fn disconnect(&mut self) -> Result<(), ExchangeError> {
-            Ok(())
-        }
-        async fn subscribe(&mut self, _symbols: &[ExSymbol]) -> Result<(), ExchangeError> {
-            Ok(())
-        }
-        async fn send_order(&mut self, order: ExOrder) -> Result<OrderId, ExchangeError> {
-            self.sent_orders.lock().expect("poisoned").push(order);
-            Ok(OrderId::new())
-        }
-        async fn cancel_order(&mut self, _order_id: OrderId) -> Result<(), ExchangeError> {
-            Ok(())
-        }
-        async fn get_balance(&self) -> Result<HashMap<String, ExBalance>, ExchangeError> {
-            Ok(HashMap::new())
-        }
-        async fn get_positions(&self) -> Result<Vec<ExPosition>, ExchangeError> {
-            Ok(Vec::new())
-        }
-        fn get_depth(&self, _symbol: &ExSymbol) -> Option<axon_exchange::DepthSnapshot> {
-            None
-        }
-        fn get_ticker(&self, _symbol: &ExSymbol) -> Option<axon_exchange::Ticker> {
-            None
-        }
-        fn market_data_rx(&self) -> mpsc::Receiver<axon_exchange::WsMessage> {
-            let (_tx, rx) = mpsc::channel(1);
-            rx
-        }
-        async fn set_leverage(&self, _symbol: &str, _leverage: u8) -> Result<(), ExchangeError> {
-            Ok(())
-        }
-        async fn set_margin_type(
-            &self,
-            _symbol: &str,
-            _margin_type: axon_exchange::MarginType,
-        ) -> Result<(), ExchangeError> {
-            Ok(())
-        }
-        async fn get_leverage_brackets(
-            &self,
-            _symbol: &str,
-        ) -> Result<Vec<axon_exchange::LeverageBracket>, ExchangeError> {
-            Ok(Vec::new())
-        }
-        async fn set_position_mode(&self, _hedge_mode: bool) -> Result<(), ExchangeError> {
-            Ok(())
-        }
-        async fn get_funding_rate(
-            &self,
-            _symbol: &str,
-        ) -> Result<axon_exchange::FundingRate, ExchangeError> {
-            unimplemented!()
-        }
-        async fn get_account_info(&self) -> Result<axon_exchange::AccountInfo, ExchangeError> {
-            unimplemented!()
-        }
-        async fn get_open_interest(
-            &self,
-            _symbol: &str,
-        ) -> Result<axon_exchange::OpenInterest, ExchangeError> {
-            unimplemented!()
-        }
-        async fn get_long_short_ratio(
-            &self,
-            _symbol: &str,
-        ) -> Result<axon_exchange::LongShortRatio, ExchangeError> {
-            unimplemented!()
-        }
-        async fn fetch_ohlcv(
-            &self,
-            _symbol: &ExSymbol,
-            _interval: &str,
-            _limit: usize,
-        ) -> Result<Vec<axon_core::Bar>, ExchangeError> {
-            Ok(Vec::new())
-        }
-    }
-
     #[tokio::test]
     async fn place_order_returns_order_ack_with_backend_order_id() {
-        // 验证:place_order 成功时,OrderAck 字段来自请求 + backend.send_order 返回 ID
-        let adapter: Box<dyn ExchangeAdapter> = Box::new(MockAdapterWithRecorder {
-            id: ExchangeId::Binance,
-            sent_orders: std::sync::Mutex::new(Vec::new()),
-        });
+        // 验证:place_order 成功时,OrderAck 字段来自请求 + execution().submit_order 返回 ID
         let mut map = SymbolMap::new();
         map.register("BTC-USDT", "BTCUSDT");
-        let backend = ExchangeTradingBackend::new(adapter, map);
+        let backend = ExchangeTradingBackend::new(make_mock(ExchangeId::Binance), map);
         let args = make_args(OrderSide::Buy, 0.001, Some(50000.0));
         let ack = backend.place_order(&args).await.unwrap();
         assert_eq!(ack.symbol, "BTC-USDT");
         assert_eq!(ack.side, OrderSide::Buy);
         assert!((ack.quantity - 0.001).abs() < 1e-9);
         assert_eq!(ack.status.0, "New");
-        // MockAdapter::send_order 返回 OrderId::new()(Uuid::now_v7 非 nil)
+        // MockSession::submit_order 返回 OrderId::new()(Uuid::now_v7 非 nil)
         assert!(!ack.order_id.is_empty());
     }
 
     #[tokio::test]
     async fn place_order_unknown_symbol_returns_invalid_arguments() {
         // 验证:未注册的 symbol 返回 TradingError::InvalidArguments(不下单,不走 backend)
-        let adapter: Box<dyn ExchangeAdapter> = Box::new(MockAdapterWithRecorder {
-            id: ExchangeId::Binance,
-            sent_orders: std::sync::Mutex::new(Vec::new()),
-        });
-        let backend = ExchangeTradingBackend::new(adapter, SymbolMap::new());
+        let backend = ExchangeTradingBackend::new(make_mock(ExchangeId::Binance), SymbolMap::new());
         let args = make_args(OrderSide::Buy, 0.001, Some(50000.0));
         let result = backend.place_order(&args).await;
         match result {
@@ -1043,14 +1059,10 @@ mod tests {
 
     #[tokio::test]
     async fn place_order_nan_quantity_returns_backend_parse_error() {
-        // 验证:NaN quantity 在 args_to_ex_order 阶段失败,map 到 TradingError::Backend
-        let adapter: Box<dyn ExchangeAdapter> = Box::new(MockAdapterWithRecorder {
-            id: ExchangeId::Binance,
-            sent_orders: std::sync::Mutex::new(Vec::new()),
-        });
+        // 验证:NaN quantity 在 args_to_order_spec 阶段失败,map 到 TradingError::Backend
         let mut map = SymbolMap::new();
         map.register("BTC-USDT", "BTCUSDT");
-        let backend = ExchangeTradingBackend::new(adapter, map);
+        let backend = ExchangeTradingBackend::new(make_mock(ExchangeId::Binance), map);
         let args = make_args(OrderSide::Buy, f64::NAN, Some(50000.0));
         let result = backend.place_order(&args).await;
         assert!(matches!(result, Err(TradingError::Backend(_))));

@@ -21,6 +21,8 @@ members = [
     "crates/axon-risk",
     "crates/axon-inference",
     "crates/axon-exchange",
+    # 订单簿增量维护器（M3：depth 增量流 U/u/pu 序列校验）
+    "crates/axon-book",
     "crates/axon-oms",
     "crates/axon-monitor",
     "crates/axon-defi",
@@ -61,6 +63,8 @@ axon-ensemble = { path = "crates/axon-ensemble" }
 axon-defi = { path = "crates/axon-defi" }
 axon-llm = { path = "crates/axon-llm" }
 axon-exchange = { path = "crates/axon-exchange" }
+# 订单簿增量维护器：REST 快照 + depth 增量流 → 双侧盘口
+axon-book = { path = "crates/axon-book" }
 axon-oms = { path = "crates/axon-oms" }
 # Stage 6:推理引擎(ONNX/Candle/Tch 后端,批推理管线,模型热更新)
 axon-inference = { path = "crates/axon-inference" }

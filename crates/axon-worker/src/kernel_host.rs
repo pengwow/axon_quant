@@ -10,8 +10,8 @@
 //! 依赖方向必须是 strategy/worker → kernel）。桥接层因此放在 `axon-worker`。
 //!
 //! ponytail: 这里用同步 `block_on` 驱动 async 策略，天花板是「策略数 × 每 bar
-//! 一次 runtime 进入」，并且纯 Python 策略还会在内部拿 GIL（QuantCell 的
-//! Python 策略适配器）。回测是单线程跑批，这个开销可接受；一旦需要并发或
+//! 一次 runtime 进入」，并且纯 Python 策略还会在内部拿 GIL（Python 策略
+//! 适配器回调解释器）。回测是单线程跑批，这个开销可接受；一旦需要并发或
 //! 高 bar 频率 live，升级路径是给 `StrategyHost` 加 async 变体（或预先在
 //! 同一 runtime 上批量 await），而不是在这里起线程。
 

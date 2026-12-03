@@ -1,7 +1,7 @@
 //! 请求规范化与指纹：Replay 后端的精确匹配键（跨语言单一真源）
 //!
 //! canonical = 紧凑 JSON（键排序来自 BTreeMap、无空格、UTF-8 原文），
-//! 与 QuantCell `json.dumps(ensure_ascii=False, sort_keys=True, separators=(',',':'))` 等价。
+//! 与 Python `json.dumps(ensure_ascii=False, sort_keys=True, separators=(',',':'))` 等价。
 
 use sha2::{Digest, Sha256};
 
