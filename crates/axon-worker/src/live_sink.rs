@@ -903,7 +903,12 @@ impl ExecutionSink for LiveSink {
             OrderIntent::SetTarget {
                 instrument,
                 target_ratio,
-            } => self.submit_target(&instrument, target_ratio, core),
+            } => {
+                // bar 决策的目标比此前 tick 回调暂存的目标更新：丢弃 pending，
+                // 避免 finish_bar 在 bar 目标之后又按陈旧目标重复下单/覆盖。
+                self.pending_callback_targets.remove(&instrument);
+                self.submit_target(&instrument, target_ratio, core)
+            }
             OrderIntent::Submit(spec) => {
                 let side = match spec.side {
                     axon_core::market::Side::Buy => OmsSide::Buy,
