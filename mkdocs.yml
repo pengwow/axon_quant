@@ -143,6 +143,7 @@ nav:
       - 架构总览: user-guide/architecture.md
       - AI 原生核心设计: user-guide/ai-native-design.md
       - 策略研发全流程: user-guide/strategy-development.md
+      - 内核深度解读: user-guide/kernel-internals.md
       - RL 训练: user-guide/rl-training.md
       - 传统策略迁移: user-guide/traditional-strategy.md
       - LLM 智能体交易:

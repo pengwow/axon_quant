@@ -2681,6 +2681,7 @@ axon-core ◄── axon-backtest ◄── axon-kernel ◄── axon-worker
   7. `push_funding` + 排空引擎队列
   8. `check_margin` 强平（逐档部分强平→最低档清零）
   9. `sample_bar_nav`（第 3 步已做，不再重复）
+  - 逐条拆解与"订单生命周期由内核托管"的契约解读见 [内核深度解读](kernel-internals.md)。
 - **GridFrame / build_frames / BarGridBarrier**：多品种回测要求每 bar 网格对齐，`build_frames(bars, InstrumentMode, states)` 把按品种分开的 bar 序列逐列对齐成 `Vec<GridFrame>`；`BarGridBarrier` 在 paper / live 模式下边收 tick 边攒同时间戳帧，集齐后才触发一次 `on_bar_closed`
 - **StrategyHost / OrderIntent**：同步 trait，`on_event(&BarClosedEvent, &HostCtx) -> Vec<OrderIntent>`；`HostCtx` 在第 3 步结束后回填 `equity / positions / last_price`，Host 据此决策；返回空 `Vec` 是"维持上次生效目标"，**不是平仓**（平仓必须显式 `OrderIntent::SetTarget { target_ratio: 0.0 }`）
 - **ExecutionSink 三实现**：
