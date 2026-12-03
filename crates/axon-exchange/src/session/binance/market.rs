@@ -264,25 +264,26 @@ impl BinanceSession {
     /// 非法值会被 Binance 静默忽略（订阅成功、零推送），与带斜杠 symbol 同陷阱，
     /// 因此由调用方（LiveDriver::new）在构造期校验合法性。
     ///
-    /// `include_deri`：M5 起合约域附带全市场标记价流（!markPrice@arr@1s，1 条/秒），
-    /// 唯一一条与品种无关的附加流；现货域无此流（调用方传 is_futures 判定）。
+    /// `include_deri`：M5 起合约域每品种附带标记价流（`{sym}@markPrice@1s`，
+    /// 1 条/秒——按品种定向订阅，testnet 全市场数组流实测不含主要品种）；现货域
+    /// 无此流（调用方传 is_futures 判定）。
     fn build_streams(symbols: &[Symbol], kline_interval: &str, include_deri: bool) -> Vec<String> {
-        let mut streams: Vec<String> = symbols
+        symbols
             .iter()
             .flat_map(|s| {
                 let lower = super::binance_stream_symbol(s);
-                vec![
+                let mut streams = vec![
                     format!("{lower}@depth@100ms"),
                     format!("{lower}@ticker"),
                     format!("{lower}@trade"),
                     format!("{lower}@kline_{kline_interval}"),
-                ]
+                ];
+                if include_deri {
+                    streams.push(format!("{lower}@markPrice@1s"));
+                }
+                streams
             })
-            .collect();
-        if include_deri {
-            streams.push(super::deri_stream::MARK_PRICE_STREAM.to_string());
-        }
-        streams
+            .collect()
     }
 
     /// 记录已订阅的 symbol，重连时用于重新订阅（trait 方法体自冻结壳 subscribe 归位）

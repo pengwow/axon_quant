@@ -66,7 +66,7 @@ pub(crate) const STAGE1_CAPABILITIES: CapabilitySet = CapabilitySet {
     cancel_all: true,
     fetch_order: true,
     order_book: true,
-    // M5 起披露标记价推流：!markPrice@arr@1s 随行情 WS 一并订阅，事件原样透传
+    // M5 起披露标记价推流：单品种 <sym>@markPrice@1s 随品种订阅落在行情 WS，事件原样透传
     mark_price_stream: true,
     derivatives_data: true,
     account_view: true,

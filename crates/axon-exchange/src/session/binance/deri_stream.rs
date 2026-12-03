@@ -1,19 +1,20 @@
-//! 衍生数据推流（M5）：全市场标记价/资金费流的订阅名与消息分流。
+//! 衍生数据推流（M5）：标记价/资金费消息的识别分流。
 //!
-//! Binance 合约域没有独立 funding WS 流——markPriceUpdate 事件（全市场流
-//! `!markPrice@arr@1s` 或单品种 `<symbol>@markPrice@1s`）的 `r`/`T` 字段就
-//! 是实时资金费率与下次结算时间。设计决策：
+//! Binance 合约域没有独立 funding WS 流——markPriceUpdate 事件（单品种
+//! `<symbol>@markPrice@1s` 或全市场 `!markPrice@arr@1s`）的 `r`/`T` 字段就是
+//! 实时资金费率与下次结算时间。设计决策：
+//! - 订阅走**单品种流**（build_streams 按受管品种逐个拼 `{sym}@markPrice@1s`）。
+//!   2026-12-02 testnet 实测：全市场数组流每批 42 条长期不含 BTCUSDT，品种
+//!   定向订阅才可靠；受管品种个位数，每品种 1 条/秒流量可忽略；
 //! - 推送消息**原样透传**为 [`ExchangeEvent::MarkPrice`]（数值解析留给消费方），
-//!   不在交易所层拆分/聚合/换算，避免二次条目；
+//!   不在交易所层拆分/聚合/换算，避免二次条目（数组形态仍兼容识别，兜住重连
+//!   hello 及未来切回全市场流的消息形态）；
 //! - 同一条消息不产出 FundingRate 事件（信息已含在 payload 内），该变体仅预留；
-//! - 复用行情 WS 的同一条连接（build_streams 追加流名），不另开监督任务——
+//! - 复用行情 WS 的同一条连接（订阅名追加），不另开监督任务——
 //!   与 market.rs 的「一条连接多路流」装配一致。
 
 use crate::ability::types::ExchangeEvent;
 use crate::types::now_ms;
-
-/// 全市场标记价流（1s 推送一次，payload 为全品种数组；USDⓈ-M 合约域专用）
-pub(crate) const MARK_PRICE_STREAM: &str = "!markPrice@arr@1s";
 
 /// 尝试把一条 WS 文本识别为衍生数据推流事件。
 ///

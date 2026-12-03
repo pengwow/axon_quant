@@ -1701,14 +1701,18 @@ impl PyLiveDriver {
     ///
     /// OI 来自 5min 定期轮询池、funding 来自 markPrice 推流事件（均仅受管
     /// 品种）；未拍到的品种不在字典内，与账务无关只供前端表格列与诊断。
+    /// notional/rate 按 Decimal→str 精度惯例出（同 depth/balance 绑定出口）。
     fn deri_view<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let (open_interest, funding) = kernel_lock(&self.inner, "live driver")?.deri_view();
+        // guard 必须先行绑定：deri_view 返回的引用借用 guard，链式写在同一条
+        // 语句里临时 guard 会立即释放（E0716，仅在 python feature 构建路径出现）
+        let kernel = kernel_lock(&self.inner, "live driver")?;
+        let (open_interest, funding) = kernel.deri_view();
         let d = PyDict::new(py);
         let oi_d = PyDict::new(py);
         for (sym, oi) in open_interest.iter() {
             let item = PyDict::new(py);
             item.set_item("contracts", oi.contracts)?;
-            item.set_item("notional", oi.notional)?;
+            item.set_item("notional", oi.notional.to_string())?;
             item.set_item("timestamp_ms", oi.timestamp_ms)?;
             oi_d.set_item(sym, item)?;
         }
@@ -1716,7 +1720,7 @@ impl PyLiveDriver {
         let fr_d = PyDict::new(py);
         for (sym, fr) in funding.iter() {
             let item = PyDict::new(py);
-            item.set_item("rate", fr.rate)?;
+            item.set_item("rate", fr.rate.to_string())?;
             item.set_item("next_funding_ms", fr.next_funding_ms)?;
             item.set_item("ts_ms", fr.ts_ms)?;
             fr_d.set_item(sym, item)?;

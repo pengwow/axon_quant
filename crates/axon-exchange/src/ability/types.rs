@@ -204,8 +204,9 @@ pub enum ExchangeEvent {
     SessionRebuilt { timestamp_ms: i64 },
     /// 订单簿增量断链（U/u/pu 校验失败），需退回 REST 快照重建
     DepthDepleted { symbol: Symbol, reason: String },
-    /// 标记价推流原样载荷（Binance markPriceUpdate：全市场流 !markPrice@arr@1s
-    /// 的 payload 为数组、单品种流为对象）。r 字段即实时资金费率、T 为下次
+    /// 标记价推流原样载荷（Binance markPriceUpdate：单品种流 `<sym>@markPrice@1s`
+    /// 的 payload 为对象、全市场流 !markPrice@arr@1s 为数组——订阅走单品种，
+    /// 数组形态仅兜底识别）。r 字段即实时资金费率、T 为下次
     /// 结算时间（ms）——数值解析留给消费方，交易所层不拆不聚合避免二次条目。
     /// FundingRate 信息同源于本事件，不另行拆分推送。
     MarkPrice {
