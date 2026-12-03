@@ -30,7 +30,7 @@
 //! - 交易所成交流水审计只翻最近 1000 笔（`TRADES_PAGE_LIMIT`），更长的停机窗口
 //!   依赖 `resume_guard` 对账差异告警兜底。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -53,6 +53,7 @@ use axon_oms::{AccountingMode, Position as OmsPosition};
 use axon_risk::RiskConfig;
 
 use crate::backtest::instrument_key_for;
+use crate::book_sampler::{BookSampler, SharedBook};
 use crate::exchange_gateway::ExchangeGateway;
 use crate::live_sink::LiveSink;
 use crate::pump::{Gap, KernelPump};
@@ -113,6 +114,10 @@ pub struct LiveDriver {
     risk: Option<(RiskConfig, Option<f64>)>,
     /// 事件驱动额外限制（频率/价格带）；仅在注入 risk 时生效
     event_risk_limits: Option<EventRiskLimits>,
+    /// 各品种完整簿句柄（订阅失败的品种不在表中，策略读不到簿视图）
+    books: HashMap<Instrument, SharedBook>,
+    /// 簿取样与 TTL 状态
+    book_sampler: BookSampler,
     /// start 成功后的引擎句柄，上层经它回灌当日盈亏（联动熔断）/ 跨日清零
     risk_handle: Option<RiskHandle>,
     /// 起跑时对交易所残留持仓的策略（Adopt 接管 / Reject 拒绝）
@@ -196,6 +201,8 @@ impl LiveDriver {
             risk: None,
             risk_handle: None,
             event_risk_limits: None,
+            books: HashMap::new(),
+            book_sampler: BookSampler::default(),
             existing_positions,
             min_notional: 0.0,
             event_rx,
@@ -248,6 +255,24 @@ impl LiveDriver {
         let outcome = gateway
             .connect_sync()
             .and_then(|()| gateway.subscribe(&self.symbols, &self.config.interval));
+        // 簿订阅是策略只读视图的增强项：交易所不支持/订阅失败只告警，不阻断
+        // 主流程（bar 与下单不依赖簿）。
+        if outcome.is_ok() {
+            for symbol in &self.symbols {
+                match gateway.subscribe_book(symbol) {
+                    Ok(book) => {
+                        let instrument = self
+                            .config
+                            .instrument_mode
+                            .instrument(&crate::backtest::instrument_key_for(&symbol.0));
+                        self.books.insert(instrument, book);
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, symbol = %symbol.0, "簿订阅失败，策略簿视图不可用")
+                    }
+                }
+            }
+        }
         // 成败都放回：调用方对失败可整体重试
         self.gateway = Some(gateway);
         outcome
@@ -528,6 +553,25 @@ impl LiveDriver {
             )?;
         }
         // 3. 步进消化（含上一 tick 回流的回报事件）
+        // 3.05 先取样完整簿注入 ctx：try_read 失败的品种本拍不更新（不阻塞），
+        // 超过 TTL 的旧簿移除，避免策略拿陈旧 mid 做定价/风控。
+        let now = std::time::Instant::now();
+        for (instrument, book) in &self.books {
+            let key = format!("{}/{}", instrument.base(), instrument.quote());
+            if let Some(snapshot) = self.book_sampler.sample(&key, book, now) {
+                kernel.set_book_snapshot(instrument.clone(), snapshot);
+            }
+        }
+        for key in self.book_sampler.expired_keys(now) {
+            if let Some((instrument, _)) = self
+                .books
+                .iter()
+                .find(|(inst, _)| format!("{}/{}", inst.base(), inst.quote()) == key)
+            {
+                kernel.remove_book(instrument);
+            }
+            self.book_sampler.forget(&key);
+        }
         while kernel.step().map_err(kerr)? {}
         // 3.5 统一事件口：SessionRebuilt 触发排空 + 全量对账，账户域事件上
         //    缓存，Order 回报直通簿记（自由函数：调用点把 self 拆成不相交字段借用）

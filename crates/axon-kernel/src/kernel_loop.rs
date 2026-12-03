@@ -644,6 +644,19 @@ impl Kernel {
         Ok(())
     }
 
+    /// 注入/更新某品种的完整盘口快照（worker 从 `axon-book` 取样后调用）。
+    ///
+    /// 与 dispatch 中"不再把 depth 增量当全量"的策略一致：只有完整簿才能
+    /// 更新 `ctx.books`。`ts_ns` 为源簿事件时间；调用方负责过期清理。
+    pub fn set_book_snapshot(&mut self, instrument: Instrument, snapshot: BookSnapshot) {
+        self.ctx.books.insert(instrument, snapshot);
+    }
+
+    /// 移除过期盘口（超过 TTL 的品种不应继续提供 mid）
+    pub fn remove_book(&mut self, instrument: &Instrument) {
+        self.ctx.books.remove(instrument);
+    }
+
     /// 基准/测试用：直接驱动单个事件的 dispatch，不经过队列、不写 journal、
     /// 不做 finalize。生产代码不应调用。
     #[doc(hidden)]
@@ -718,7 +731,11 @@ impl Kernel {
                 );
                 return Ok(());
             };
-            self.ctx.event_time_ns = md.timestamp.nanos;
+            // 账户视图必须在回调前刷新：paper 的 Submit 可能在 core 内即时
+            // 成交且不产生入队 Fill，若沿用上一事件的 positions/equity，
+            // 策略决策与风控会基于陈旧仓位。每事件克隆 map 的成本在 µs 级
+            // 路径上可接受；后续如需优化应引入账户版本号而非牺牲正确性。
+            self.refresh_ctx(md.timestamp.nanos);
             match &md.payload {
                 MarketDataPayload::Tick(tick) => {
                     let view = TradeEvent {
@@ -734,11 +751,14 @@ impl Kernel {
                     }
                     self.submit_callback_intents(intents)?;
                 }
-                MarketDataPayload::OrderBookSnapshot(book) => {
-                    // 事件携带的全量簿可能超过策略需要的档数：转换为限档快照
-                    // 后同时更新 ctx.books，保证 on_quote 与后续 bar 决策同源。
-                    let snapshot = Self::snapshot_from_core(book, BOOK_DEPTH_LIMIT);
-                    self.ctx.books.insert(instrument.clone(), snapshot.clone());
+                MarketDataPayload::OrderBookSnapshot(_) => {
+                    // 注意：交易所 depthUpdate 是增量，不能把事件里的档位数组
+                    // 当完整簿覆盖 ctx.books。完整快照由 worker 从 axon-book
+                    // 维护后经 `set_book_snapshot` 注入。这里仅在已有有效快照
+                    // 时发 quote 回调；否则只维持 sink 的旧报价行为。
+                    let Some(snapshot) = self.ctx.books.get(instrument).cloned() else {
+                        return Ok(());
+                    };
                     let view = QuoteEvent {
                         instrument,
                         ts: md.timestamp.nanos,
@@ -829,38 +849,7 @@ impl Kernel {
         }
         Ok(())
     }
-
-    /// core 全量簿 → kernel 限档快照（只复制前 `depth` 档）
-    fn snapshot_from_core(book: &axon_core::OrderBookSnapshot, depth: usize) -> BookSnapshot {
-        BookSnapshot {
-            timestamp: book.timestamp.nanos,
-            bids: book
-                .bids
-                .iter()
-                .take(depth)
-                .map(|level| crate::BookLevel {
-                    price: level.price.as_f64(),
-                    quantity: level.quantity.as_f64(),
-                })
-                .collect(),
-            asks: book
-                .asks
-                .iter()
-                .take(depth)
-                .map(|level| crate::BookLevel {
-                    price: level.price.as_f64(),
-                    quantity: level.quantity.as_f64(),
-                })
-                .collect(),
-            // core 快照没有序号字段；worker 装配层可另行注入带序号的实时簿
-            sequence: None,
-        }
-    }
 }
-
-/// 策略可见的盘口档数上限：控制每次事件的值复制成本，足够 top-of-book 与
-/// 浅层不平衡类特征；更深的需求应由特征侧自行维护增量簿。
-const BOOK_DEPTH_LIMIT: usize = 20;
 
 #[cfg(test)]
 mod tests {
@@ -2301,6 +2290,22 @@ mod tests {
         kernel
             .enqueue_external(tick_event(START + 1), None)
             .unwrap();
+        // 完整簿由 worker 从 axon-book 注入；测试直接注入一份限档快照
+        kernel.set_book_snapshot(
+            btc(),
+            BookSnapshot {
+                timestamp: START + 2,
+                bids: vec![crate::BookLevel {
+                    price: 99.5,
+                    quantity: 3.0,
+                }],
+                asks: vec![crate::BookLevel {
+                    price: 100.5,
+                    quantity: 4.0,
+                }],
+                sequence: Some(1),
+            },
+        );
         kernel
             .enqueue_external(quote_event(START + 2), None)
             .unwrap();
@@ -2309,8 +2314,8 @@ mod tests {
         let entries = log.lock().unwrap();
         assert_eq!(entries.len(), 2, "tick 与 quote 各一次：{entries:?}");
         assert!(entries[0].starts_with("trade:BTC:100:2"), "{entries:?}");
-        // on_trade 时 books 尚未注入；on_quote 时 ctx.books 已含本品种
-        assert!(entries[0].ends_with("book=0"), "{entries:?}");
+        // 簿在 run 前注入，因此首个 tick 的 ctx 已可见；quote 时同源为 1。
+        assert!(entries[0].ends_with("book=1"), "{entries:?}");
         assert_eq!(entries[1], "quote:BTC:1:1:books=1");
     }
 
@@ -2506,6 +2511,65 @@ mod tests {
         // 有限步内排空；NullSink 对 Cancel 返回空事件
         kernel.run().unwrap();
         assert_eq!(kernel.lifecycle.orders_submitted(), 1);
+    }
+
+    /// I-1：paper Submit 即时成交后，下一次 tick 回调必须看到新持仓
+    struct PositionAwareHost {
+        seen: Arc<Mutex<Vec<f64>>>,
+        submitted: bool,
+    }
+
+    impl StrategyHost for PositionAwareHost {
+        fn name(&self) -> &str {
+            "position-aware"
+        }
+
+        fn on_event(&mut self, _ev: &BarClosedEvent<'_>, _ctx: &HostCtx) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+
+        fn on_trade(&mut self, ev: &TradeEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent> {
+            let position = ctx.positions.get(ev.instrument).copied().unwrap_or(0.0);
+            self.seen.lock().unwrap().push(position);
+            if !self.submitted {
+                self.submitted = true;
+                vec![OrderIntent::Submit(OrderSpec {
+                    instrument: ev.instrument.clone(),
+                    side: Side::Buy,
+                    quantity: Quantity::from_f64(1.0),
+                    // 市价单确保在已播种的对手盘上立即成交（限价单的成交
+                    // 取决于撮合价格条件，不是本测试的目标）。
+                    price: None,
+                })]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn test_callback_ctx_refreshed_after_immediate_fill() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let config = KernelConfig {
+            initial_cash: 100_000.0,
+            ..KernelConfig::default()
+        };
+        let mut kernel = Kernel::new(config, Box::new(BacktestSink::new()));
+        kernel.add_host(Box::new(PositionAwareHost {
+            seen: seen.clone(),
+            submitted: false,
+        }));
+        // 提供对手盘，使 Submit 立即成交
+        kernel.core.update_last_price(&btc(), 100.0);
+        kernel.core.begin_bar_multi();
+        kernel.queue.push(tick_event(START + 1));
+        kernel.queue.push(tick_event(START + 2));
+        kernel.run().unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[0], 0.0, "第一笔回调前空仓");
+        assert!(seen[1] > 0.0, "第二笔回调必须看到成交后的持仓：{seen:?}");
     }
 
     #[test]

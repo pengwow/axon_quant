@@ -256,6 +256,21 @@ impl ExchangeGateway {
         Ok(())
     }
 
+    /// 订阅某品种的完整增量簿并返回共享句柄（内部走 session 的
+    /// `subscribe_book`：REST 快照 + WS 增量 + 断链自愈）。
+    ///
+    /// 不支持簿订阅的交易所返回 Err，调用方按"无策略簿视图"降级即可，
+    /// 不应阻断启动。
+    pub fn subscribe_book(
+        &self,
+        symbol: &ExchangeSymbol,
+    ) -> Result<Arc<tokio::sync::RwLock<axon_book::Book>>, String> {
+        let session = self.session.blocking_lock();
+        self.runtime
+            .block_on(session.market_data().subscribe_book(symbol.clone()))
+            .map_err(|e| format!("session subscribe_book {symbol}: {e}"))
+    }
+
     /// 最新报价（读 session 桥接的 WS ticker 缓存；未订阅或尚未收到推送时为 `None`）
     pub fn ticker(&self, symbol: &ExchangeSymbol) -> Option<Ticker> {
         self.session

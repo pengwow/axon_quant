@@ -333,12 +333,14 @@ impl PaperSink {
         self
     }
 
-    /// 记录一条报价（仅对 `active` 品种生效）
-    fn record(&mut self, price: f64) {
+    /// 记录一条报价；`instrument` 优先使用事件自带的可靠归因，None 时退回
+    /// `active`（最近 BarClosed 品种，兼容旧格式/单品种手工事件）。
+    fn record(&mut self, instrument: Option<&Instrument>, price: f64) {
         if !price.is_finite() || price <= 0.0 {
             return;
         }
-        if let Some(instrument) = &self.active {
+        let target = instrument.or(self.active.as_ref());
+        if let Some(instrument) = target {
             self.last_price.insert(instrument.clone(), price);
         }
     }
@@ -372,12 +374,16 @@ impl ExecutionSink for PaperSink {
                     instrument, bar, ..
                 } => {
                     self.active = Some(instrument.clone());
-                    self.record(bar.close.as_f64());
+                    self.record(Some(instrument), bar.close.as_f64());
                 }
-                MarketDataPayload::Tick(tick) => self.record(tick.price.as_f64()),
+                // Tick/Depth 的 instrument 由 pump 从 WS symbol 填入；多品种
+                // 交错时不得再用 active 猜测，否则 ETH 行情会改写 BTC 报价。
+                MarketDataPayload::Tick(tick) => {
+                    self.record(md.instrument.as_ref(), tick.price.as_f64())
+                }
                 MarketDataPayload::OrderBookSnapshot(book) => {
                     if let Some(mid) = book.mid_price() {
-                        self.record(mid.as_f64());
+                        self.record(md.instrument.as_ref(), mid.as_f64());
                     }
                 }
                 // 其它载荷（Bar）与 paper 的报价驱动无关
@@ -571,5 +577,55 @@ mod tests {
     fn test_paper_sink_poll_is_empty() {
         let mut sink = PaperSink::new();
         assert!(sink.poll().expect("poll 不应失败").is_empty());
+    }
+
+    /// I-2：多品种交错时，Tick 的 instrument 优先于 active（最近 bar 品种）
+    #[test]
+    fn test_paper_sink_tick_uses_event_instrument_not_active() {
+        let eth = Instrument::Spot(SpotInstrument {
+            base: Symbol::from("ETH"),
+            quote: Symbol::from("USDT"),
+        });
+        let mut sink = PaperSink::new();
+
+        // BTC bar 使 active = BTC
+        let btc_bar = Bar {
+            timestamp: Timestamp::from_nanos(0),
+            open: Price::from_f64(100.0),
+            high: Price::from_f64(100.0),
+            low: Price::from_f64(100.0),
+            close: Price::from_f64(100.0),
+            volume: Quantity::from_f64(1.0),
+        };
+        sink.on_market(&market(
+            60_000_000_000,
+            MarketDataPayload::BarClosed {
+                instrument: btc(),
+                interval: "1m".to_string(),
+                bar: btc_bar,
+            },
+        ))
+        .unwrap();
+
+        // 带 ETH instrument 的 tick：只能更新 ETH
+        let eth_tick = Event::MarketData(MarketDataEvent::with_instrument(
+            0,
+            Timestamp::from_nanos(90_000_000_000),
+            eth.clone(),
+            MarketDataPayload::Tick(Tick::new(
+                Timestamp::from_nanos(90_000_000_000),
+                Price::from_f64(2000.0),
+                Quantity::from_f64(1.0),
+                Side::Buy,
+            )),
+        ));
+        sink.on_market(&eth_tick).unwrap();
+
+        assert_eq!(sink.last_price.get(&eth), Some(&2000.0));
+        assert_eq!(
+            sink.last_price.get(&btc()),
+            Some(&100.0),
+            "ETH tick 不得改写 BTC 报价"
+        );
     }
 }

@@ -35,6 +35,9 @@ pub mod risk_check;
 
 pub use risk_check::{EngineRiskCheck, EventRiskLimits, RiskHandle};
 
+/// 完整盘口 → 策略只读快照的取样与 TTL
+pub mod book_sampler;
+
 /// 纸面驱动：Kernel + KernelPump + PaperSink 装配（M6 paper 接线）
 pub mod paper_driver;
 

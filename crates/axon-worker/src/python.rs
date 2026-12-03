@@ -21,6 +21,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 
+use crate::risk_check::EventRiskLimits;
 use axon_backtest::engine::EffectiveMarginSpec;
 use axon_backtest::margin::{Bracket, LiquidateReason, LiquidationEvent, MarginMode, MarginSpec};
 use axon_core::market::bar::Bar;
@@ -1743,15 +1744,23 @@ impl PyLiveDriver {
     ///
     /// `config` 为可省略键的 dict（键见 `risk_config_from_dict`），缺省键用
     /// 引擎默认值；`max_position_value` 是单品种目标仓名义额上限（金额口径），
-    /// `None` 表示不做该检查。resume 恢复路径不装配风控。
-    #[pyo3(signature = (config, max_position_value=None))]
+    /// `None` 表示不做该检查。`event_limits` 为可选的事件驱动额外限制 dict
+    /// （max_intents_per_window / window_ns / max_price_deviation）。
+    /// resume 恢复路径不装配风控。
+    #[pyo3(signature = (config, max_position_value=None, event_limits=None))]
     fn set_risk_config(
         &self,
         config: &Bound<'_, PyDict>,
         max_position_value: Option<f64>,
+        event_limits: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
         let cfg = risk_config_from_dict(config)?;
-        kernel_lock(&self.inner, "live driver")?.set_risk(cfg, max_position_value);
+        let limits = event_limits.map(event_limits_from_dict).transpose()?;
+        let mut driver = kernel_lock(&self.inner, "live driver")?;
+        driver.set_risk(cfg, max_position_value);
+        if let Some(limits) = limits {
+            driver.set_event_risk_limits(limits);
+        }
         Ok(())
     }
 
@@ -2056,15 +2065,21 @@ impl PyPaperDriver {
 
     /// 装配 pre-trade 风控（B3，start 前调用；未配置时驱动保持默认无风控行为）
     ///
-    /// 参数语义与 `LiveDriver.set_risk_config` 一致。
-    #[pyo3(signature = (config, max_position_value=None))]
+    /// 参数语义与 `LiveDriver.set_risk_config` 一致（含可选 event_limits）。
+    #[pyo3(signature = (config, max_position_value=None, event_limits=None))]
     fn set_risk_config(
         &self,
         config: &Bound<'_, PyDict>,
         max_position_value: Option<f64>,
+        event_limits: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
         let cfg = risk_config_from_dict(config)?;
-        kernel_lock(&self.inner, "paper driver")?.set_risk(cfg, max_position_value);
+        let limits = event_limits.map(event_limits_from_dict).transpose()?;
+        let mut driver = kernel_lock(&self.inner, "paper driver")?;
+        driver.set_risk(cfg, max_position_value);
+        if let Some(limits) = limits {
+            driver.set_event_risk_limits(limits);
+        }
         Ok(())
     }
 
@@ -2235,6 +2250,38 @@ fn kernel_lock<'a, T>(m: &'a Mutex<T>, what: &str) -> PyResult<MutexGuard<'a, T>
     m.lock().map_err(|e| {
         pyo3::exceptions::PyRuntimeError::new_err(format!("Kernel {what} lock 失败: {e}"))
     })
+}
+
+/// 解析可选的事件驱动风控限制 dict（缺省字段 = 关闭/默认窗口）
+fn event_limits_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<EventRiskLimits> {
+    let mut limits = EventRiskLimits::default();
+    for (key, value) in dict.iter() {
+        let key: String = key.extract()?;
+        match key.as_str() {
+            "max_intents_per_window" => {
+                limits.max_intents_per_window = if value.is_none() {
+                    None
+                } else {
+                    Some(value.extract()?)
+                };
+            }
+            "window_ns" => limits.window_ns = value.extract()?,
+            "max_price_deviation" => {
+                limits.max_price_deviation = if value.is_none() {
+                    None
+                } else {
+                    Some(value.extract()?)
+                };
+            }
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "未知事件风控配置键 `{other}`（可用键: max_intents_per_window / \
+                     window_ns / max_price_deviation）"
+                )));
+            }
+        }
+    }
+    Ok(limits)
 }
 
 /// 风控配置 dict → `RiskConfig`（B3）：缺省键用引擎默认值，未知键直接报错
