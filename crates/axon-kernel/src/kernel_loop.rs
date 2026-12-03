@@ -857,7 +857,9 @@ impl Kernel {
         }
         for intent in intents {
             self.lifecycle.count_intent();
-            let out = self.sink.submit(intent, &mut self.core, &self.ctx)?;
+            let out = self
+                .sink
+                .submit_from_callback(intent, &mut self.core, &self.ctx)?;
             self.queue.push_batch(out);
         }
         Ok(())

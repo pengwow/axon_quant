@@ -36,6 +36,20 @@ pub trait ExecutionSink: Send {
         ctx: &HostCtx,
     ) -> Result<Vec<Event>, KernelError>;
 
+    /// 回调路径提交意图（默认与 bar 路径相同）。
+    ///
+    /// LiveSink 覆写本方法：事件回调里的 `SetTarget` 只登记、不立即下单，
+    /// 等下一次 `finish_bar` 再统一调仓，与 backtest/paper 的时序一致；
+    /// `Submit`/`Cancel` 仍即时执行。
+    fn submit_from_callback(
+        &mut self,
+        intent: OrderIntent,
+        core: &mut KernelCore,
+        ctx: &HostCtx,
+    ) -> Result<Vec<Event>, KernelError> {
+        self.submit(intent, core, ctx)
+    }
+
     /// 行情到达时更新内部状态（live 更新盘口 / 挂单簿），返回产出的事件
     fn on_market(&mut self, ev: &Event) -> Result<Vec<Event>, KernelError>;
 
@@ -398,10 +412,9 @@ impl ExecutionSink for PaperSink {
                 MarketDataPayload::Tick(tick) => {
                     self.record(md.instrument.as_ref(), tick.price.as_f64())
                 }
-                MarketDataPayload::OrderBookSnapshot(book) => {
-                    if let Some(mid) = book.mid_price() {
-                        self.record(md.instrument.as_ref(), mid.as_f64());
-                    }
+                MarketDataPayload::OrderBookSnapshot(_) => {
+                    // 增量 depth 不代表完整盘口，不能用其局部档位计算 mid；
+                    // 完整簿由 worker 的 BookSampler 注入 ctx.books。
                 }
                 // 其它载荷（Bar）与 paper 的报价驱动无关
                 _ => {}

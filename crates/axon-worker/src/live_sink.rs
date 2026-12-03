@@ -337,7 +337,9 @@ pub struct LiveSink {
     pending_update_states: Vec<serde_json::Value>,
     /// poll 拉到、**尚未应用**的回报（两段式落盘后再应用，见 `poll_staged`）
     pending_applies: Vec<VenueUpdate>,
-    /// 单笔订单最小名义价值（USDT，0 = 不预检）
+    /// 待 bar 末执行的回调目标仓（instrument, ratio）；同品种后者覆盖前者。
+    pending_callback_targets: HashMap<Instrument, f64>,
+    /// 单笔订单最小名义价值（USDT，0 = 关闭）
     ///
     /// 交易所（如 Binance 永续 NOTIONAL 过滤器）会拒绝名义价值低于下限的订单，
     /// 预检避免每根 bar 都打一遍必败请求把 tick 循环刷成 ERROR
@@ -369,6 +371,7 @@ impl LiveSink {
             instrument_mode: axon_kernel::InstrumentMode::Spot,
             pending_update_states: Vec::new(),
             pending_applies: Vec::new(),
+            pending_callback_targets: HashMap::new(),
             min_notional: 0.0,
         }
     }
@@ -926,10 +929,10 @@ impl ExecutionSink for LiveSink {
                     instrument, bar, ..
                 } => (Some(instrument), bar.close.as_f64()),
                 MarketDataPayload::Tick(tick) => (md.instrument.as_ref(), tick.price.as_f64()),
-                MarketDataPayload::OrderBookSnapshot(book) => (
-                    md.instrument.as_ref(),
-                    book.mid_price().map(|p| p.as_f64()).unwrap_or(0.0),
-                ),
+                // 不能用 depth 事件的档位算 mid：交易所 depthUpdate 是增量，
+                // 可能只含变动档，并不代表完整盘口。完整簿 mid 由 BookSampler
+                // 注入 ctx.books；参考价只用 bar 收盘价与逐笔成交价。
+                MarketDataPayload::OrderBookSnapshot(_) => (None, 0.0),
                 _ => (None, 0.0),
             };
             if let (Some(instrument), price) = (instrument, price)
@@ -997,10 +1000,38 @@ impl ExecutionSink for LiveSink {
         Ok(out)
     }
 
-    fn finish_bar(&mut self, _core: &mut KernelCore) -> Result<Vec<Event>, KernelError> {
-        // 目标调仓在 `submit` 里已经按差额落单；这里不能再走
-        // `apply_effective_targets`，否则内核撮合引擎会再合成一次成交。
+    fn finish_bar(&mut self, core: &mut KernelCore) -> Result<Vec<Event>, KernelError> {
+        // 回调里的 SetTarget 只登记到这里，bar 末统一按差额下单；bar 决策
+        // 自身的 SetTarget 仍在 submit 时立即执行（既有 live 语义）。
+        let targets = std::mem::take(&mut self.pending_callback_targets);
+        for (instrument, ratio) in targets {
+            self.submit_target(&instrument, ratio, core)?;
+        }
+        // 不能调用 `apply_effective_targets`：否则内核撮合引擎会再合成一次成交。
         Ok(Vec::new())
+    }
+
+    fn submit_from_callback(
+        &mut self,
+        intent: OrderIntent,
+        core: &mut KernelCore,
+        ctx: &HostCtx,
+    ) -> Result<Vec<Event>, KernelError> {
+        if let OrderIntent::SetTarget {
+            instrument,
+            target_ratio,
+        } = &intent
+        {
+            // 与 submit 相同的品种登记与风控；通过后只暂存，不下单。
+            self.tracked_instruments.insert(instrument.clone());
+            self.risk
+                .check(&intent, ctx)
+                .map_err(|reason| KernelError::Sink(format!("risk rejected: {reason}")))?;
+            self.pending_callback_targets
+                .insert(instrument.clone(), *target_ratio);
+            return Ok(Vec::new());
+        }
+        self.submit(intent, core, ctx)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
