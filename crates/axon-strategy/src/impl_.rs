@@ -275,7 +275,7 @@ impl Strategy for SwarmRouteStrategyImpl {
 // ──────────────────────────────────────────────────────────────────────
 
 /// Python 策略适配器：把 Python 对象的 `decide(bar_dict)` / `on_bar(bar_dict)` 方法
-/// 桥接到 Rust `Strategy` trait，让 QuantCell 自定义 Python 策略能跑在 Rust BacktestRunner 上。
+/// 桥接到 Rust `Strategy` trait，让宿主应用的自定义 Python 策略能跑在 Rust BacktestRunner 上。
 ///
 /// Python 侧契约：
 /// - 方法名：`decide` 或 `on_bar`（优先 decide）
@@ -322,7 +322,7 @@ impl PythonStrategyImpl {
 
 /// 按异常类名判断 Python 异常（含 MRO，覆盖子类化场景）
 ///
-/// ReplayProvider 定义在宿主应用（QuantCell backend 的 strategy/llm_replay.py），
+/// ReplayProvider 定义在宿主应用，
 /// 本 crate 无法 import 其类对象做 isinstance，只能按类名匹配；
 /// `__mro__` / `__name__` 是 CPython 类型恒有属性，不依赖 pyo3 的 mro() API。
 #[cfg(feature = "python")]

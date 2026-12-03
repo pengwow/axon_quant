@@ -1,15 +1,16 @@
 //! Live 执行出口：策略意图 → 同步网关 → 交易所回报
 //!
-//! `axon-kernel` 中 `ExecutionSink` 的方法是**同步**的，而 `axon_exchange::ExchangeAdapter` 是
+//! `axon-kernel` 中 `ExecutionSink` 的方法是**同步**的，而
+//! `axon_exchange` 的能力会话（`ExchangeSession` 域接口）是
 //! async 的。内核不允许反过来依赖 exchange / tokio，所以这里只定义一个**最小
-//! 同步网关** [`LiveOrderGateway`]：真实交易所接线（把 async adapter 桥成同步
-//! gateway、WS 回报转 [`VenueUpdate`]）留到有 testnet 时再做。
+//! 同步网关** [`LiveOrderGateway`]：真实交易所接线（把 async 会话桥成同步
+//! gateway、WS 回报转 [`VenueUpdate`]）由 [`crate::exchange_gateway`] 承担。
 //!
 //! # 当前只到 gateway 抽象 + mock 验证
 //!
 //! 本模块**没有**接真实交易所：
 //!
-//! - 没有 `ExchangeAdapter → LiveOrderGateway` 的桥接实现（async → sync 需要
+//! - 没有 `ExchangeSession → LiveOrderGateway` 的桥接实现（async → sync 需要
 //!   独立线程或 `block_on`，与内核主回路的时序还没定）；
 //! - 没有 WS `OrderUpdate` → [`VenueUpdate`] 的转换（`KernelPump` 目前把
 //!   `OrderUpdate` 原样转成系统事件）；
@@ -239,6 +240,29 @@ pub trait LiveOrderGateway: Send {
     fn cancel(&mut self, id: &OmsOrderId) -> Result<(), String>;
     /// 非阻塞拉取交易所回报（内部可缓存；无回报时返回空）
     fn poll_updates(&mut self) -> Result<Vec<VenueUpdate>, String>;
+    /// 统一事件口（`ExchangeEvent::Order`）的订单回报并入回报流（无需轮询直通）
+    ///
+    /// 默认 `None`：重演 / mock 网关没有「累计→增量」转换状态，不该假装回报
+    /// 可信。真实网关（`ExchangeGateway`）覆写后与 `poll_updates` 共用同一份
+    /// `last_filled` 状态，形状与簿记路径完全一致。
+    fn ingest_order_update(&mut self, _update: axon_exchange::OrderUpdate) -> Option<VenueUpdate> {
+        None
+    }
+    /// 下单 ACK 超时兜底：对提交后超过时限仍未收到任何状态回报的订单，按 client
+    /// order id 强拉一次交易所状态并并入回报流
+    ///
+    /// 默认空实现：重演 / mock 网关没有「下单 → 等回报」的时序，无需兜底。真实
+    /// 网关（`ExchangeGateway`）覆写后只做状态收敛、绝不重新下单；sink 在每拍
+    /// 排空通道回报**之后**调用（先到的正常回报会完成待确认记录，避免多余请求）。
+    fn poll_ack_timeouts(&mut self) -> Vec<VenueUpdate> {
+        Vec::new()
+    }
+    /// 悬单的 client order id：ACK 超时且交易所查无此单（-2013）的订单
+    ///
+    /// 默认空实现（无兜底的网关不会产生悬单）；对账拿它按「孤儿本地单」告警。
+    fn dangling_orders(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// 关闭与交易所的连接（默认空实现；真实网关在此断开 WS / REST）
     fn disconnect(&mut self) -> Result<(), String> {
         Ok(())
@@ -410,6 +434,39 @@ impl LiveSink {
         &self.oms
     }
 
+    /// 悬单的 client order id（转自网关；ACK 超时且交易所查无此单的订单）
+    ///
+    /// 对账用：会话重建对账把这些订单并入「孤儿本地单」告警（见 `live_driver`）。
+    pub fn dangling_orders(&self) -> Vec<String> {
+        self.gateway.dangling_orders()
+    }
+
+    /// 直通簿记一条统一事件口的订单回报（`ExchangeEvent::Order` 路径）
+    ///
+    /// 「终态合并处」的直接消费入口：不经网关 `poll_updates` 轮询，收到即经
+    /// 「累计→增量」转换后入两段式暂存（journal 状态行 + 应用队列）。实际落盘
+    /// 与应用仍由主回路的 `take_update_states` → journal → `apply_staged` 完成，
+    /// 「已应用必然已落盘」的契约不因直通路径被破坏。网关无力转换（无累计状态
+    /// 的重演 / mock 实现）时静默丢弃。
+    pub fn ingest_order_update(&mut self, update: axon_exchange::OrderUpdate) {
+        if let Some(venue_update) = self.gateway.ingest_order_update(update) {
+            self.pending_update_states
+                .push(venue_update.to_journal_state());
+            self.pending_applies.push(venue_update);
+        }
+    }
+
+    /// 排空网关挂起的回报（会话重建对账前调用）
+    ///
+    /// 重连间隙的回报序列与事件流的时间交错不可信：丢弃挂起的增量回报，防止
+    /// 旧累计基准在重建后继续驱动增量记账。缺口不补——会话重建对账
+    /// （live_driver）把这些缺口并入差异清单**只比对不修改**，纠偏动作由
+    /// 操作员决策（见 reconcile.rs 模块文档）。行情类消息仍按 `poll_updates`
+    /// 语义转 fan-out（丢回报不丢行情）。
+    pub fn drain_gateway_updates(&mut self) {
+        let _ = self.gateway.poll_updates();
+    }
+
     /// 退出前收尾：撤销所有未完成订单，然后关闭交易所连接
     ///
     /// 只撤非终态订单：`OrderManager::add_fill` 把订单改成 `Filled` 后仍留在活动集合里，
@@ -551,6 +608,12 @@ impl LiveSink {
             .with_idempotency_key(idempotency_key);
         // 覆盖随机 id 为内核序号派生的确定性 id：journal 里的回报按 OMS 订单号
         // 匹配簿记，重演必须派生出与首跑相同的订单号才能对上回报序列。
+        //
+        // 实例命名空间约束（0.28.0 审查 #7）：deterministic 只吃本实例序号，
+        // 多个 LiveSink 同时驱动同一交易所账户会互撞 clientOrderId（固定 UUID）。
+        // 重演（ReplayGateway）会再次执行本函数派生恢复簿记，因此改动生成口径
+        // 必须先解决「nonce 持久化进 journal、重演构造恢复同一 nonce」——用进程
+        // 随机数会把恢复对账打断。当前单实例语义成立，禁改。
         order.id = OmsOrderId::deterministic(kernel_id);
         let ack = self.place_with_retry(&order)?;
         order
@@ -582,10 +645,16 @@ impl LiveSink {
         Ok(Vec::new())
     }
 
-    /// 带重试的下单：失败后复用同一个 `OmsOrder`（同一幂等键）再试一次
+    /// 带重试的下单：失败后复用同一个 `OmsOrder`（同一幂等键）再试一次。
+    /// 重试间退避 100ms：立即连打对瞬时限流 / 网络抖动几乎必然再败。
+    /// ponytail: 未解析交易所 RateLimited 响应的 wait_ms 做精确退避（当前
+    /// 错误面无该信息），升级路径是错误面透出建议等待时长后按其退避。
     fn place_with_retry(&mut self, order: &OmsOrder) -> Result<GatewayAck, KernelError> {
         let mut last_error = String::new();
         for attempt in 1..=PLACE_ATTEMPTS {
+            if attempt > 1 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             match self.gateway.place(order) {
                 Ok(ack) => return Ok(ack),
                 Err(err) => {
@@ -640,8 +709,13 @@ impl LiveSink {
     /// 扩容语义（`add_fill_replay`）；实时 poll 传 false，走严格钳制。
     fn apply_update(&mut self, update: VenueUpdate, replay: bool, out: &mut Vec<Event>) {
         let Some(order) = self.orders.get(&update.order_id) else {
+            // 无法纳入簿记的回报保留完整线索（状态 / 成交量）：多半源于下单
+            // 失败但交易所实际受理（response-loss）。影子账本会随后被纠错逻辑
+            // 拉回，但这里必须留下人工可查的痕迹，不能无声吞掉
             tracing::warn!(
                 order_id = %update.order_id,
+                status = ?update.status,
+                fill_quantity = %update.fill_quantity,
                 "live sink: 回报对应订单不在簿记中，丢弃"
             );
             return;
@@ -832,10 +906,13 @@ impl ExecutionSink for LiveSink {
     /// 被丢弃的回报（未知订单 / 非法迁移 / 去重）也照攒状态——它们是外部输入，
     /// 重演时交给 apply_update 重现同样的丢弃判定，journal 不替 sink 做决定。
     fn poll_staged(&mut self) -> Result<Vec<Event>, KernelError> {
-        let updates = self
+        let mut updates = self
             .gateway
             .poll_updates()
             .map_err(|e| KernelError::Sink(format!("gateway poll: {e}")))?;
+        // ACK 超时兜底排在通道排空之后：本拍刚到的正常回报已完成待确认记录，
+        // 只对仍待确认且已过截止的订单强拉；结果与通道回报同走两段式落盘。
+        updates.extend(self.gateway.poll_ack_timeouts());
         for update in updates {
             self.pending_update_states.push(update.to_journal_state());
             self.pending_applies.push(update);
@@ -1330,5 +1407,87 @@ mod tests {
         assert_eq!(to_decimal(0.1).unwrap().to_string(), "0.1");
         assert_eq!(to_decimal(50_000.5).unwrap().to_string(), "50000.5");
         assert!(to_decimal(f64::NAN).is_err(), "NaN 必须报错");
+    }
+
+    /// 8) ACK 超时兜底经 sink 接线：`poll_staged` 排空通道后对超时订单强拉一次，
+    ///    拉到的状态先落 journal 状态行再驱动 OMS——策略侧看到的订单状态 / 持仓
+    ///    以交易所为准收敛，且绝不重新下单
+    #[test]
+    fn test_ack_timeout_fetched_update_converges_oms() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        use crate::exchange_gateway::ExchangeGateway;
+        use crate::test_support::{FetchOrderReply, mock_session};
+        use axon_exchange::types::{
+            ExchangeId, OrderId as ExchangeOrderId, OrderStatus as ExchangeOrderStatus,
+            OrderUpdate as ExchangeOrderUpdate,
+        };
+
+        let (session, handle) = mock_session(ExchangeId::Binance);
+        // 可控时钟：下单时刻 1_000_000ms，推进到 +6s 越过 5s 截止时刻
+        let now = Arc::new(AtomicI64::new(1_000_000));
+        let clock_now = Arc::clone(&now);
+        let gateway = ExchangeGateway::shared(session)
+            .unwrap()
+            .with_clock(Arc::new(move || clock_now.load(Ordering::SeqCst)));
+        let mut sink = LiveSink::new(Box::new(gateway), Decimal::from(1_000_000u32));
+        let mut core = core(10_000.0);
+
+        sink.submit(
+            OrderIntent::Submit(spec(CoreSide::Buy, 5.0)),
+            &mut core,
+            &HostCtx::default(),
+        )
+        .expect("下单应成功");
+        let oms_id = *sink.orders.keys().next().expect("应有订单");
+        assert_eq!(
+            sink.oms().get_order_status(oms_id),
+            Some(OmsOrderStatus::Acknowledged),
+            "下单后本地停在「已确认」等待回报"
+        );
+
+        // REST 查到的终态行：已成交 5 张，不带均价 / 成交号（与 Binance GET /order 同形）
+        handle.state().fetch_order_reply = FetchOrderReply::Found(ExchangeOrderUpdate {
+            order_id: "venue-1".into(),
+            client_order_id: ExchangeOrderId(oms_id.0),
+            status: ExchangeOrderStatus::Filled {
+                filled_qty: Decimal::from(5),
+                avg_price: Decimal::ZERO,
+            },
+            filled_qty: Decimal::from(5),
+            avg_price: None,
+            fee: Decimal::ZERO,
+            trade_id: None,
+            timestamp_ms: 1_006_000,
+        });
+        now.store(1_006_000, Ordering::SeqCst);
+
+        // 两段式：先拉取入队（供 journal 落状态行），再应用
+        sink.poll_staged().expect("拉取不应失败");
+        assert_eq!(
+            sink.take_update_states().len(),
+            1,
+            "兜底拉到的回报必须先进 journal 状态行（已应用必然已落盘）"
+        );
+        let events = sink.apply_staged().expect("应用不应失败");
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(events[0], Event::Fill(_)),
+            "终态成交应回流 Fill 事件"
+        );
+
+        assert_eq!(sink.position(&btc()), 5.0, "影子持仓应收敛到交易所成交量");
+        match sink.oms().get_order_status(oms_id) {
+            Some(OmsOrderStatus::Filled { filled_qty, .. }) => {
+                assert_eq!(filled_qty, Decimal::from(5));
+            }
+            other => panic!("订单应收敛到 Filled，实际 {other:?}"),
+        }
+        assert_eq!(handle.state().fetch_order_calls.len(), 1);
+        assert_eq!(
+            handle.state().sent_orders.len(),
+            1,
+            "兜底只做状态收敛，不得重新下单"
+        );
     }
 }

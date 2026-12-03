@@ -6,6 +6,42 @@ All notable changes to AXON will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.28.0] - 2026-12-03
+
+### Added
+
+- **交易所能力域契约（`axon-exchange::ability`）**：分域能力 trait（行情流 / 执行 / 账户查询 / 衍生品）+ `ExchangeSession` 会话抽象 + `SessionProvider` 注册表；`BinanceSession` / `OkxSession` 实现四域能力，Python 侧新增 `BinanceSession` / `OkxSession` / `CapabilitySet` / `create_session` 导出（`BinanceAdapter` / `OkxAdapter` 旧名保留为 Session 类别名）
+- **`axon-book` 订单簿增量维护器**：新增 workspace crate；按 `U/u/pu` 序列校验 depth 增量（现货走 `U` 链、合约以 `pu` 链为唯一权威），断链判 `Stale` 并触发快照重建；Binance depth 增量装配接入，断链 / 清空发 `DepthDepleted`
+- **Binance 签名 REST 扩展**：新增挂单 / 历史订单 / 精确查单、原生撤单、批量撤单、全撤、资金流水、合约余额（走 `/fapi/v2/balance`）与现货余额查询；`-1021` 时间戳越界在签名通道内校准并单次重试
+- **订单类型与改单**：新增 `STOP_MARKET` / `TRAILING`；合约改单改为 Binance 原位修改语义（`PUT /fapi/v1/order`，保持同 `clientOrderId`，不生成新 cid）
+- **用户数据流全事件分类**：订单 / 账户 / 保证金预警 / `listenKey` 过期分别映射；重连完成发 `SessionRebuilt`，订阅方据此做全量快照对账
+- **标记价推流与衍生品视图**：`ExchangeEvent` 新增 `MarkPrice`（`FundingRate` 为同源预留变体），按受管品种订阅 `<symbol>@markPrice@1s`；OI 5min 轮询池；`deri_view()` 暴露 OI / 资金费最近值
+- **`AccountView` 三源合一**：`/fapi/v2/account` + 全量 `positionRisk` 聚合出逐品种保证金视图（名义价值 / 初始保证金 / 保证金率，未披露字段为 `None`）；Python 新增 `get_account_view()`
+- **WS 死流看门狗**：行情 / 用户 / 盘口三条连接统一每 30s 协议 Ping，90s 无入站帧判死流并走既有重连路径，自愈窗口从无限收敛到 ≤90s
+- **testnet E2E 直驱 18~28 步**：签名链路开仓到流水、用户事件流、改单 / 批量撤 / 查单、盘口一致性、账户总览一致性、标记价 / OI / 资金费
+- **文档**：kernel-internals 中文 / 英文全文（九步编排、宿主契约、取舍与分层语义），交易所接入 SOP（12 节，含 §11 踩坑清单）
+
+### Changed
+
+- **BREAKING**：移除 `ExchangeAdapter` trait 与 `adapters/binance.rs` 旧壳（约 3.5k 行），方法体归位 `session/binance` 四域；OKX 方法改为固有实现
+- **BREAKING**：`Ticker` / `Kline` / `Trade` / `OrderUpdate` / `DepthSnapshot` 时间字段由 `DateTime<Utc>` 改为 `timestamp_ms: i64`（统一 `now_ms()` 入口）；`Order.exchange` 字段删除
+- **BREAKING**：`ExchangeConfig` 删除 `position_endpoint` / `fapi_base_url` / `spot_base_url` 三个品牌字段，端点路由下沉 `BinanceEndpoints::from_config`；Python `ExchangeConfig` 构造同步删除三参数（旧签名传参直接 `TypeError`）
+- `ExchangeGateway` / `LiveDriver` 切换到 `ExchangeSession` 装配；下单 ACK 5s 超时经 `fetch_order` 收敛状态、不自动重试，提交失败也登记 pending ack
+- OKX session 以细粒度锁替换大临界区，减少跨 `await` 持锁
+- 源代码 / 文档 / CHANGELOG 历史叙述中的 QuantCell 项目引用改为通用表述（仅文本，逻辑零改动）
+
+### Fixed
+
+- Binance session 四处缺陷：用户流 `tail6` 非 ASCII 边界切片 panic、快照失败残留半成品死簿、`cancel` 映射漏 `client_order_id` / `price`、connect 失败遗留行情监督孤儿任务
+- 网关「命运未知」闭环：网络错误不再消耗强拉机会，迟到回报可经 `fetch_order` 收敛，避免订单状态永不收敛 / 悬单
+- 对账链路：合约余额改走 `/fapi/v2/balance`（旧路径 404）、撤单缺 `orderId` / `origClientOrderId` 时本地拒绝、现货 URL 推断、OKX 初始保证金取 `imr`
+- `axon-llm` `place_order` 的 `client_order_id` / `quantity` / `price` 解析失败由静默 Backend 错误改为 `InvalidArguments`
+- Python 包补齐会话符号导出，新增 5 项离线冒烟契约测试（顶层导出可达、`CapabilitySet` 默认全 False、离线构造 / 未知 provider / 未连接快速失败）
+
+### Removed
+
+- 设计过程文档（`docs/superpowers`、`docs/plans`）移出版本控制，改为本地 exclude 留存
+
 ## [0.27.0] - 2026-12-01
 
 ### Added
@@ -51,14 +87,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`axon-registry` 晋升回退**：新增 `unpromote`（production 还原回 staging）；Python 绑定补 `get_latest`，透传最新记录查询
 - **RL 内核回测 / 评估设施下沉**
   - `run_kernel_backtest`：`worker.Kernel` 构造 + `add_rl_strategy`，15 字段响应契约逐字段对齐原实现；fee_rate / stats / spec 全透传，不内置应用默认数字
-  - 通用评估 `evaluate(predict_fn, env, transaction_cost)`：用异构模型协议替代 SB3 `model.predict`，年化 / `max_drawdown`（负号）/ `profit_factor`（收益率分母）口径与 QuantCell 原实现逐行对齐
+  - 通用评估 `evaluate(predict_fn, env, transaction_cost)`：用异构模型协议替代 SB3 `model.predict`，年化 / `max_drawdown`（负号）/ `profit_factor`（收益率分母）口径与最初 Python 原型逐行对齐
   - `rl` 子模块由 native-only 注册改为 `.py` 包装（同 llm/trading 模式），`from axon_quant.rl import TradingEnv` 既有路径不变
   - 内核回测响应扩至 19 字段：新增 `bar_nav_curve` / `bar_balance_curve` / `trades` / `fills_detail` 透传，保持原始 `(ns, float)` 对与 dict 列表形状，展示口径由调用方组装
 - **resume 对账留痕**：成功路径落盘 `*.reconcile_last_ok.json`（按 journal 文件名派生，多 worker 同目录互不覆盖）；落盘失败不阻断放行，文件缺失即读取侧可观测信号
 
 ### Changed
 
-- **BREAKING**：`OrderSide` / `ActionType` 命名语义统一 —— `axon-oms` 统一 re-export 与 `From` 互转，llm / swarm / rl 侧 `Side` 收敛；`ActionType` 拆名对齐 Python 侧 `Action` 契约（QuantCell 后端已同步适配）
+- **BREAKING**：`OrderSide` / `ActionType` 命名语义统一 —— `axon-oms` 统一 re-export 与 `From` 互转，llm / swarm / rl 侧 `Side` 收敛；`ActionType` 拆名对齐 Python 侧 `Action` 契约（Python 侧已同步适配）
 - `Fill.symbol` 更名 `instrument_id`（serde `alias = "symbol"` 保持旧 snapshot / journal 可读，新 JSON 只写 `instrument_id`；Python 侧参数名仍为 `symbol`）
 - `BacktestEnv` 的 `info["nav"]` 改为 `info["equity"]`（绝对资金值语义归账户域；`evaluate` 读取顺序为 `portfolio_value` → `equity` 双回退）
 - 引擎受限缩量统计 `margin_shortfall_count` 更名 `shortfall_count`
@@ -212,7 +248,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`BacktestRunner` 结果与 `BacktestLoop` 不一致**：逐 bar 顺序（`begin_bar` 提前到策略决策之前 + 决策后补显式 `rebalance_to_target`，复刻「有成交则次 bar、无成交则同 bar」的条件语义）与 seed 流动性常量（`half_spread` / `size_per_level` / `auto_rebalance`）对齐 QuantCell `BacktestLoop` 后，同一策略 + 数据下两条路径结果 **bit-identical**。
+- **`BacktestRunner` 结果与 `BacktestLoop` 不一致**：逐 bar 顺序（`begin_bar` 提前到策略决策之前 + 决策后补显式 `rebalance_to_target`，复刻「有成交则次 bar、无成交则同 bar」的条件语义）与 seed 流动性常量（`half_spread` / `size_per_level` / `auto_rebalance`）对齐 Python 参考实现 `BacktestLoop` 后，同一策略 + 数据下两条路径结果 **bit-identical**。
 - **`BacktestResult.final_positions` 的 contract_size 类型不符**：曾把 `contract_size` 序列化成字符串（`"1"`），与 Python 端 `RunResult.positions` 的浮点元组（`1.0`）不一致，导致期货持仓 key 不匹配。改为直接持有 `Instrument`，Python 绑定复用 `instrument_to_tuple` 生成与 `RunResult` 完全一致的元组。
 
 ## [0.17.2] - 2026-10-17
@@ -232,7 +268,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`TradeRecord` 新增 `entry_price` / `entry_time_ns`（round-trip 开仓信息下沉到引擎）**：由 `apply_fill` 6 状态机在平仓/反手分支写入（取 `PositionState.avg_cost` / `entry_time_ns`）。QuantCell 不再自行 FIFO 配对 `fills_detail`，直接消费 `result.trades` 映射为前端契约，保证 Σ `trade.pnl` 与引擎 `total_pnl` 口径一致，杜绝多空配对分歧。Python 绑定 `trades` getter 同步暴露这两个字段。
+- **`TradeRecord` 新增 `entry_price` / `entry_time_ns`（round-trip 开仓信息下沉到引擎）**：由 `apply_fill` 6 状态机在平仓/反手分支写入（取 `PositionState.avg_cost` / `entry_time_ns`）。应用层不再自行 FIFO 配对 `fills_detail`，直接消费 `result.trades` 映射为前端契约，保证 Σ `trade.pnl` 与引擎 `total_pnl` 口径一致，杜绝多空配对分歧。Python 绑定 `trades` getter 同步暴露这两个字段。
 
 ### Build
 
@@ -249,7 +285,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **实盘因子注入基础设施**（为 QuantCell 因子策略实盘化铺路）
+- **实盘因子注入基础设施**（为因子策略实盘化铺路）
   - `ExchangeAdapter::fetch_ohlcv(symbol, interval, limit)`：Binance + Okx 适配器新增历史 K 线 REST 请求，返回 `Vec<Bar>`。启动时填充 `KlineBuffer`，避免实盘从零攒历史数据。
   - `axon_core::KlineBuffer`：滚动 K 线缓冲，支持 `load_history` + `push_tick` + `bars()`，自动处理跨周期收盘。供实盘因子计算读取历史 OHLCV。
   - `StreamingStrategy::on_bar(instrument, bar, features)`：带特征注入的策略回调，`features: HashMap<String, f64>` 由外部 FactorInjector 计算后注入。默认实现退化到 `on_tick`，向后兼容。
@@ -1166,7 +1202,7 @@ def objective(params, report):
     `set_target_position` 设过的 leg,按 `|target - current| > threshold` 发市价单
   - `begin_bar(price, instrument)` 改用 `Instrument` 触发该 leg 的种子流动性
   - `run()` 在 finished 后**允许**继续 dispatch 新 push 的事件(finished + 队列非空
-    时自动 reset finished,支持 quantcell 跨 bar 调度 push funding)
+    时自动 reset finished,支持应用层跨 bar 调度 push funding)
 - **`BacktestEngine::compute_nav(mark_cache, fallback_mark)`**(Phase B):用
   `Σ(quantity[instrument] × mark[instrument])` 算 mark-to-market NAV,`final_nav` 与
   `total_pnl` 现已反映未实现 PnL
@@ -1403,13 +1439,13 @@ def objective(params, report):
 - **测试期望公式修正** (`crates/axon-backtest/tests/run_result_fields.rs::total_pnl_account_view_with_unclosed_long`):`expected_final_nav` 之前多算了一次 `+ 100.0 * 0.1`(mark-to-market),实际账户视角下 cash 减 10 + 持仓 mark +10 抵消,`final_nav = initial_cash - fee` 即可。修正后 `cargo test -p axon-backtest --test run_result_fields` 10/10 通过。
 
 ### Fixed
-- **`L1MatchingEngine::clear_book` 内存泄漏修复**(影响 `ImpactedMatchingEngine` 透传路径):原实现 `self.order_index.clear()` 不释放 `HashMap` 底层 raw table(`HashMap::clear()` std 明确语义 "Keeps the allocated memory for reuse"),叠加 `seed_liquidity` 单调递增 `next_id` 触发 raw table 按需扩容,跨多轮 `seed_liquidity + clear_book` 循环后 raw table 容量只增不减;PyO3 端 `Arc<Mutex<Py<PyAny>>>` 持 Python 对象 + 多回测引擎实例创建/丢弃场景累积到 GB 级。**修复**:把 `order_index.clear()` 替换为 `self.order_index = HashMap::new()`(等价 `mem::replace`),旧实例 drop 时 raw table 真正 deallocate。**`BTreeMap::clear()` 保持原状**,其内部实现 `self.root = None; self.length = 0` 递归释放整棵 B 树节点,真正释放内存。新增 3 个内存稳定性测试(`test_clear_book_resets_all_state` / `test_clear_book_stable_over_1000_rounds` / `test_clear_book_does_not_ghost_retain_old_ids`),`cargo test -p axon-backtest --lib` 179 passed(176 原有 + 3 新增),零回归。**下游影响**:quantcell `backend/backtest/backtest_loop.py` 可安全切回 `ImpactedMatchingEngine + seed_liquidity` 路径(原本因内存泄漏用 `L1MatchingEngine` 兜底,导致 buy 单无对手盘 → `fills=0`)。
+- **`L1MatchingEngine::clear_book` 内存泄漏修复**(影响 `ImpactedMatchingEngine` 透传路径):原实现 `self.order_index.clear()` 不释放 `HashMap` 底层 raw table(`HashMap::clear()` std 明确语义 "Keeps the allocated memory for reuse"),叠加 `seed_liquidity` 单调递增 `next_id` 触发 raw table 按需扩容,跨多轮 `seed_liquidity + clear_book` 循环后 raw table 容量只增不减;PyO3 端 `Arc<Mutex<Py<PyAny>>>` 持 Python 对象 + 多回测引擎实例创建/丢弃场景累积到 GB 级。**修复**:把 `order_index.clear()` 替换为 `self.order_index = HashMap::new()`(等价 `mem::replace`),旧实例 drop 时 raw table 真正 deallocate。**`BTreeMap::clear()` 保持原状**,其内部实现 `self.root = None; self.length = 0` 递归释放整棵 B 树节点,真正释放内存。新增 3 个内存稳定性测试(`test_clear_book_resets_all_state` / `test_clear_book_stable_over_1000_rounds` / `test_clear_book_does_not_ghost_retain_old_ids`),`cargo test -p axon-backtest --lib` 179 passed(176 原有 + 3 新增),零回归。**下游影响**:上游 Python backend 的回测循环可安全切回 `ImpactedMatchingEngine + seed_liquidity` 路径(原本因内存泄漏用 `L1MatchingEngine` 兜底,导致 buy 单无对手盘 → `fills=0`)。
 
 ### Planned
-- _（暂无;阶段 A + 阶段 B 全部完成,下游 quantcell 切路径任务见 quantcell 仓库 `docs/superpowers/plans/2026-06-30-axon-pymatching-engine-adaptation.md`）_
+- _（暂无;阶段 A + 阶段 B 全部完成,下游应用切换路径任务另行跟进）_
 
 ### Added
-- **PyMatchingEngine trait + RunResult 扩展（Stage 3）— 阶段 B 完成**:`RunResult` 扩展 + `PositionState` 6 状态机,quantcell 应用层可切回 `BacktestEngine.push_event + run()` 路径,手算 ~420 行全部下沉到 Rust 框架层。**改动范围**:
+- **PyMatchingEngine trait + RunResult 扩展（Stage 3）— 阶段 B 完成**:`RunResult` 扩展 + `PositionState` 6 状态机,应用层可切回 `BacktestEngine.push_event + run()` 路径,手算 ~420 行全部下沉到 Rust 框架层。**改动范围**:
   - **`RunResult` 新增 8 字段**(`crates/axon-backtest/src/engine.rs`):`trades: Vec<TradeRecord>`(开/平仓配对)、`total_fees: f64`(按 fill 累计)、`equity_curve: Vec<(Timestamp, f64)>`(每笔 fill 后采样)、`nav_peak: f64`(NAV 历史峰值)、`max_drawdown_pct: f64`(限制 [0, 1])、`win_rate: f64`(来自 TradingMetrics)、`sharpe_ratio: f64`(log return 年化,默认 15m bar 因子 `sqrt(35040)`)、`positions: HashMap<String, f64>`(终态快照)。
   - **`PositionState` 内部 struct**(`crates/axon-backtest/src/engine.rs`):单 symbol 持仓状态(quantity / avg_cost / entry_price / entry_time_ns / side / realized_pnl / entry_fee)。
   - **`BacktestState` 内部 struct**(`crates/axon-backtest/src/engine.rs`):整合 per-symbol PositionState + TradingMetrics + cash + fee_accumulator + nav_peak + equity_curve + trades 的回测运行时状态,封装在 `BacktestEngine` 内部。

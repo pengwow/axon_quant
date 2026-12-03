@@ -240,13 +240,13 @@ strategy`
 - **SdmStrategyImpl（快路径）**：`DecisionBackend` → `SdmCascadeDecisionLayer` →（可选）`HarnessBridge.adjudicate` 串联。默认不传 harness（回测场景通常不需要治理层）；实盘接入 CircuitBreaker / PositionGuard 后，`adjudicate` 返回 `Rejected` / `NeedRevision` / `CircuitBreak` 时 Strategy 直接返回 `StrategyError::HarnessRejected`，不向下游传播 Action。
 - **RuleStrategyImpl（规则兜底）**：双均线（`state.features.sma5_vs_sma20`）+ 近一根收益（`state.features.ret_1`）同向才开仓，矛盾则 Hold。用途：DecisionBackend 未接通时的保底，或 SwarmRouteStrategyImpl 的慢路径兜底。
 - **SwarmRouteStrategyImpl（快慢路由）**：每根 bar 必跑 `fast` Strategy（通常是 SDM 快路径，70ms 级），`confidence >= upgrade_threshold` 直接返回；低于阈值时升级到 `slow` Strategy（通常是 LLM 慢路径或规则兜底）。SDM 的 `sub_signals` 由慢路径自行决定是否复用，两策略保持解耦。
-- **PythonStrategyImpl（#[cfg(feature = "python")]）**：桥接 Python 对象的 `decide(bar_dict)` 或 `on_bar(bar_dict)` 方法，把 Rust `Bar` 转成 Python dict（含 `timestamp / open / high / low / close / volume / symbol / state`），返回解析为 `action_type / confidence / target_position`。让 QuantCell 自定义 Python 策略能跑在 Rust `BacktestRunner` / `PyKernel` 上。
+- **PythonStrategyImpl（#[cfg(feature = "python")]）**：桥接 Python 对象的 `decide(bar_dict)` 或 `on_bar(bar_dict)` 方法，把 Rust `Bar` 转成 Python dict（含 `timestamp / open / high / low / close / volume / symbol / state`），返回解析为 `action_type / confidence / target_position`。让宿主应用的自定义 Python 策略能跑在 Rust `BacktestRunner` / `PyKernel` 上。
 
 ### 适用场景
 - 想让同一个策略在回测 / paper / live 三种驱动链上零改动复用（Strategy trait 不感知运行模式，消费端 `axon-worker` 做装配）
 - 想让 SDM 快路径（70ms 级）每 bar 必跑，低置信时再升级到 LLM 慢路径（`SwarmRouteStrategyImpl`）
 - DecisionBackend 未接通时用 `RuleStrategyImpl` 做 baseline 或 CI 测试兜底
-- 把 QuantCell 侧自定义的 Python 策略塞进 Rust 回测引擎跑（`PythonStrategyImpl`）
+- 把宿主应用自定义的 Python 策略塞进 Rust 回测引擎跑（`PythonStrategyImpl`）
 
 ### 不适用场景
 - 撮合 / 执行（那是 `axon-backtest` / `axon-kernel` 的领域，Strategy 只输出 Action）
@@ -335,7 +335,7 @@ let route = Arc::new(SwarmRouteStrategyImpl::new(
 - **LiveSink + ExchangeGateway**：`LiveSink` 持有 OMS 影子账本（`OrderManager`），订单回报转 `VenueUpdate` 喂给内核；`ExchangeGateway` 用 tokio `block_on` 把 async `ExchangeAdapter` 桥成同步 `LiveOrderGateway`，内核同步调用不感知 async
 - **Shadow Oracle（M3）**：`run_shadow(ShadowInput)` 用同一套 bars/states 同时跑 legacy `BacktestRunner`（旧路径）和内核 `PyKernel`（新路径），`ShadowReport` 把 `equity / positions / fills / nav` 按类别 diff 落盘；CI 阻断 diff（可接受容差内的漂移）
 - **三路对账**：崩溃恢复时 `LiveRecovery` 重放 journal 得本地 OMS 快照 → `LocalSnapshot::from_sink(LiveSink)` → 配合交易所拉回的 `VenueSnapshot`（`fetch_positions` / `fetch_my_trades`）→ `reconcile()` 对持仓、成交 `fill_ids`、现金三方做差集比对；差异超阈值的品种进 `frozen_instruments` 阻止开仓；`resume_guard` 决定能否放行继续跑，**只报告不改账**
-- **Python 绑定**：所有装配链的 Python 面都在 `python.rs` 的 `axon_worker` 模块里；`BacktestRunner` 是 legacy 冻结路径（QuantCell 侧 `engine_config['runner']='legacy'` 触发），`Kernel` 是新路径（默认），`LiveDriver` / `PaperDriver` / `LiveRecovery` 都是内核装配的直接包装
+- **Python 绑定**：所有装配链的 Python 面都在 `python.rs` 的 `axon_worker` 模块里；`BacktestRunner` 是 legacy 冻结路径（应用侧 `engine_config['runner']='legacy'` 触发），`Kernel` 是新路径（默认），`LiveDriver` / `PaperDriver` / `LiveRecovery` 都是内核装配的直接包装
 
 ### 适用场景
 - 想在 Rust 侧写一段脚本：直接用 `KernelPump` + `BarGridBarrier` + `PaperSink` 搭个最小化 paper 引擎
@@ -426,7 +426,7 @@ assert!(resume_guard(&report));  // 差异超阈值则放行失败
 
 ### 关键依赖
 - **依赖**：`axon-core`（类型）、`axon-kernel`（内核主回路 + `BarGridBarrier` + `PaperSink`）、`axon-backtest`（legacy `BacktestRunner` + `BacktestSink`）、`axon-exchange`（WS + 订单回报）、`axon-oms`（影子账本）、`axon-strategy`（`Strategy` → `StrategyHost` 桥接）、`axon-rl`（`add_rl_strategy` 入参类型）、`axon-llm::decision`（决策 feature）、`axon-harness`（编排组件）
-- **被依赖**：`axon-python`（`axon_worker` 子模块聚合）、QuantCell（`runner` 开关触发 legacy / kernel 路径）
+- **被依赖**：`axon-python`（`axon_worker` 子模块聚合）、宿主应用（`runner` 开关触发 legacy / kernel 路径）
 
 ---
 
@@ -2681,6 +2681,7 @@ axon-core ◄── axon-backtest ◄── axon-kernel ◄── axon-worker
   7. `push_funding` + 排空引擎队列
   8. `check_margin` 强平（逐档部分强平→最低档清零）
   9. `sample_bar_nav`（第 3 步已做，不再重复）
+  - 逐条拆解与"订单生命周期由内核托管"的契约解读见 [内核深度解读](kernel-internals.md)。
 - **GridFrame / build_frames / BarGridBarrier**：多品种回测要求每 bar 网格对齐，`build_frames(bars, InstrumentMode, states)` 把按品种分开的 bar 序列逐列对齐成 `Vec<GridFrame>`；`BarGridBarrier` 在 paper / live 模式下边收 tick 边攒同时间戳帧，集齐后才触发一次 `on_bar_closed`
 - **StrategyHost / OrderIntent**：同步 trait，`on_event(&BarClosedEvent, &HostCtx) -> Vec<OrderIntent>`；`HostCtx` 在第 3 步结束后回填 `equity / positions / last_price`，Host 据此决策；返回空 `Vec` 是"维持上次生效目标"，**不是平仓**（平仓必须显式 `OrderIntent::SetTarget { target_ratio: 0.0 }`）
 - **ExecutionSink 三实现**：

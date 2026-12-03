@@ -6,7 +6,7 @@
 //!
 //! # tick 节奏
 //!
-//! 外层（QuantCell 的 Python 线程）按固定周期（建议 1s）调 [`LiveDriver::tick`]。
+//! 外层（宿主应用的 Python 线程）按固定周期（建议 1s）调 [`LiveDriver::tick`]。
 //! 注意回报有「落定落后一拍」的语义：WS 消息在 tick 尾部 `poll_external`
 //! 时才被拉取处理，其产生的回流事件要等下一 tick 的 `step()` 才被内核消化。
 //! 行情断流期间的缺口由泵记录，tick 中段用 REST 网关拉历史 bar 补灌
@@ -40,8 +40,11 @@ use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use tokio::sync::mpsc;
 
 use axon_core::Instrument;
-use axon_exchange::ExchangeAdapter;
-use axon_exchange::types::{Side as ExchangeSide, Symbol as ExchangeSymbol};
+use axon_exchange::ability::session::ExchangeSession;
+use axon_exchange::ability::types::{
+    BalanceUpdate, ExchangeEvent, MarginCallAlert, PositionUpdate,
+};
+use axon_exchange::types::{OpenInterest, Side as ExchangeSide, Symbol as ExchangeSymbol};
 use axon_kernel::{
     InstrumentMode, Journal, Kernel, KernelConfig, KernelError, ManifestPosition, RunManifest,
     StrategyHost, interval_to_nanos,
@@ -64,7 +67,7 @@ const FANOUT_CHANNEL_CAPACITY: usize = 4096;
 const TRADES_PAGE_LIMIT: u32 = 1000;
 /// 单次缺口补灌的最大拉取根数（`fetch_ohlcv` 无 since 参数、只能取最近 N 根）
 const MAX_GAP_FETCH: usize = 1000;
-/// resume 守卫拒绝错误的固定前缀。QuantCell Python 侧
+/// resume 守卫拒绝错误的固定前缀。宿主 Python 侧
 ///（worker/resume_auto_recovery.py）按该前缀识别「可自动归档重启」，
 /// 属跨语言弱契约：改前缀会静默破坏自动恢复。测试锁定。
 const RESUME_GUARD_REJECT_PREFIX: &str = "恢复守卫拒绝继续交易";
@@ -100,8 +103,8 @@ pub struct LiveDriver {
     pump: KernelPump,
     /// instrument → 交易所 symbol 反查表，缺口补灌按 `gap.instrument` 找 fetch 入参
     by_instrument: Vec<(Instrument, ExchangeSymbol)>,
-    /// REST 专用网关（断线缺口补灌）：与 sink 内主网关共享 adapter，但不取
-    /// `market_data_rx` 单消费者通道，也从不 poll
+    /// REST 专用网关（断线缺口补灌）：与 sink 内主网关共享 session，但不取
+    /// `take_market_rx` 单消费者通道，也从不 poll
     rest_gateway: ExchangeGateway,
     /// 统一内核；`tick` / `snapshot` / `shutdown` 要求已启动
     kernel: Option<Kernel>,
@@ -114,6 +117,14 @@ pub struct LiveDriver {
     existing_positions: ExistingPositions,
     /// 单笔订单最小名义价值（USDT，0 = 不预检）；start 时透传给 LiveSink
     min_notional: f64,
+    /// 统一事件接收端（`take_event_rx` 的单消费者）；None = 会话未提供事件口
+    event_rx: Option<mpsc::Receiver<ExchangeEvent>>,
+    /// 统一事件口的滚动状态（账户缓存 / 对账计数 / 最近对账报告）
+    events: SessionEventState,
+    /// 本 run 的对账窗口起点（毫秒）：resume = journal 首条记录时刻，start =
+    /// 起跑时刻。SessionRebuilt 的成交流水对账用它圈 REST 拉取窗口，防长跑
+    /// 账户把窗口外历史成交整体误报 missing_fills（worker_3 117 笔误报教训）
+    reconcile_since_ms: Option<i64>,
 }
 
 impl LiveDriver {
@@ -121,7 +132,7 @@ impl LiveDriver {
     ///
     /// v1 仅支持永续 + 钱包口径，其余配置直接报错（现货请走原 StrategyLoop）。
     pub fn new(
-        adapter: Arc<tokio::sync::Mutex<Box<dyn ExchangeAdapter>>>,
+        session: Arc<tokio::sync::Mutex<Box<dyn ExchangeSession>>>,
         config: KernelConfig,
         accounting: AccountingMode,
         shadow_cash: f64,
@@ -139,8 +150,9 @@ impl LiveDriver {
         if symbols.is_empty() {
             return Err("至少需要一个交易品种".to_string());
         }
-        // 行情订阅按 config.interval 参数化（见 BinanceAdapter::with_kline_interval），
-        // 非法周期串会被 Binance 静默忽略（订阅成功、零推送），构造期拒绝
+        // 行情订阅按 config.interval 参数化（装配期经
+        // BinanceSession::set_kline_interval 归入会话），非法周期串会被
+        // Binance 静默忽略（订阅成功、零推送），构造期拒绝
         if interval_to_nanos(&config.interval).is_none() {
             return Err(format!(
                 "不支持的 interval 周期串（只认小写 s/m/h/d/w 后缀，如 \"1m\"/\"15m\"/\"1h\"）: {}",
@@ -160,10 +172,14 @@ impl LiveDriver {
         let symbols = symbols.into_iter().map(ExchangeSymbol).collect();
 
         // fan-out 接收端交给 pump（按构造口径解析品种），发送端交给网关；
-        // 另备一个 REST 专用网关，只做断线缺口的历史 bar 补拉
+        // 另备一个 REST 专用网关，只做断线缺口的历史 bar 补拉。
+        // 统一事件通道在装配期单次取走，tick 第 3.5 步同步消费（本驱动无
+        // 后台任务）：会话重连在该通道发 SessionRebuilt（对账触发器），
+        // 账户域事件（Balance/Position/MarginCall）上最近值缓存。
         let (fanout_tx, fanout_rx) = mpsc::channel(FANOUT_CHANNEL_CAPACITY);
-        let gateway = ExchangeGateway::shared(adapter.clone())?.with_market_data_fanout(fanout_tx);
-        let rest_gateway = ExchangeGateway::shared_rest_only(adapter)?;
+        let event_rx = session.blocking_lock().take_event_rx();
+        let gateway = ExchangeGateway::shared(session.clone())?.with_market_data_fanout(fanout_tx);
+        let rest_gateway = ExchangeGateway::shared_rest_only(session)?;
         let pump = KernelPump::with_instrument_mode(fanout_rx, config.instrument_mode);
         Ok(Self {
             config,
@@ -179,6 +195,9 @@ impl LiveDriver {
             risk_handle: None,
             existing_positions,
             min_notional: 0.0,
+            event_rx,
+            events: SessionEventState::default(),
+            reconcile_since_ms: None,
         })
     }
 
@@ -219,7 +238,7 @@ impl LiveDriver {
         let mut gateway = gateway;
         let outcome = gateway
             .connect_sync()
-            .and_then(|()| gateway.subscribe(&self.symbols));
+            .and_then(|()| gateway.subscribe(&self.symbols, &self.config.interval));
         // 成败都放回：调用方对失败可整体重试
         self.gateway = Some(gateway);
         outcome
@@ -313,6 +332,9 @@ impl LiveDriver {
                 "journal 建立失败（属启动期硬故障，需重建 LiveDriver 重 connect）: {e}"
             ));
         }
+        // 对账窗口起点 = 本 run 起跑时刻：SessionRebuilt 的 REST 成交流水
+        // 拉取从这之后开始，既覆盖本 run 全部成交，又排除起跑前的历史流水
+        self.reconcile_since_ms = Some(Utc::now().timestamp_millis());
         self.kernel = Some(kernel);
         Ok(())
     }
@@ -344,7 +366,7 @@ impl LiveDriver {
             self.accounting,
             &self.symbols,
         ) {
-            Ok((mut kernel, report)) => {
+            Ok((mut kernel, report, since_ms)) => {
                 // Ok 之后无失败点：把真实网关挂回 sink，供后续下单与 poll_updates
                 let sink = kernel
                     .sink_mut()
@@ -352,6 +374,9 @@ impl LiveDriver {
                     .downcast_mut::<LiveSink>()
                     .expect("resume_attempt 构造的 sink 必为 LiveSink");
                 sink.set_gateway(Box::new(gateway));
+                // 对账窗口起点沿袭 resume 口径（journal 首条时刻）：恢复后
+                // SessionRebuilt 的成交流水对账与恢复对账圈同一个窗口
+                self.reconcile_since_ms = since_ms;
                 self.kernel = Some(kernel);
                 Ok(report)
             }
@@ -373,7 +398,7 @@ impl LiveDriver {
         shadow_cash: Decimal,
         accounting: AccountingMode,
         symbols: &[ExchangeSymbol],
-    ) -> Result<(Kernel, ReconcileReport), String> {
+    ) -> Result<(Kernel, ReconcileReport, Option<i64>), String> {
         // ① 预读 journal：恢复 manifest 供 set_manifest；entries 的首条时间戳
         //     还作为 ⑤ 交易所成交流水的对账窗口起点
         let (manifest, entries) =
@@ -454,14 +479,18 @@ impl LiveDriver {
         // 报告仍在返回值里，文件缺失即读取器可观测的"未落盘"信号
         let ok_path = journal_path.with_extension("reconcile_last_ok.json");
         let _ = report.write_json(&ok_path);
-        Ok((kernel, report))
+        Ok((kernel, report, since_ms))
     }
 
-    /// 推进一拍：泵行情 → 断线补齐 → 步进 → 尾部拉 WS 消息
+    /// 推进一拍：泵行情 → 断线补齐 → 步进 → 统一事件口 → 尾部拉 WS 消息
     ///
     /// 顺序依据数据通路：WS 消息只在尾部 `poll_external` 被拉取
     /// （行情转 fanout 供下一 tick、回报即时簿记并回流），
     /// 回流的消化发生在下一 tick 的 `step()` 循环里。
+    /// 统一事件口（会话重建 / 账户域事件 / 直通回报）在尾部拉取**之前**
+    /// 消费：`ExchangeEvent::Order` 直通簿记入两段式暂存后，与通道回报
+    /// 一并由本拍尾部 `poll_external` 落 journal 并应用；`SessionRebuilt`
+    /// 的排空与对账也必须在尾部拉取前完成，行序才与事件到达序一致。
     pub fn tick(&mut self) -> Result<(), String> {
         let kernel = self
             .kernel
@@ -488,6 +517,24 @@ impl LiveDriver {
         }
         // 3. 步进消化（含上一 tick 回流的回报事件）
         while kernel.step().map_err(kerr)? {}
+        // 3.5 统一事件口：SessionRebuilt 触发排空 + 全量对账，账户域事件上
+        //    缓存，Order 回报直通簿记（自由函数：调用点把 self 拆成不相交字段借用）
+        consume_session_events(
+            self.event_rx.as_mut(),
+            kernel,
+            &self.rest_gateway,
+            &self.symbols,
+            self.reconcile_since_ms,
+            &mut self.events,
+        );
+        // 3.75 衍生数据轮询（M5）：OI 定期拉取，funding 从推流事件落缓存
+        //    （自由函数：同 3.5 的借用拆分模式）
+        poll_open_interest(
+            &self.rest_gateway,
+            &self.symbols,
+            Utc::now().timestamp_millis(),
+            &mut self.events,
+        );
         // 4. 尾部拉取：WS 回报入 OMS 簿记 + 行情转 fanout
         kernel.poll_external().map_err(kerr)
     }
@@ -499,6 +546,18 @@ impl LiveDriver {
             .as_ref()
             .ok_or_else(|| "内核未启动，请先 start/resume".to_string())?;
         Self::local_snapshot(kernel)
+    }
+
+    /// M5 衍生数据最近值视图（独立通道，不并入 reconcile 快照）：
+    /// OI 轮询池 + 推流资金费（仅受管品种）。宿主 Python 经 py `deri_view()`
+    /// 读取；两缓存都与账务无关，只作前端表格列与诊断。
+    pub fn deri_view(
+        &self,
+    ) -> (
+        &BTreeMap<String, OpenInterest>,
+        &BTreeMap<String, FundingRecord>,
+    ) {
+        (&self.events.open_interest, &self.events.funding)
     }
 
     fn local_snapshot(kernel: &Kernel) -> Result<LocalSnapshot, String> {
@@ -728,6 +787,291 @@ fn fetch_venue_snapshot(
     })
 }
 
+/// 用户流账户域事件的最近值缓存（Balance / Position / MarginCall）
+///
+/// ponytail: M1 无消费方，只留存「最近真相」供诊断与后续前端标注接线；
+/// SessionRebuilt 的对账本体不读它——重建对账走 REST 全量快照，刻意不信任
+/// 重连间隙的增量事件。消费方出现时再考虑历史环形缓冲。持仓键用
+/// `instrument_key_for`（BASE/QUOTE），与本地/venue 快照同一口径。
+#[derive(Debug, Default)]
+struct AccountEventCache {
+    /// asset → 最近钱包余额（Balance 事件的 wallet 全量值，非增量）
+    balances: BTreeMap<String, Decimal>,
+    /// BASE/QUOTE → 最近持仓数量（带符号，Buy 正 / Sell 负）
+    positions: BTreeMap<String, Decimal>,
+    /// 最近一次追加保证金告警（全量持仓列表）
+    last_margin_call: Option<MarginCallAlert>,
+}
+
+impl AccountEventCache {
+    fn on_balance(&mut self, update: BalanceUpdate) {
+        self.balances.insert(update.asset, update.wallet);
+    }
+
+    fn on_position(&mut self, update: PositionUpdate) {
+        self.positions.insert(
+            instrument_key_for(&update.symbol.0),
+            match update.side {
+                ExchangeSide::Buy => update.quantity,
+                ExchangeSide::Sell => -update.quantity,
+            },
+        );
+    }
+
+    fn on_margin_call(&mut self, alert: MarginCallAlert) {
+        self.last_margin_call = Some(alert);
+    }
+}
+
+/// 统一事件口的滚动状态（tick 第 3.5 步的读写集；打包成结构让消费函数签名收敛）
+#[derive(Debug, Default)]
+struct SessionEventState {
+    /// 账户域事件最近值缓存
+    account_cache: AccountEventCache,
+    /// SessionRebuilt 实际完成全量对账的次数（单测断言：每次 rebuilt 恰一次）
+    reconcile_count: usize,
+    /// 最近一次重建对账报告（诊断可读；None = 尚未对账）
+    last_reconcile: Option<ReconcileReport>,
+    /// M5 OI 轮询池（symbol → 最近一次 REST 拉到的未平仓量;tick 第 3.75 步
+    /// 按 5min 间隔刷新,轮询失败的品种保留上一轮值）
+    open_interest: BTreeMap<String, OpenInterest>,
+    /// M5 推流资金费最近值（仅受管品种;MarkPrice 消费分支从 payload 的
+    /// r/T 字段提取。FundingRate 变体同源不产出,信息已在 payload 内）
+    funding: BTreeMap<String, FundingRecord>,
+    /// M5 上次 OI 轮询时刻（Unix 毫秒;0 = 起跑后首拍即拉）
+    last_oi_poll_ms: i64,
+}
+
+/// 推流资金费快照（M5,funding 记录）：symbol 为 Map 键不再重复存字段。
+/// rate/next_funding_ms 取自 markPriceUpdate 报文的 r/T 字段,ts_ms 为观测
+/// 时刻（事件进 tick 的 Unix 毫秒）。随 `LiveDriver::deri_view` 对外公布。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FundingRecord {
+    pub rate: Decimal,
+    pub next_funding_ms: i64,
+    pub ts_ms: i64,
+}
+
+/// 悬单并入对账报告的「孤儿本地单」
+///
+/// 悬单（ACK 超时且交易所按 cid 查无此单，见 `exchange_gateway`）与
+/// [`ReconcileReport::orphan_local_orders`] 同义——本地在挂、交易所不存在。但运行期
+/// 的 venue 快照拿不到在挂单全集（`open_orders_verified = false`），[`reconcile`]
+/// 会跳过挂单差集，悬单只能在这里并入，复用「会话重建对账发现差异」的既有告警
+/// 出口。只并入本地仍在挂（非终态）的悬单：本地已终态的订单不算孤儿。
+fn with_dangling_orders(
+    mut report: ReconcileReport,
+    local: &LocalSnapshot,
+    dangling: Vec<String>,
+) -> ReconcileReport {
+    for cid in dangling {
+        if local.open_order_ids.contains(&cid) && !report.orphan_local_orders.contains(&cid) {
+            report.orphan_local_orders.push(cid);
+        }
+    }
+    report.orphan_local_orders.sort();
+    report
+}
+
+/// 消费统一事件口（tick 第 3.5 步）
+///
+/// 自由函数而非 `LiveDriver` 方法：调用点同时借出 event_rx / kernel /
+/// events 三个可变字段与 rest_gateway / symbols 两个共享字段，self 方法
+/// 会立刻撞借用检查（与 `backfill_gap` 同一模式）。事件在本拍尾部
+/// `poll_external` 之前消费，使直通簿记与排空对账的行序与事件到达序一致。
+fn consume_session_events(
+    event_rx: Option<&mut mpsc::Receiver<ExchangeEvent>>,
+    kernel: &mut Kernel,
+    rest_gateway: &ExchangeGateway,
+    symbols: &[ExchangeSymbol],
+    since_ms: Option<i64>,
+    state: &mut SessionEventState,
+) {
+    let Some(event_rx) = event_rx else {
+        return; // 会话未提供事件口（理论不发生：BinanceSession 均有）
+    };
+    // ponytail: 同步 try_recv 只拉当前就绪事件——统一事件口与 WS 消息同源
+    // 同节奏（会话侧异步任务生产、tick 拉取），不需要额外容量参数；升级路径
+    // = 事件改为带水位通知或拆专拍
+    while let Ok(event) = event_rx.try_recv() {
+        match event {
+            ExchangeEvent::SessionRebuilt { timestamp_ms } => {
+                // 重连可能丢事件（会话侧注释），对账触发器在此兑现。
+                // ① 先排空网关挂起的回报（防旧累计基准在重建后继续驱动增量
+                //    记账），缺口不补、交 ② 全量对账兜底（missing_fills 告警）；
+                //    注意本地快照取在排空之后：本拍 pending 未应用的回报不计入
+                //    本地口径，它们会在同拍尾部 poll_external 落账，下一轮对账
+                //    自愈，宁可瞬时假阳性也不丢「以交易所为准」的口径。
+                tracing::warn!(timestamp_ms, "会话重建：排空挂起回报并触发全量快照对账");
+                {
+                    let sink = kernel
+                        .sink_mut()
+                        .as_any_mut()
+                        .downcast_mut::<LiveSink>()
+                        .expect("LiveDriver 的 sink 必为 LiveSink");
+                    sink.drain_gateway_updates();
+                }
+                // ② 全量快照对账：本地账面 vs 交易所现拉（持仓 / 现金 / 成交
+                //    流水窗口从 run 起点起），口径与 resume 对账完全一致
+                let attempt = LiveDriver::local_snapshot(kernel).and_then(|local| {
+                    fetch_venue_snapshot(rest_gateway, symbols, since_ms)
+                        .map(|venue| (local, venue))
+                });
+                match attempt {
+                    Ok((local, venue)) => {
+                        // 悬单（ACK 超时且交易所查无此单）并入孤儿本地单：运行期 venue
+                        // 快照拉不到在挂单全集，reconcile 会跳过挂单差集，只能在此并入
+                        let dangling = kernel
+                            .sink()
+                            .as_any()
+                            .downcast_ref::<LiveSink>()
+                            .expect("LiveDriver 的 sink 必为 LiveSink")
+                            .dangling_orders();
+                        let report = with_dangling_orders(
+                            reconcile(&local, &venue, &ReconcileConfig::default()),
+                            &local,
+                            dangling,
+                        );
+                        if report.is_clean() {
+                            tracing::info!(
+                                fill_ids = local.fill_ids.len(),
+                                "会话重建对账 clean（现金 {} / 持仓 {} 项）",
+                                local.cash,
+                                local.positions.len()
+                            );
+                        } else {
+                            // 运行中对账差异只告警不改账不拒跑：账目变更永远以
+                            // 回报为准，对账报告是人工核读信号（与 resume 的
+                            // resume_guard 拒绝口径区分开：那个属于启动期闸门）
+                            tracing::warn!("会话重建对账发现差异: {report:?}");
+                            if let Some(breakdown) = &report.cash_break {
+                                tracing::warn!(
+                                    "现金差异 本地 {} vs 交易所 {}（venue-本地 {:+}）",
+                                    breakdown.local,
+                                    breakdown.venue,
+                                    breakdown.diff
+                                );
+                            }
+                            for breakdown in &report.position_breaks {
+                                tracing::warn!(
+                                    "持仓差异 {} 本地 {} vs 交易所 {}",
+                                    breakdown.instrument,
+                                    breakdown.local,
+                                    breakdown.venue
+                                );
+                            }
+                            let missing: Vec<_> =
+                                report.missing_fills.iter().take(10).cloned().collect();
+                            if !missing.is_empty() {
+                                tracing::warn!(
+                                    missing_count = report.missing_fills.len(),
+                                    "交易所流水缺失成交（仅展示前 10 条）: {missing:?}"
+                                );
+                            }
+                        }
+                        state.reconcile_count += 1;
+                        state.last_reconcile = Some(report);
+                    }
+                    Err(e) => {
+                        // 拉不到 venue 快照（网络抖动等）：不动账，等下一次 rebuild
+                        // 或人工对账。不计数——reconcile_count 只统计实际完成的对账
+                        tracing::warn!("会话重建但对账快照拉取失败（账面不受影响）: {e}");
+                    }
+                }
+            }
+            ExchangeEvent::Order(update) => {
+                // 直接消费：经网关「累计→增量」转换后立即入两段式暂存，落盘与
+                // 应用由本拍尾部 poll_external 统一完成——不再等下一轮通道轮询。
+                // （当前无产生方沿事件口发回报，链路为统一事件面预留。）
+                let sink = kernel
+                    .sink_mut()
+                    .as_any_mut()
+                    .downcast_mut::<LiveSink>()
+                    .expect("LiveDriver 的 sink 必为 LiveSink");
+                sink.ingest_order_update(update);
+            }
+            ExchangeEvent::Balance(update) => state.account_cache.on_balance(update),
+            ExchangeEvent::Position(update) => state.account_cache.on_position(update),
+            ExchangeEvent::MarginCall(alert) => state.account_cache.on_margin_call(alert),
+            ExchangeEvent::DepthDepleted { symbol, reason } => {
+                // M3 消费：深度耗尽时暂停该品种下单并告警；M1 只留占位分支
+                tracing::debug!(
+                    symbol = %symbol.0,
+                    %reason,
+                    "DepthDepleted 事件（M3 消费，暂不处理）"
+                );
+            }
+            ExchangeEvent::MarkPrice {
+                payload,
+                timestamp_ms,
+            } => {
+                // M5 消费：为受管品种从推流水线抽取最新资金费（r/T 字段）。
+                // payload 为数组（全市场流）或对象（单品种流），统一按条目遍历；
+                // 只记受管品种，其他品种的条目过一遍就丢（ponytail: 最近值缓存的
+                // 语义已覆盖诊断/E2E 判据，时序回放需求出现时再上环形缓冲）
+                let items: Vec<&serde_json::Value> = match &payload {
+                    serde_json::Value::Array(arr) => arr.iter().collect(),
+                    v => vec![v],
+                };
+                for item in items {
+                    let Some(sym) = item["s"].as_str() else {
+                        continue;
+                    };
+                    if !symbols.iter().any(|s| s.0 == sym) {
+                        continue;
+                    }
+                    let Some(rate) = item["r"].as_str().and_then(|r| r.parse::<Decimal>().ok())
+                    else {
+                        continue;
+                    };
+                    state.funding.insert(
+                        sym.to_string(),
+                        FundingRecord {
+                            rate,
+                            next_funding_ms: item["T"].as_i64().unwrap_or(0),
+                            ts_ms: timestamp_ms,
+                        },
+                    );
+                }
+            }
+            ExchangeEvent::FundingRate { .. } => {
+                // 与 MarkPrice 同源（markPriceUpdate 的 r 字段），无独立 WS 流，
+                // 当前无产生方；变体为未来独立 funding 流预留
+            }
+        }
+    }
+}
+
+/// OI 轮询间隔（M5,计划口径 5min）:间隔不足时本拍跳过
+const OI_POLL_INTERVAL_MS: i64 = 5 * 60 * 1000;
+
+/// OI 定期轮询池（tick 第 3.75 步的自由函数,借用拆分模式同 `consume_session_events`）
+///
+/// 每 5min 对受管品种逐个拉一次未平仓量,落 `open_interest` 最近值缓存;
+/// 单品种失败仅告警并保留上一轮值（OI 时效粒度为分钟级,丢一轮无碍）。
+/// 间隔容忍 tick 粒度的漂移（1m tick 下实际间隔 5~6min）,不追帧补拉。
+/// 逐品种串行请求。ponytail: 受管品种 v1 为个位数,串行 REST 足够;多品种
+/// 规模化时升级为并发 + 交易所速率门控。
+fn poll_open_interest(
+    rest_gateway: &ExchangeGateway,
+    symbols: &[ExchangeSymbol],
+    now_ms: i64,
+    state: &mut SessionEventState,
+) {
+    if now_ms < state.last_oi_poll_ms + OI_POLL_INTERVAL_MS {
+        return;
+    }
+    state.last_oi_poll_ms = now_ms;
+    for symbol in symbols {
+        match rest_gateway.open_interest(symbol) {
+            Ok(oi) => {
+                state.open_interest.insert(symbol.0.clone(), oi);
+            }
+            Err(e) => tracing::warn!(symbol = %symbol.0, "OI 轮询失败（保留上一轮值）: {e}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -739,9 +1083,8 @@ mod tests {
     };
     use axon_kernel::{BarClosedEvent, HostCtx, OrderIntent};
     use axon_oms::Side as OmsSide;
-    use chrono::{DateTime, Utc};
 
-    use crate::test_support::{MockHandle, mock_exchange};
+    use crate::test_support::{MockHandle, mock_session};
 
     const START: i64 = 1_700_000_000_000_000_000;
     const ONE_MIN: i64 = 60_000_000_000;
@@ -761,7 +1104,7 @@ mod tests {
         }
     }
 
-    /// 收市 K 线消息（pump 契约：timestamp 为 bar 起始时间）
+    /// 收市 K 线消息（pump 契约：timestamp_ms 为 bar 起始时间）
     fn kline_closed(idx: i64) -> WsMessage {
         WsMessage::Kline(Kline {
             symbol: ExchangeSymbol(SYMBOL.into()),
@@ -771,14 +1114,15 @@ mod tests {
             low: Decimal::from(99),
             close: Decimal::from(100),
             volume: Decimal::from(10),
-            timestamp: DateTime::from_timestamp_nanos(START + idx * ONE_MIN),
+            // 测试常量按纳秒书写（内核口径），wire 契约是毫秒，换算后直填
+            timestamp_ms: (START + idx * ONE_MIN) / 1_000_000,
             is_closed: true,
         })
     }
 
-    /// 第 idx 根 bar 的收市后时刻（回报时间戳用）
-    fn bar_close_ts(idx: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp_nanos(START + (idx + 1) * ONE_MIN + ONE_MIN / 2)
+    /// 第 idx 根 bar 的收市后时刻（毫秒，回报时间戳用）
+    fn bar_close_ms(idx: i64) -> i64 {
+        (START + (idx + 1) * ONE_MIN + ONE_MIN / 2) / 1_000_000
     }
 
     /// 推两拍：第一拍尾部 poll 才把 WS 消息拉进来，第二拍消化
@@ -813,43 +1157,32 @@ mod tests {
         }
     }
 
-    /// 从 OMS 拿最近一笔订单，伪造交易所 WS 成交回报 + 同步 mock 真相
-    fn drive_fill(driver: &mut LiveDriver, handle: &MockHandle, trade_id: &str, bar_idx: i64) {
+    /// 从 OMS 拿最近一笔订单记录（成交回报注入的公共前置）
+    fn last_order_record(driver: &LiveDriver) -> axon_oms::OrderRecord {
         let kernel = driver.kernel.as_ref().expect("内核已启动");
         let sink = kernel
             .sink()
             .as_any()
             .downcast_ref::<LiveSink>()
             .expect("sink 必为 LiveSink");
-        let record = sink
-            .oms()
+        sink.oms()
             .snapshot()
             .order_history
             .last()
             .expect("已下单")
-            .clone();
-        let timestamp = bar_close_ts(bar_idx);
-        let (side, quantity) = match record.order.side {
-            OmsSide::Buy => (ExchangeSide::Buy, record.order.quantity),
-            OmsSide::Sell => (ExchangeSide::Sell, record.order.quantity),
-        };
-        handle.push_message(WsMessage::OrderUpdate(ExchangeOrderUpdate {
-            order_id: "venue-1".into(),
-            // OMS 与 exchange 的 OrderId 同形状（.0 都是 Uuid），直接搬运
-            client_order_id: ExchangeOrderId(record.order.id.0),
-            status: ExchangeOrderStatus::Filled {
-                filled_qty: quantity,
-                avg_price: Decimal::from(100),
-            },
-            filled_qty: quantity,
-            avg_price: Some(Decimal::from(100)),
-            fee: Decimal::from(1),
-            // WS 回报与 REST 流水用同一个 trade id：对账按 fill_id 对齐
-            trade_id: Some(trade_id.into()),
-            timestamp,
-        }));
+            .clone()
+    }
 
-        // 同步 mock 的交易所真相（钱包口径只扣手续费）
+    /// 把一笔成交（trade + 带符号持仓 + 钱包扣费）同步进 mock 交易所真相；
+    /// WS 回报（`drive_fill`）与统一事件口直通回报（事件口测试）共用，
+    /// 保证任一注入路径下对账都能按同一口径对齐
+    fn record_venue_fill(
+        handle: &MockHandle,
+        trade_id: &str,
+        side: ExchangeSide,
+        quantity: Decimal,
+        timestamp_ms: i64,
+    ) {
         let mut state = handle.state();
         state.account.total_balance -= Decimal::from(1);
         state.trades.push(UserTrade {
@@ -863,7 +1196,10 @@ mod tests {
             commission: Decimal::from(1),
             commission_asset: "USDT".into(),
             realized_pnl: Decimal::ZERO,
-            time_ms: timestamp.timestamp_millis(),
+            client_order_id: String::new(),
+            position_side: None,
+            order_type: None,
+            time_ms: timestamp_ms,
         });
 
         // 单向持仓：现有净额 + 本笔带符号数量，归零即清空
@@ -894,8 +1230,39 @@ mod tests {
                 quantity: net.abs(),
                 avg_entry_price: Decimal::from(100),
                 unrealized_pnl: Decimal::ZERO,
+                leverage: None,
+                mark_price: None,
+                liquidation_price: None,
+                break_even_price: None,
+                initial_margin: None,
             });
         }
+    }
+
+    /// 从 OMS 拿最近一笔订单，伪造交易所 WS 成交回报 + 同步 mock 真相
+    fn drive_fill(driver: &mut LiveDriver, handle: &MockHandle, trade_id: &str, bar_idx: i64) {
+        let record = last_order_record(driver);
+        let timestamp_ms = bar_close_ms(bar_idx);
+        let (side, quantity) = match record.order.side {
+            OmsSide::Buy => (ExchangeSide::Buy, record.order.quantity),
+            OmsSide::Sell => (ExchangeSide::Sell, record.order.quantity),
+        };
+        handle.push_message(WsMessage::OrderUpdate(ExchangeOrderUpdate {
+            order_id: "venue-1".into(),
+            // OMS 与 exchange 的 OrderId 同形状（.0 都是 Uuid），直接搬运
+            client_order_id: ExchangeOrderId(record.order.id.0),
+            status: ExchangeOrderStatus::Filled {
+                filled_qty: quantity,
+                avg_price: Decimal::from(100),
+            },
+            filled_qty: quantity,
+            avg_price: Some(Decimal::from(100)),
+            fee: Decimal::from(1),
+            // WS 回报与 REST 流水用同一个 trade id：对账按 fill_id 对齐
+            trade_id: Some(trade_id.into()),
+            timestamp_ms,
+        }));
+        record_venue_fill(handle, trade_id, side, quantity, timestamp_ms);
     }
 
     /// 合成交易所侧快照（网关已 move 进内核，从 mock 状态直接按
@@ -929,9 +1296,9 @@ mod tests {
     /// T1：起跑 → 行情 → 下单 → 成交 → 对账 clean
     #[test]
     fn live_start_roundtrip_reconciles() {
-        let (adapter, handle) = mock_exchange(ExchangeId::Binance);
+        let (session, handle) = mock_session(ExchangeId::Binance);
         let mut driver = LiveDriver::new(
-            adapter,
+            session,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -973,9 +1340,9 @@ mod tests {
     #[test]
     fn resume_replays_reconciles_and_wires_gateway() {
         // ── 首跑：bar0 建仓 + 成交，然后硬崩 ──
-        let (adapter_a, handle_a) = mock_exchange(ExchangeId::Binance);
+        let (session_a, handle_a) = mock_session(ExchangeId::Binance);
         let mut driver = LiveDriver::new(
-            adapter_a,
+            session_a,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -996,8 +1363,8 @@ mod tests {
         // 模拟 kill -9：同步线程，plain drop 即崩溃（无 spawn 任务要泄漏）
         drop(driver);
 
-        // ── 新建 mock：market_data_rx 只能 take 一次，必须换新 adapter ──
-        let (adapter_b, handle_b) = mock_exchange(ExchangeId::Binance);
+        // ── 新建 mock：行情通道只能 take 一次，必须换新 session ──
+        let (session_b, handle_b) = mock_session(ExchangeId::Binance);
         {
             // 搬运交易所持久状态（订单簿记忆不搬：sent_orders 从零开始）
             let src = handle_a.state();
@@ -1009,7 +1376,7 @@ mod tests {
 
         // ── 恢复：重演 + 对账 + 守卫 ──
         let mut driver = LiveDriver::new(
-            adapter_b.clone(),
+            session_b.clone(),
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -1059,11 +1426,11 @@ mod tests {
     /// resume 从 journal manifest 读回同一基线——兜底值错也不影响对账放行
     #[test]
     fn start_pins_shadow_baseline_to_venue_cash() {
-        let (adapter, handle) = mock_exchange(ExchangeId::Binance);
+        let (session, handle) = mock_session(ExchangeId::Binance);
         // 交易所真实余额 4881.9，明显 ≠ 构造传入的兜底 10_000
         handle.state().account.total_balance = Decimal::new(48819, 1);
         let mut driver = LiveDriver::new(
-            adapter,
+            session,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -1093,7 +1460,7 @@ mod tests {
         // 硬崩 → 新驱动（兜底基线仍是错的 10_000）→ resume 从 manifest 首行
         // 读回首跑基线 4881.9 → 对账 clean；若按兜底值重演必然 cash_break
         drop(driver);
-        let (adapter_b, handle_b) = mock_exchange(ExchangeId::Binance);
+        let (session_b, handle_b) = mock_session(ExchangeId::Binance);
         {
             let src = handle.state();
             let mut dst = handle_b.state();
@@ -1102,7 +1469,7 @@ mod tests {
             dst.trades = src.trades.clone();
         }
         let mut driver = LiveDriver::new(
-            adapter_b,
+            session_b,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -1121,16 +1488,21 @@ mod tests {
     /// T4：start 前交易所已有持仓 → 干净起点守卫拒绝，网关放回后清仓可整体重试
     #[test]
     fn start_rejects_leftover_positions() {
-        let (adapter, handle) = mock_exchange(ExchangeId::Binance);
+        let (session, handle) = mock_session(ExchangeId::Binance);
         handle.state().positions.push(Position {
             symbol: ExchangeSymbol(SYMBOL.into()),
             side: ExchangeSide::Buy,
             quantity: Decimal::from(30),
             avg_entry_price: Decimal::from(100),
             unrealized_pnl: Decimal::ZERO,
+            leverage: None,
+            mark_price: None,
+            liquidation_price: None,
+            break_even_price: None,
+            initial_margin: None,
         });
         let mut driver = LiveDriver::new(
-            adapter,
+            session,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -1157,16 +1529,21 @@ mod tests {
     /// T5：adopt 模式起跑 → 接管交易所残留持仓进影子账本 → manifest 落盘 → 对账 clean
     #[test]
     fn start_adopt_leftover_positions() {
-        let (adapter, handle) = mock_exchange(ExchangeId::Binance);
+        let (session, handle) = mock_session(ExchangeId::Binance);
         handle.state().positions.push(Position {
             symbol: ExchangeSymbol(SYMBOL.into()),
             side: ExchangeSide::Buy,
             quantity: Decimal::from(30),
             avg_entry_price: Decimal::from(100),
             unrealized_pnl: Decimal::ZERO,
+            leverage: None,
+            mark_price: None,
+            liquidation_price: None,
+            break_even_price: None,
+            initial_margin: None,
         });
         let mut driver = LiveDriver::new(
-            adapter,
+            session,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -1206,16 +1583,21 @@ mod tests {
     #[test]
     fn resume_after_adopt_seeds_initial_positions() {
         // ── 首跑：mock 残留 30 张多头 → adopt 起跑 → bar1 加仓成交 → 硬崩 ──
-        let (adapter_a, handle_a) = mock_exchange(ExchangeId::Binance);
+        let (session_a, handle_a) = mock_session(ExchangeId::Binance);
         handle_a.state().positions.push(Position {
             symbol: ExchangeSymbol(SYMBOL.into()),
             side: ExchangeSide::Buy,
             quantity: Decimal::from(30),
             avg_entry_price: Decimal::from(100),
             unrealized_pnl: Decimal::ZERO,
+            leverage: None,
+            mark_price: None,
+            liquidation_price: None,
+            break_even_price: None,
+            initial_margin: None,
         });
         let mut driver = LiveDriver::new(
-            adapter_a,
+            session_a,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -1250,7 +1632,7 @@ mod tests {
         drop(driver);
 
         // ── 新建 mock 搬运状态 → resume：重演 manifest 播种 30 + journal 成交 +30 ──
-        let (adapter_b, handle_b) = mock_exchange(ExchangeId::Binance);
+        let (session_b, handle_b) = mock_session(ExchangeId::Binance);
         {
             let src = handle_a.state();
             let mut dst = handle_b.state();
@@ -1259,7 +1641,7 @@ mod tests {
             dst.trades = src.trades.clone();
         }
         let mut driver = LiveDriver::new(
-            adapter_b,
+            session_b,
             live_config(),
             AccountingMode::Wallet,
             10_000.0,
@@ -1277,6 +1659,198 @@ mod tests {
         assert!((position - 60.0).abs() < 1e-9, "position = {position}");
         assert!((local.cash - 9_999.0).abs() < 1e-6, "cash = {}", local.cash);
         driver.shutdown().expect("shutdown");
+    }
+
+    /// T7：SessionRebuilt → 每次重建恰好触发一次全量快照对账（REST 口径），
+    /// 账户域事件（Balance/MarginCall）上最近值缓存；重建前不触发对账。
+    #[test]
+    fn session_rebuilt_triggers_reconcile_once_per_event() {
+        let (session, handle) = mock_session(ExchangeId::Binance);
+        let mut driver = LiveDriver::new(
+            session,
+            live_config(),
+            AccountingMode::Wallet,
+            10_000.0,
+            vec![SYMBOL.into()],
+            ExistingPositions::default(),
+        )
+        .expect("构造应成功");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let journal = dir.path().join("live.journal");
+        driver.connect().expect("connect");
+        driver
+            .start(&journal, vec![Box::new(CycleHost::new())])
+            .expect("start");
+
+        // 建仓成交：本地与 mock 真相同步，保证对账基数对齐
+        handle.push_message(kline_closed(0));
+        two_ticks(&mut driver);
+        drive_fill(&mut driver, &handle, "t-0", 0);
+        two_ticks(&mut driver);
+        assert_eq!(
+            driver.events.reconcile_count, 0,
+            "未收到 SessionRebuilt 不应触发对账"
+        );
+
+        // 注入账户域事件 + 重建事件（同一通道，先账户域后重建：消费方收到的
+        // 顺序即注入顺序，对账在重建后发生——「先刷挂起再对账」）
+        handle.push_event(ExchangeEvent::Balance(BalanceUpdate {
+            asset: "USDT".into(),
+            wallet: Decimal::from(9999),
+            change: Decimal::ZERO,
+            timestamp_ms: bar_close_ms(0),
+        }));
+        handle.push_event(ExchangeEvent::MarginCall(MarginCallAlert {
+            positions: Vec::new(),
+            timestamp_ms: bar_close_ms(0),
+        }));
+        handle.push_event(ExchangeEvent::SessionRebuilt {
+            timestamp_ms: bar_close_ms(1),
+        });
+        driver.tick().expect("消费事件的 tick");
+
+        // 一次 rebuilt 恰好一次对账，且报告对影子的 clean（mock 真相与之同步）
+        assert_eq!(
+            driver.events.reconcile_count, 1,
+            "一次 rebuilt 应恰好触发一次对账"
+        );
+        let last = driver
+            .events
+            .last_reconcile
+            .as_ref()
+            .expect("对账报告应留存");
+        assert!(last.is_clean(), "重建对账应 clean: {last:?}");
+
+        // 账户域事件上了缓存（最近值口径）
+        assert_eq!(
+            driver.events.account_cache.balances.get("USDT"),
+            Some(&Decimal::from(9999)),
+            "Balance 事件应上缓存"
+        );
+        assert!(
+            driver.events.account_cache.last_margin_call.is_some(),
+            "MarginCall 事件应上缓存"
+        );
+
+        // 再来一条 rebuilt → 再对账一次（1 → 2，逐次触发）
+        handle.push_event(ExchangeEvent::SessionRebuilt {
+            timestamp_ms: bar_close_ms(2),
+        });
+        driver.tick().expect("第二个重建事件的 tick");
+        assert_eq!(driver.events.reconcile_count, 2);
+
+        driver.shutdown().expect("shutdown");
+    }
+
+    /// T8：统一事件口 `ExchangeEvent::Order` 直通簿记——不经过通道轮询，
+    /// 收到即转换入两段式暂存，同拍尾部 poll_external 落 journal 并应用；
+    /// 与 WS 回报共用 last_filled 基准（叠加成交不互相踩）。
+    #[test]
+    fn event_order_fill_books_directly() {
+        let (session, handle) = mock_session(ExchangeId::Binance);
+        let mut driver = LiveDriver::new(
+            session,
+            live_config(),
+            AccountingMode::Wallet,
+            10_000.0,
+            vec![SYMBOL.into()],
+            ExistingPositions::default(),
+        )
+        .expect("构造应成功");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let journal = dir.path().join("live.journal");
+        driver.connect().expect("connect");
+        driver
+            .start(&journal, vec![Box::new(CycleHost::new())])
+            .expect("start");
+
+        // 首单走 WS 通道（与 M0 相同路径）：bar0 → 0.3 目标 = 30 张
+        handle.push_message(kline_closed(0));
+        two_ticks(&mut driver);
+        drive_fill(&mut driver, &handle, "t-0", 0);
+        two_ticks(&mut driver);
+
+        // 第二单（bar1 → 0.6 = 60 张，加仓 30）成交走统一事件口直通
+        handle.push_message(kline_closed(1));
+        two_ticks(&mut driver);
+        let record = last_order_record(&driver);
+        let timestamp_ms = bar_close_ms(1);
+        let (side, quantity) = match record.order.side {
+            OmsSide::Buy => (ExchangeSide::Buy, record.order.quantity),
+            OmsSide::Sell => (ExchangeSide::Sell, record.order.quantity),
+        };
+        handle.push_event(ExchangeEvent::Order(ExchangeOrderUpdate {
+            order_id: "venue-2".into(),
+            client_order_id: ExchangeOrderId(record.order.id.0),
+            status: ExchangeOrderStatus::Filled {
+                filled_qty: quantity,
+                avg_price: Decimal::from(100),
+            },
+            filled_qty: quantity,
+            avg_price: Some(Decimal::from(100)),
+            fee: Decimal::from(1),
+            trade_id: Some("t-1".into()),
+            timestamp_ms,
+        }));
+        // 同拍即落账：最新 fill 在本拍尾部 poll_external 应用，无需等待轮询
+        driver.tick().expect("直通回报的 tick");
+        driver.tick().expect("step 消化回流的 tick");
+
+        // 两笔成交都进了本地账：事件口回报与 WS 回报完全同簿记口径
+        let local = driver.snapshot().expect("snapshot");
+        assert_eq!(local.fill_ids.len(), 2, "事件口成交应已落账");
+        let position = local.positions.values().next().expect("应持 60 张");
+        assert!((position - 60.0).abs() < 1e-9, "position = {position}");
+        assert!((local.cash - 9_998.0).abs() < 1e-6, "cash = {}", local.cash);
+
+        // mock 真相同步后整体对账 clean：两条路径共用 last_filled 增量基准
+        record_venue_fill(&handle, "t-1", side, quantity, timestamp_ms);
+        let venue = manual_venue(&handle);
+        let report = reconcile(&local, &venue, &ReconcileConfig::default());
+        assert!(report.is_clean(), "对账应 clean: {report:?}");
+
+        // journal 里应有两笔回报状态（直通也落盘，重演不缺账）：回报状态行的
+        // event 槽是占位 Heartbeat、state 槽存回报现场，Kline 外部输入 state 为 null
+        let (manifest_entries, entries) = Journal::open(&journal).expect("journal 可读");
+        let _ = manifest_entries;
+        let stashed_updates = entries.iter().filter(|entry| entry.state.is_some()).count();
+        assert_eq!(
+            stashed_updates, 2,
+            "两笔回报（WS + 事件口直通）都应落 journal: {entries:?}"
+        );
+
+        driver.shutdown().expect("shutdown");
+    }
+
+    /// T9：悬单并入对账报告的孤儿本地单——venue 侧挂单不可验证（reconcile 跳过
+    /// 挂单差集）时，ACK 超时查无此单的订单仍要经「会话重建对账发现差异」的
+    /// 既有告警出口暴露；本地已不在挂的悬单不并入
+    #[test]
+    fn dangling_orders_surface_as_orphans_in_reconcile_report() {
+        let local = LocalSnapshot {
+            open_order_ids: BTreeSet::from(["a".to_string(), "b".to_string()]),
+            ..LocalSnapshot::default()
+        };
+        let report = reconcile(
+            &local,
+            &VenueSnapshot::default(),
+            &ReconcileConfig::default(),
+        );
+        assert!(
+            report.is_clean(),
+            "挂单不可验证时 reconcile 自身不报孤儿单: {report:?}"
+        );
+
+        let merged = with_dangling_orders(report, &local, vec!["c".into(), "a".into()]);
+        assert_eq!(
+            merged.orphan_local_orders,
+            vec!["a".to_string()],
+            "只并入本地仍在挂的悬单，且保持升序"
+        );
+        assert!(
+            !merged.is_clean(),
+            "悬单必须让报告非 clean，才能走既有差异告警"
+        );
     }
 
     use super::RESUME_GUARD_REJECT_PREFIX;

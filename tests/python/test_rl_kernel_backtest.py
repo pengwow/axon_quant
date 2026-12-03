@@ -44,7 +44,7 @@ RESPONSE_KEYS = {
     "num_trades", "profit_factor", "total_fees", "total_funding",
     "turnover", "engine",
     # 2026-11-13 契约扩展：逐 bar 曲线与逐笔产物 pass-through，
-    # 供应用侧（QuantCell RL 任务化回测）组装详情落盘
+    # 供应用侧（RL 任务化回测）组装详情落盘
     "bar_nav_curve", "bar_balance_curve", "trades", "fills_detail",
 }
 

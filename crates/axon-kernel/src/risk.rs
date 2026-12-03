@@ -4,7 +4,7 @@
 //! [`crate::sink::PaperSink`] 与 live 的 `axon-worker::live_sink::LiveSink`
 //! 都在 `submit` 入口内联调用——返回 `Err(reason)` 即拒单，意图不会到达
 //! 撮合 / 网关。原先定义在 `axon-worker::live_sink`（只覆盖 live），接
-//! QuantCell B3 风控接线时上移到内核：`PaperSink` 也需要同一个钩子。
+//! 应用层风控接线时上移到内核：`PaperSink` 也需要同一个钩子。
 //! 回测 [`crate::sink::BacktestSink`] 保持无风控（历史结果一致性优先）。
 //!
 //! `Send` 约束理由同 [`crate::sink::ExecutionSink`]：pyo3 的 pyclass 强制

@@ -1,11 +1,11 @@
-//! 交易所适配器：实现统一的 `ExchangeAdapter` trait
+//! 传输层共享设施：WSS 连接（rustls/代理/超时）与跨交易所共享解析器。
 //!
-//! - `binance`：Binance 现货 / 合约 REST + WebSocket
-//! - `okx`：OKX V5 REST + WebSocket
+//! - `okx`：OKX V5 会话内的 WSS/REST 细节
+//! - 本模块自身是共享底座：`connect_wss`（rustls 显式 provider + HTTP CONNECT 代理）、
+//!   `MARKET_STREAM_READY_TIMEOUT`、`parse_positions_from_json`
 //!
-//! 子模块共享统一的 `parse_positions_from_json` 函数，支持 Binance 合约与 OKX 持仓响应。
+//! 品牌会话实现已归位 `session/<交易所>/`（Task 0.9），此处不再挂品牌模块。
 
-pub mod binance;
 pub mod okx;
 
 use crate::types::{Position, Side, Symbol};
@@ -312,6 +312,23 @@ fn parse_one_position(d: &serde_json::Value) -> Option<Position> {
         .and_then(|s| s.parse().ok())
         .unwrap_or_default();
 
+    // 富化字段：字段缺失（现货 / 旧版本回报）时保持 None，不阻塞基本持仓语义
+    let dec_or_none = |keys: &[&str]| -> Option<rust_decimal::Decimal> {
+        keys.iter().find_map(|k| {
+            d.get(*k)
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+        })
+    };
+    let leverage = dec_or_none(&["leverage"]); // OKX: lever 暂不映射，见下
+    let leverage = leverage.or_else(|| dec_or_none(&["lever"]));
+    let mark_price = dec_or_none(&["markPrice", "markPx"]);
+    let liquidation_price = dec_or_none(&["liquidationPrice", "liqPx"]);
+    let break_even_price = dec_or_none(&["breakEvenPrice"]); // OKX 无对应字段
+    // OKX 初始保证金原生字段是 imr；margin 是保证金余额（逐仓下含已结算调整），
+    // 口径偏大，不能做 initial_margin 的回退
+    let initial_margin = dec_or_none(&["initialMargin", "imr"]);
+
     Some(Position {
         symbol: Symbol::new(inst_id),
         side,
@@ -319,6 +336,11 @@ fn parse_one_position(d: &serde_json::Value) -> Option<Position> {
         quantity: qty_raw.abs(),
         avg_entry_price,
         unrealized_pnl,
+        leverage,
+        mark_price,
+        liquidation_price,
+        break_even_price,
+        initial_margin,
     })
 }
 

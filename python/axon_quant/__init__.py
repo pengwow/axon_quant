@@ -216,15 +216,19 @@ lazy from .exchange import (
     # ExchangeError），0.27.0 清单搬运时误列，PEP 810 物化会把顶层 AxonError
     # 静默覆盖为 None（lazy from 缺符号不抛错）；真正持有源是 .data 块。
     BinanceAdapter,
+    BinanceSession,
+    CapabilitySet,
     ExchangeConfig,
     ExchangeError,
     ExchangeId,
     OkxAdapter,
+    OkxSession,
     OrderLifecycleManager,
     RateLimitConfig,
     ReconnectConfig,
     TokenBucketRateLimiter,
     binance_testnet_config,
+    create_session,
     okx_testnet_config,
 )
 lazy from .inference import (

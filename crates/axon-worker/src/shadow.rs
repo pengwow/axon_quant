@@ -8,8 +8,7 @@
 //!
 //! # 为什么不是「逐事件 9 字段 diff」
 //!
-//! 设计文档（`QuantCell/docs/superpowers/specs/2026-10-23-unified-kernel-design.md`
-//! §10）给出的规范形式是逐事件比较
+//! 内部统一内核设计文档（已归档）§10 给出的规范形式是逐事件比较
 //! `(event_kind, timestamp, instrument, price, quantity, side, order_seq,
 //! position_after, nav_after)`。但旧路径 `BacktestRunner::run()` **只返回聚合后的
 //! [`BacktestResult`]，不暴露逐事件流**（既没有事件回调，也没有 journal 落盘，

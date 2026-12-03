@@ -1,4 +1,4 @@
-"""rl.evaluation 评估设施验证（2026-11-11 从 QuantCell backend/rl/evaluation.py 下沉）。
+"""rl.evaluation 评估设施验证（2026-11-11 从上游 Python backend 下沉）。
 
 假 env 完全确定性（无随机），覆盖：
 1) 全轨迹指标数值（total_pnl / sharpe / max_drawdown / win_rate / profit_factor / turnover）；

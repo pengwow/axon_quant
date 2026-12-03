@@ -44,8 +44,6 @@ fn testnet_config() -> ExchangeConfig {
             circuit_breaker_reset: Duration::from_secs(60),
         },
         proxy: None,
-        position_endpoint: "/fapi/v2/positionRisk".into(),
-        fapi_base_url: None,
     }
 }
 
@@ -58,7 +56,6 @@ fn test_order() -> Order {
         price: Some(Decimal::from(50000)),
         quantity: Decimal::from(1),
         time_in_force: TimeInForce::Gtc,
-        exchange: ExchangeId::Binance,
         meta: HashMap::new(),
     }
 }

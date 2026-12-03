@@ -27,9 +27,9 @@ use axon_core::market::bar::Bar;
 use axon_core::portfolio::{FillRecord, TradeRecord};
 use axon_core::time::Timestamp;
 use axon_core::types::{Instrument, Price, Quantity, SwapSettle};
-use axon_exchange::ExchangeAdapter;
-use axon_exchange::adapters::binance::BinanceAdapter;
+use axon_exchange::ability::session::ExchangeSession;
 use axon_exchange::python::config::PyExchangeConfig;
+use axon_exchange::session::binance::BinanceSession;
 use axon_kernel::{
     BacktestSink, InferenceBackend, InstrumentMode, Journal, Kernel, KernelConfig, KernelResult,
     ProgressCb, RLStrategyHost, RunManifest, StrategyHost, build_frames,
@@ -57,7 +57,7 @@ use crate::reconcile::{
 /// Python 端 BacktestResult（DTO，纯数据）
 ///
 /// 字段与 `axon_backtest::RunResult`（Python 暴露的 `RunResult`）对齐，
-/// QuantCell 可复用 `_convert_backtest_result` 的读取契约。
+/// 宿主应用可复用 `_convert_backtest_result` 的读取契约。
 #[pyclass(name = "BacktestResult", module = "axon_worker", skip_from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyBacktestResult {
@@ -1541,14 +1541,25 @@ impl PyLiveDriver {
             ..KernelConfig::default()
         };
         // kline 订阅粒度必须与内核 config.interval 一致（同一个 interval 字符串），
-        // 否则 1h 策略会每分钟收到 1m bar 触发 on_bar（历史踩坑：订阅硬编码 1m）
-        let adapter: Arc<tokio::sync::Mutex<Box<dyn ExchangeAdapter>>> =
-            Arc::new(tokio::sync::Mutex::new(Box::new(
-                BinanceAdapter::new(config.inner).with_kline_interval(&interval),
-            )));
+        // 否则 1h 策略会每分钟收到 1m bar 触发 on_bar（历史踩坑：订阅硬编码 1m）。
+        // BinanceSession::new 是 async 契约（内部纯同步、无网络副作用），而本
+        // 构造线程无 ambient runtime，用下面的 runtime block_on 完成装配；
+        // runtime 随后就是 Self::runtime（GC 生命周期覆盖驱动器的全部 use）。
+        let runtime = tokio::runtime::Runtime::new().map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("创建 tokio runtime 失败: {e}"))
+        })?;
+        let session = runtime
+            .block_on(async { BinanceSession::new(config.inner).await })
+            .map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!("构建 binance session 失败: {e}"))
+            })?;
+        // 粒度是会话字段（订阅前必须设置）：与内核 config.interval 保持同一字符串
+        session.set_kline_interval(&interval);
         // LiveDriver::new 会校验 v1 边界（Spot / Cash / 空品种在此报错），不放行坏配置
         let mut live = LiveDriver::new(
-            adapter,
+            Arc::new(tokio::sync::Mutex::new(
+                Box::new(session) as Box<dyn ExchangeSession>
+            )),
             kernel_config,
             accounting_mode,
             shadow_cash,
@@ -1563,9 +1574,7 @@ impl PyLiveDriver {
             strategies: Mutex::new(Vec::new()),
             rl_strategies: Mutex::new(Vec::new()),
             inner: Mutex::new(live),
-            runtime: tokio::runtime::Runtime::new().map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("创建 tokio runtime 失败: {e}"))
-            })?,
+            runtime,
         })
     }
 
@@ -1686,6 +1695,40 @@ impl PyLiveDriver {
         local_snapshot_dict(py, &snap)
     }
 
+    /// M5 衍生数据最近值（独立通道，不并入对账快照）：
+    /// `{open_interest: {symbol: {contracts, notional, timestamp_ms}},
+    ///   funding: {symbol: {rate, next_funding_ms, ts_ms}}}`
+    ///
+    /// OI 来自 5min 定期轮询池、funding 来自 markPrice 推流事件（均仅受管
+    /// 品种）；未拍到的品种不在字典内，与账务无关只供前端表格列与诊断。
+    /// notional/rate 按 Decimal→str 精度惯例出（同 depth/balance 绑定出口）。
+    fn deri_view<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        // guard 必须先行绑定：deri_view 返回的引用借用 guard，链式写在同一条
+        // 语句里临时 guard 会立即释放（E0716，仅在 python feature 构建路径出现）
+        let kernel = kernel_lock(&self.inner, "live driver")?;
+        let (open_interest, funding) = kernel.deri_view();
+        let d = PyDict::new(py);
+        let oi_d = PyDict::new(py);
+        for (sym, oi) in open_interest.iter() {
+            let item = PyDict::new(py);
+            item.set_item("contracts", oi.contracts)?;
+            item.set_item("notional", oi.notional.to_string())?;
+            item.set_item("timestamp_ms", oi.timestamp_ms)?;
+            oi_d.set_item(sym, item)?;
+        }
+        d.set_item("open_interest", oi_d)?;
+        let fr_d = PyDict::new(py);
+        for (sym, fr) in funding.iter() {
+            let item = PyDict::new(py);
+            item.set_item("rate", fr.rate.to_string())?;
+            item.set_item("next_funding_ms", fr.next_funding_ms)?;
+            item.set_item("ts_ms", fr.ts_ms)?;
+            fr_d.set_item(sym, item)?;
+        }
+        d.set_item("funding", fr_d)?;
+        Ok(d)
+    }
+
     /// 收尾：请求 sink 终止（.flush 状态下的持仓/订单收口由内核编排决定）
     fn shutdown(&mut self, py: Python<'_>) -> PyResult<()> {
         // 同 tick：运行状态封在 inner Mutex 内，纯 Rust 段 detach 释放 GIL
@@ -1782,8 +1825,8 @@ impl PyLiveDriver {
 ///
 /// 装配链对齐 [`PyLiveDriver`]（同一的 `host_chain` 组装），执行换成
 /// `PaperSink` 虚拟撮合：不下真实单、无 journal / resume，账面重启即重置
-/// （对齐 QuantCell paper 语义）。行情走 [`PyPaperDriver::feed_bar`] 手工灌
-/// 收市 bar（QuantCell 拉自有行情服务后逐根灌入）；接 testnet WS 的
+/// （对齐应用层 paper 语义）。行情走 [`PyPaperDriver::feed_bar`] 手工灌
+/// 收市 bar（宿主应用拉自有行情后逐根灌入）；接 testnet WS 的
 /// gateway 模式只在 Rust 侧开放，需要时再把 adapter 参数补进 `new`。
 #[pyclass(name = "PaperDriver", module = "axon_worker")]
 pub struct PyPaperDriver {

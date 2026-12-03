@@ -235,18 +235,18 @@ fn default_reconnect() -> RustReconnect {
     }
 }
 
-/// 默认 position_endpoint(与 Rust `default_position_endpoint` 一致)。
-fn default_position_endpoint() -> String {
-    "/fapi/v2/positionRisk".to_string()
-}
-
 /// Python 端 `ExchangeConfig` 完整配置。
 ///
 /// **安全:** `__repr__` **不**打印 `api_secret`,避免日志泄漏。
 /// `api_secret` 故意不暴露 getter,只走 Rust 内部使用。
 ///
+/// 品牌端点三参(position_endpoint/fapi_base_url/spot_base_url)已随
+/// ExchangeConfig 中立化整体删除——端点路由下沉 session/binance/config.rs,
+/// py 构造面不再接受这三个参数(旧签名传参会直接 TypeError,显式暴露变更,
+/// 不做静默忽略)。
+///
 /// `from_py_object`:允许 Python 端将构造好的 `ExchangeConfig` 实例传入
-/// `BinanceAdapter(config)` / `OkxAdapter(config)`。
+/// `BinanceSession` / `OkxSession`。
 #[pyclass(name = "ExchangeConfig", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyExchangeConfig {
@@ -267,8 +267,6 @@ impl PyExchangeConfig {
         rate_limit=None,
         reconnect=None,
         proxy=None,
-        position_endpoint=None,
-        fapi_base_url=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -282,8 +280,6 @@ impl PyExchangeConfig {
         rate_limit: Option<PyRateLimitConfig>,
         reconnect: Option<PyReconnectConfig>,
         proxy: Option<String>,
-        position_endpoint: Option<String>,
-        fapi_base_url: Option<String>,
     ) -> Self {
         Self {
             inner: RustConfig {
@@ -299,8 +295,6 @@ impl PyExchangeConfig {
                     .unwrap_or_else(default_rate_limit),
                 reconnect: reconnect.map(|r| r.inner).unwrap_or_else(default_reconnect),
                 proxy,
-                position_endpoint: position_endpoint.unwrap_or_else(default_position_endpoint),
-                fapi_base_url,
             },
         }
     }
@@ -341,16 +335,6 @@ impl PyExchangeConfig {
     #[getter]
     fn proxy(&self) -> Option<String> {
         self.inner.proxy.clone()
-    }
-
-    #[getter]
-    fn position_endpoint(&self) -> String {
-        self.inner.position_endpoint.clone()
-    }
-
-    #[getter]
-    fn fapi_base_url(&self) -> Option<String> {
-        self.inner.fapi_base_url.clone()
     }
 
     /// **安全:`__repr__` 不打印 `api_secret` 和 `api_key`**。
@@ -395,8 +379,6 @@ mod tests {
             None,
             None,
             None,
-            None,
-            None,
         );
         assert!(c.testnet());
         assert_eq!(c.exchange_id(), PyExchangeId::Binance);
@@ -423,8 +405,6 @@ mod tests {
             "wss://ws.okx.com:8443/ws/v5/private".into(),
             true,
             Some("pass".into()),
-            None,
-            None,
             None,
             None,
             None,

@@ -314,6 +314,8 @@ Kernel
     └── axon-monitor 指标 / 告警
 ```
 
+> 九步编排逐条拆解与订单生命周期托管契约的深度解读，见[内核深度解读](kernel-internals.md)。
+
 ## 并发模型
 
 ```text

@@ -137,6 +137,7 @@ nav:
       - Architecture Overview: user-guide/architecture.md
       - AI-Native Core Design: user-guide/ai-native-design.md
       - Strategy Development: user-guide/strategy-development.md
+      - Kernel Internals: user-guide/kernel-internals.md
       - RL Training: user-guide/rl-training.md
       - Traditional Strategy: user-guide/traditional-strategy.md
       - LLM Agent Trading:
