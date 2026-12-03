@@ -343,7 +343,7 @@ impl ExchangeGateway {
     }
 
     /// 对已过截止时刻的待确认 ACK 各发一次 `fetch_order`（持 session 锁期间只发请求，
-    /// 结果交回调用方处理——处理要改 `pending_acks` 等字段，与锁守卫的借用错开）
+    /// 拉取结果在锁释放后回填 fetched——无论成败都要改 `pending_acks`）
     fn fetch_overdue_acks(
         &mut self,
     ) -> Vec<(
@@ -355,17 +355,14 @@ impl ExchangeGateway {
             .pending_acks
             .iter_mut()
             .filter(|(_, ack)| !ack.fetched && now_ms >= ack.deadline_ms)
-            // 先置 fetched 再发请求：无论本次成败都不会再触发第二次拉取
-            .map(|(cid, ack)| {
-                ack.fetched = true;
-                (*cid, ack.symbol.clone())
-            })
+            .map(|(cid, ack)| (*cid, ack.symbol.clone()))
             .collect();
         if due.is_empty() {
             return Vec::new();
         }
         let session = self.session.blocking_lock();
-        due.into_iter()
+        let results: Vec<_> = due
+            .into_iter()
             .map(|(cid, symbol)| {
                 let result = self.runtime.block_on(
                     session
@@ -374,7 +371,24 @@ impl ExchangeGateway {
                 );
                 (cid, result)
             })
-            .collect()
+            .collect();
+        drop(session);
+        // 回填 fetched：拿到明确结果（含 -2013 查无此单）才消耗这次强拉机会；
+        // 网络类错误不消耗——下一轮 poll 还能重试，不让一次抖动把强拉机会烧掉
+        // 后就此静默（悬单标记只能由真实 -2013 产生，否则对账面失真）。
+        // ponytail: 重试无退避，交易所持续不可达时每 tick 对每条记录发一次请求；
+        // 升级路径 = PendingAck 记 attempt 次数 + 指数退避封顶。
+        for (cid, result) in &results {
+            let confirmed = match result {
+                Ok(_) => true,
+                Err(err) => is_order_not_found(err),
+            };
+            // 记录可能已被 convert_tracked 提前摘除（回报先到），get 不到属正常竞态
+            if let (true, Some(ack)) = (confirmed, self.pending_acks.get_mut(cid)) {
+                ack.fetched = true;
+            }
+        }
+        results
     }
 
     /// 交易所回报 → [`VenueUpdate`]（累计转增量），同时完成该 cid 的 ACK 待确认记录
@@ -406,14 +420,40 @@ impl LiveOrderGateway for ExchangeGateway {
     fn place(&mut self, order: &OmsOrder) -> Result<GatewayAck, String> {
         let spec = to_order_spec(order)?;
         let symbol = spec.symbol.clone();
+        let cid = spec.client_order_id;
         let ack = {
             let session = self.session.blocking_lock();
             self.runtime
                 .block_on(session.execution().submit_order(spec))
-                .map_err(|e| format!("session submit_order: {e}"))?
+                .map_err(|e| format!("session submit_order: {e}"))
+        };
+        // 下单请求失败 ≠ 交易所没受理：连接被重置 / 响应超时等 response-loss
+        // 场景下订单可能已在交易所落地。失败路径若完全不登记，对应 cid 的 WS
+        // 成交回报无人认领，影子账本与交易所漂移只能靠每 bar 纠错单硬拉。
+        // 按「命运未知」挂进同一 ACK 收敛闭环：超时强拉 → 查到 → 正常簿记；
+        // 查无（-2013）→ 悬单标记交对账。重试用同一 cid 再进本函数，insert
+        // 覆盖刷新截止时刻，语义自洽。
+        let ack = match ack {
+            Ok(ack) => ack,
+            Err(err) => {
+                tracing::warn!(
+                    cid = %cid,
+                    error = %err,
+                    "place 响应失败（命运未知）：按 ACK 收敛闭环登记，等超时强拉收敛"
+                );
+                self.pending_acks.insert(
+                    cid,
+                    PendingAck {
+                        symbol,
+                        deadline_ms: (self.clock)() + self.ack_timeout_ms,
+                        fetched: false,
+                    },
+                );
+                return Err(err);
+            }
         };
         // 登记 ACK 待确认记录：截止时刻前收到该 cid 的状态回报即完成；超过仍无
-        // 回报由 poll_ack_timeouts 按 cid 强拉一次。下单失败（无 ack）不登记。
+        // 回报由 poll_ack_timeouts 按 cid 强拉一次。
         self.pending_acks.insert(
             ack.client_order_id,
             PendingAck {
@@ -500,7 +540,7 @@ impl LiveOrderGateway for ExchangeGateway {
                     );
                 }
                 // 网络等错误：状态未知，既不算成功也不算失败——保留记录（迟到的
-                // 回报仍可完成它），但已用掉唯一一次强拉机会，不再重试
+                // 回报仍可完成它），fetched 未置位，下一轮 poll 继续重试直到收敛
                 Err(err) => tracing::warn!(
                     order_id = %cid,
                     error = %err,
@@ -1009,9 +1049,58 @@ mod tests {
         assert!(gateway.dangling_orders().is_empty());
     }
 
-    /// 超时但查单遇网络错误：状态未知——不标悬单、不产出回报，记录保留且不重试
+    /// place 响应失败（连接重置 / 响应超时等命运未知场景）：0.28.0 审查 #6——
+    /// 失败也必须登记 ACK 待确认记录（订单可能已在交易所落地），超时强拉查到
+    /// 成交时正常簿记闭环；失败臂自身绝不重新下单
     #[test]
-    fn ack_timeout_fetch_error_keeps_record_without_retry() {
+    fn place_submit_failure_still_registers_pending_ack_for_convergence() {
+        let (session, handle) = mock_session(ExchangeId::Binance);
+        let (clock, now) = mock_clock(1_000_000);
+        let mut gateway = ExchangeGateway::shared(session).unwrap().with_clock(clock);
+
+        handle.state().fail_submit = true;
+        let order = OmsOrder::new(
+            "BTC-USDT".into(),
+            OmsSide::Buy,
+            OmsOrderType::Limit,
+            Decimal::from(5),
+            Decimal::from(100),
+        );
+        assert!(gateway.place(&order).is_err(), "submit 失败应向上报错");
+
+        // 失败路径登记了命运未知的 ACK，等超时强拉收敛
+        let cid = ExchangeOrderId(order.id.0);
+        let ack = gateway
+            .pending_acks
+            .get(&cid)
+            .expect("place 失败（命运未知）也必须登记 ACK 待确认记录");
+        assert!(!ack.fetched);
+
+        // 超过截止时刻强拉：交易所实际已受理并成交 → 正常簿记闭环
+        handle.state().fail_submit = false;
+        handle.state().fetch_order_reply = FetchOrderReply::Found(rest_filled_row(cid));
+        now.store(1_006_000, Ordering::SeqCst);
+        let updates = gateway.poll_ack_timeouts();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].fill_quantity, Decimal::from(5));
+        assert!(gateway.pending_acks.is_empty(), "查到回报即收敛");
+        assert_eq!(
+            handle.state().fetch_order_calls.len(),
+            1,
+            "超时强拉恰好一次"
+        );
+        assert!(
+            handle.state().sent_orders.is_empty(),
+            "失败臂自身绝不重新下单"
+        );
+    }
+
+    /// 超时但查单遇网络错误：状态未知——不标悬单、不产出回报、绝不重新下单；
+    /// 强拉机会不被网络抖动烧掉，网络恢复后下一轮即按拉到的状态收敛
+    /// （0.28.0 审查 #8：旧语义「错误也消耗唯一机会」会让响应丢失 + 抖动的
+    /// 订单永远无法经 REST 收敛，只能等每 bar 纠错单）
+    #[test]
+    fn ack_timeout_network_error_is_retryable_until_resolved() {
         let (session, handle) = mock_session(ExchangeId::Binance);
         let (clock, now) = mock_clock(1_000_000);
         let mut gateway = ExchangeGateway::shared(session).unwrap().with_clock(clock);
@@ -1026,18 +1115,31 @@ mod tests {
         );
         assert_eq!(handle.state().fetch_order_calls.len(), 1);
 
-        // 记录保留，但已用掉唯一一次强拉机会
-        now.store(1_012_000, Ordering::SeqCst);
+        // 网络仍不可达：下一轮继续重试（机会未被消耗）
+        now.store(1_007_000, Ordering::SeqCst);
         assert!(gateway.poll_ack_timeouts().is_empty());
-        assert_eq!(
-            handle.state().fetch_order_calls.len(),
-            1,
-            "网络错误后不得反复拉单"
-        );
-        assert_eq!(handle.state().sent_orders.len(), 1);
+        assert_eq!(handle.state().fetch_order_calls.len(), 2);
 
-        // 迟到的回报仍可完成这条被保留的记录
+        // 网络恢复：同一待确认记录按拉到的终态收敛，之后不再拉
+        handle.state().fetch_order_reply = FetchOrderReply::Found(rest_filled_row(cid));
+        now.store(1_008_000, Ordering::SeqCst);
+        let updates = gateway.poll_ack_timeouts();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].fill_quantity, Decimal::from(5));
+        now.store(1_030_000, Ordering::SeqCst);
+        assert!(gateway.poll_ack_timeouts().is_empty());
+        assert_eq!(handle.state().fetch_order_calls.len(), 3);
+
+        assert_eq!(
+            handle.state().sent_orders.len(),
+            1,
+            "网络抖动不得触发重新下单（防双单）"
+        );
+        // 迟到的回报：累计量未增长 → 增量 0，不重复记账
         handle.push_message(sample_fill(cid, 5));
-        assert_eq!(gateway.poll_updates().unwrap().len(), 1);
+        assert_eq!(
+            gateway.poll_updates().unwrap()[0].fill_quantity,
+            Decimal::ZERO
+        );
     }
 }

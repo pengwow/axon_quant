@@ -459,9 +459,10 @@ impl LiveSink {
     /// 排空网关挂起的回报（会话重建对账前调用）
     ///
     /// 重连间隙的回报序列与事件流的时间交错不可信：丢弃挂起的增量回报，防止
-    /// 旧累计基准在重建后继续驱动增量记账。缺口不补——由全量快照对账把本地
-    /// 账拉回交易所真实口径。行情类消息仍按 `poll_updates` 语义转 fan-out
-    /// （丢回报不丢行情）。
+    /// 旧累计基准在重建后继续驱动增量记账。缺口不补——会话重建对账
+    /// （live_driver）把这些缺口并入差异清单**只比对不修改**，纠偏动作由
+    /// 操作员决策（见 reconcile.rs 模块文档）。行情类消息仍按 `poll_updates`
+    /// 语义转 fan-out（丢回报不丢行情）。
     pub fn drain_gateway_updates(&mut self) {
         let _ = self.gateway.poll_updates();
     }
@@ -607,6 +608,12 @@ impl LiveSink {
             .with_idempotency_key(idempotency_key);
         // 覆盖随机 id 为内核序号派生的确定性 id：journal 里的回报按 OMS 订单号
         // 匹配簿记，重演必须派生出与首跑相同的订单号才能对上回报序列。
+        //
+        // 实例命名空间约束（0.28.0 审查 #7）：deterministic 只吃本实例序号，
+        // 多个 LiveSink 同时驱动同一交易所账户会互撞 clientOrderId（固定 UUID）。
+        // 重演（ReplayGateway）会再次执行本函数派生恢复簿记，因此改动生成口径
+        // 必须先解决「nonce 持久化进 journal、重演构造恢复同一 nonce」——用进程
+        // 随机数会把恢复对账打断。当前单实例语义成立，禁改。
         order.id = OmsOrderId::deterministic(kernel_id);
         let ack = self.place_with_retry(&order)?;
         order
@@ -638,10 +645,16 @@ impl LiveSink {
         Ok(Vec::new())
     }
 
-    /// 带重试的下单：失败后复用同一个 `OmsOrder`（同一幂等键）再试一次
+    /// 带重试的下单：失败后复用同一个 `OmsOrder`（同一幂等键）再试一次。
+    /// 重试间退避 100ms：立即连打对瞬时限流 / 网络抖动几乎必然再败。
+    /// ponytail: 未解析交易所 RateLimited 响应的 wait_ms 做精确退避（当前
+    /// 错误面无该信息），升级路径是错误面透出建议等待时长后按其退避。
     fn place_with_retry(&mut self, order: &OmsOrder) -> Result<GatewayAck, KernelError> {
         let mut last_error = String::new();
         for attempt in 1..=PLACE_ATTEMPTS {
+            if attempt > 1 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             match self.gateway.place(order) {
                 Ok(ack) => return Ok(ack),
                 Err(err) => {
@@ -696,8 +709,13 @@ impl LiveSink {
     /// 扩容语义（`add_fill_replay`）；实时 poll 传 false，走严格钳制。
     fn apply_update(&mut self, update: VenueUpdate, replay: bool, out: &mut Vec<Event>) {
         let Some(order) = self.orders.get(&update.order_id) else {
+            // 无法纳入簿记的回报保留完整线索（状态 / 成交量）：多半源于下单
+            // 失败但交易所实际受理（response-loss）。影子账本会随后被纠错逻辑
+            // 拉回，但这里必须留下人工可查的痕迹，不能无声吞掉
             tracing::warn!(
                 order_id = %update.order_id,
+                status = ?update.status,
+                fill_quantity = %update.fill_quantity,
                 "live sink: 回报对应订单不在簿记中，丢弃"
             );
             return;

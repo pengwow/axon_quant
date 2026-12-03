@@ -53,6 +53,9 @@ pub(crate) struct MockExchange {
     pub fetch_order_calls: Vec<OrderRef>,
     /// `fetch_order` 的脚本化应答（默认「订单不存在」，与未接线时的失败态一致）
     pub fetch_order_reply: FetchOrderReply,
+    /// 下单失败开关：true 时 submit_order 返回连接类错误（演练 place 响应
+    /// 失败即「命运未知」场景）
+    pub fail_submit: bool,
     /// 测试注入「交易所侧」消息的发送端
     message_tx: mpsc::Sender<WsMessage>,
     /// 测试注入统一事件口（`ExchangeEvent`）的发送端克隆
@@ -166,17 +169,20 @@ impl ExchangeSession for MockSession {
     }
 
     fn capabilities(&self) -> CapabilitySet {
-        // 披露面 = mock 真实提供的行为面（执行域动作 + 事件注入 + 账户快照读）
+        // 披露面 = mock 真实提供的行为面（执行域动作 + 事件注入 + 账户快照读）。
+        // 0.28.0 审查 #13：amend_order 报「不支持」却披露 true、account_view
+        // 可用却披露 false 的错位已翻正，与真实 STAGE1_CAPABILITIES 同口径。
         CapabilitySet {
             user_events: true,
-            amend: true,
+            // amend_order 未实现，按实现如实披露
+            amend: false,
             cancel_batch: true,
             cancel_all: true,
             fetch_order: true,
             order_book: false,
             mark_price_stream: false,
             derivatives_data: false,
-            account_view: false,
+            account_view: true,
         }
     }
 
@@ -268,6 +274,12 @@ impl MarketDataStream for MockSession {
 #[async_trait]
 impl Execution for MockSession {
     async fn submit_order(&self, spec: OrderSpec) -> Result<SubmitAck, ExchangeError> {
+        // 连接类错误（非业务拒绝）：place 响应失败语义在场
+        if self.inner.lock().unwrap().fail_submit {
+            return Err(ExchangeError::ConnectionFailed(
+                "mock submit_order failure (response loss)".into(),
+            ));
+        }
         // 对齐旧 send_order：只记录不成交，回执透传 client id（venue 号恒 None）
         let order = order_from_spec(spec)?;
         let client_order_id: ClientOrderId = order.client_order_id;
@@ -486,6 +498,7 @@ pub(crate) fn mock_session(
         ohlcv: Vec::new(),
         fetch_order_calls: Vec::new(),
         fetch_order_reply: FetchOrderReply::NotFound,
+        fail_submit: false,
         message_tx,
         // 句柄侧的注入端与会话侧 event_sink() 同源同通道
         event_tx: event_tx.clone(),
