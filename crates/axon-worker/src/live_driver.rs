@@ -53,7 +53,7 @@ use axon_oms::{AccountingMode, Position as OmsPosition};
 use axon_risk::RiskConfig;
 
 use crate::backtest::instrument_key_for;
-use crate::book_sampler::{BookSampler, SharedBook};
+use crate::book_sampler::{BookRecorder, BookSampler, SharedBook};
 use crate::exchange_gateway::ExchangeGateway;
 use crate::live_sink::LiveSink;
 use crate::pump::{Gap, KernelPump};
@@ -118,6 +118,8 @@ pub struct LiveDriver {
     books: HashMap<Instrument, SharedBook>,
     /// 簿取样与 TTL 状态
     book_sampler: BookSampler,
+    /// 可选 JSONL 簿录制器
+    book_recorder: Option<BookRecorder>,
     /// start 成功后的引擎句柄，上层经它回灌当日盈亏（联动熔断）/ 跨日清零
     risk_handle: Option<RiskHandle>,
     /// 起跑时对交易所残留持仓的策略（Adopt 接管 / Reject 拒绝）
@@ -203,6 +205,7 @@ impl LiveDriver {
             event_risk_limits: None,
             books: HashMap::new(),
             book_sampler: BookSampler::default(),
+            book_recorder: None,
             existing_positions,
             min_notional: 0.0,
             event_rx,
@@ -230,6 +233,17 @@ impl LiveDriver {
     /// resume 恢复路径不装配策略，因此该配置不影响恢复对账语义。
     pub fn set_event_risk_limits(&mut self, limits: EventRiskLimits) {
         self.event_risk_limits = Some(limits);
+    }
+
+    /// 启用盘口 JSONL 录制（追加写；仅 seq 推进时记录）。打开失败返回错误，
+    /// 写入过程中失败只熔断录制，不影响交易。
+    pub fn with_book_recording(
+        mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, String> {
+        let recorder = BookRecorder::open(path).map_err(|e| format!("打开簿录制文件失败: {e}"))?;
+        self.book_recorder = Some(recorder);
+        Ok(self)
     }
 
     /// 非消耗版装配（pyo3 绑定层复用）：设置单笔订单最小名义价值预检（USDT，0 = 关闭）
@@ -555,25 +569,14 @@ impl LiveDriver {
             )?;
         }
         // 3. 步进消化（含上一 tick 回流的回报事件）
-        // 3.05 先取样完整簿注入 ctx：try_read 失败的品种本拍不更新（不阻塞），
-        // 超过 TTL 的旧簿移除，避免策略拿陈旧 mid 做定价/风控。
-        let now = std::time::Instant::now();
-        for (instrument, book) in &self.books {
-            let key = format!("{}/{}", instrument.base(), instrument.quote());
-            if let Some(snapshot) = self.book_sampler.sample(&key, book, now) {
-                kernel.set_book_snapshot(instrument.clone(), snapshot);
-            }
-        }
-        for key in self.book_sampler.expired_keys(now) {
-            if let Some((instrument, _)) = self
-                .books
-                .iter()
-                .find(|(inst, _)| format!("{}/{}", inst.base(), inst.quote()) == key)
-            {
-                kernel.remove_book(instrument);
-            }
-            // 不 forget：保留 tombstone，直至 last_update_id 前进才重新激活。
-        }
+        // 3.05 取样完整簿注入 ctx（try_read 失败不阻塞）；录制仅在 seq 推进时写。
+        self.book_sampler.sync_to_kernel(
+            kernel,
+            &self.books,
+            std::time::Instant::now(),
+            |inst| format!("{}/{}", inst.base(), inst.quote()),
+            self.book_recorder.as_mut(),
+        );
         while kernel.step().map_err(kerr)? {}
         // 3.5 统一事件口：SessionRebuilt 触发排空 + 全量对账，账户域事件上
         //    缓存，Order 回报直通簿记（自由函数：调用点把 self 拆成不相交字段借用）

@@ -21,7 +21,7 @@
 //! | journal / resume | 必挂 / 守卫对账 | 无（重启即重置） |
 //! | gateway 归属 | start 时 move 进 sink | 常驻 self（sink 不下单，直连无意义） |
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -41,6 +41,7 @@ use axon_kernel::{
 use axon_risk::RiskConfig;
 
 use crate::backtest::instrument_key_for;
+use crate::book_sampler::{BookRecorder, BookSampler, SharedBook};
 use crate::exchange_gateway::ExchangeGateway;
 use crate::live_sink::LiveOrderGateway;
 use crate::pump::{Gap, KernelPump};
@@ -86,6 +87,14 @@ pub struct PaperDriver {
     risk: Option<(RiskConfig, Option<f64>)>,
     /// 事件驱动额外限制（频率/价格带）；仅在注入 risk 时生效
     event_risk_limits: Option<EventRiskLimits>,
+    /// 各品种完整簿句柄（gateway 模式订阅；失败的品种不在表中）
+    books: HashMap<Instrument, SharedBook>,
+    /// 簿取样与 TTL
+    book_sampler: BookSampler,
+    /// 可选 JSONL 录制器
+    book_recorder: Option<BookRecorder>,
+    /// 可选文件簿回放（与 gateway 互斥；feed_bar 模式可同时使用）
+    book_replay: Option<crate::book_replay::FileBookReplay>,
     /// start 成功后的引擎句柄，上层经它回灌当日盈亏（联动熔断）/ 跨日清零
     risk_handle: Option<RiskHandle>,
 }
@@ -139,6 +148,10 @@ impl PaperDriver {
             risk: None,
             risk_handle: None,
             event_risk_limits: None,
+            books: HashMap::new(),
+            book_sampler: BookSampler::default(),
+            book_recorder: None,
+            book_replay: None,
         })
     }
 
@@ -169,13 +182,63 @@ impl PaperDriver {
 
     /// 连接交易所并订阅品种（gateway 模式；失败时网关保留可重试）
     pub fn connect(&mut self) -> Result<(), String> {
-        match self.gateway.as_mut() {
+        let outcome = match self.gateway.as_mut() {
             Some(gateway) => gateway
                 .connect_sync()
                 .and_then(|()| gateway.subscribe(&self.symbols, &self.config.interval)),
             // feed_bar 模式无外部资源
-            None => Ok(()),
+            None => return Ok(()),
+        };
+        if outcome.is_ok()
+            && let Some(gateway) = self.gateway.as_ref()
+        {
+            // 簿订阅是增强项：失败只告警，不影响 bar 主流程。
+            for symbol in &self.symbols {
+                match gateway.subscribe_book(symbol) {
+                    Ok(book) => {
+                        let instrument = self
+                            .config
+                            .instrument_mode
+                            .instrument(&instrument_key_for(&symbol.0));
+                        self.books.insert(instrument, book);
+                    }
+                    Err(err) => tracing::warn!(
+                        %err, symbol = %symbol.0,
+                        "paper 簿订阅失败，策略簿视图不可用"
+                    ),
+                }
+            }
         }
+        outcome
+    }
+
+    /// 启用盘口 JSONL 录制（追加写；仅 seq 推进时记录）。
+    pub fn with_book_recording(
+        mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, String> {
+        let recorder = BookRecorder::open(path).map_err(|e| format!("打开簿录制文件失败: {e}"))?;
+        self.book_recorder = Some(recorder);
+        Ok(self)
+    }
+
+    /// 启用 JSONL 簿文件回放。与 gateway 实时簿互斥（同时设置返回 Err）；
+    /// `rows_per_tick` 为每拍推进的最大有效记录数（0 按 1 处理）。
+    pub fn with_book_replay(
+        mut self,
+        path: impl AsRef<std::path::Path>,
+        rows_per_tick: usize,
+    ) -> Result<Self, String> {
+        if self.gateway.is_some() {
+            return Err("簿文件回放不能与 gateway 实时行情同时使用".to_string());
+        }
+        let replay = crate::book_replay::FileBookReplay::open(
+            path,
+            self.config.instrument_mode,
+            rows_per_tick,
+        )?;
+        self.book_replay = Some(replay);
+        Ok(self)
     }
 
     /// 起跑：建内核（PaperSink 虚拟撮合）、注册策略宿主
@@ -282,6 +345,55 @@ impl PaperDriver {
         }
         // 4. 步进消化（补灌事件按收市时刻入队，EventQueue 天然把它们插到正确
         //    历史位置；多品种时栅栏未齐则本轮空转，等待后续 bar）
+        // 3.5 先取样完整簿注入（live/paper 共用逻辑），再步进。
+        self.book_sampler.sync_to_kernel(
+            kernel,
+            &self.books,
+            std::time::Instant::now(),
+            |inst| format!("{}/{}", inst.base(), inst.quote()),
+            self.book_recorder.as_mut(),
+        );
+        // 3.6 文件回放：每拍推进 N 条，注入完整簿并构造 quote 触发事件。
+        // 复用 MarketDataPayload::OrderBookSnapshot 仅作回调触发器；kernel
+        // 不会用它覆盖簿或更新最新价（簿由 set_book_snapshot 显式注入）。
+        if let Some(replay) = self.book_replay.as_mut() {
+            for (instrument, snapshot) in replay.poll_batch() {
+                let ts = axon_core::Timestamp::from_nanos(snapshot.timestamp);
+                let bids = snapshot
+                    .bids
+                    .iter()
+                    .map(|level| {
+                        axon_core::OrderBookLevel::new(
+                            axon_core::Price::from_f64(level.price),
+                            axon_core::Quantity::from_f64(level.quantity),
+                        )
+                    })
+                    .collect();
+                let asks = snapshot
+                    .asks
+                    .iter()
+                    .map(|level| {
+                        axon_core::OrderBookLevel::new(
+                            axon_core::Price::from_f64(level.price),
+                            axon_core::Quantity::from_f64(level.quantity),
+                        )
+                    })
+                    .collect();
+                kernel.set_book_snapshot(instrument.clone(), snapshot);
+                let event = Event::MarketData(MarketDataEvent::with_instrument(
+                    0,
+                    ts,
+                    instrument,
+                    MarketDataPayload::OrderBookSnapshot(axon_core::OrderBookSnapshot {
+                        timestamp: ts,
+                        bids,
+                        asks,
+                    }),
+                ));
+                // 回放事件可由文件重建，不写 journal，避免污染崩溃恢复输入。
+                kernel.enqueue_in_memory(event);
+            }
+        }
         while kernel.step().map_err(kerr)? {}
         // 5. PaperSink::poll 恒空，保持与 LiveDriver 相同的 tick 收尾节奏
         kernel.poll_external().map_err(kerr)
@@ -816,5 +928,57 @@ mod tests {
                 .is_empty(),
             "止损后应空仓"
         );
+    }
+
+    /// 回放的完整链路：JSONL → ctx.books 注入 → on_quote 回调。
+    #[test]
+    fn book_replay_drives_quote_callback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct QuoteCount(Arc<AtomicUsize>);
+        impl StrategyHost for QuoteCount {
+            fn name(&self) -> &str {
+                "quote-count"
+            }
+            fn on_event(&mut self, _ev: &BarClosedEvent<'_>, _ctx: &HostCtx) -> Vec<OrderIntent> {
+                Vec::new()
+            }
+            fn on_quote(
+                &mut self,
+                ev: &axon_kernel::QuoteEvent<'_>,
+                ctx: &HostCtx,
+            ) -> Vec<OrderIntent> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(ev.book.best_bid(), Some(99.0));
+                assert!(ctx.books.contains_key(ev.instrument));
+                Vec::new()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("books.jsonl");
+        let line = serde_json::json!({
+            "version": 1,
+            "instrument": "BTC/USDT",
+            "ts_ns": START,
+            "sequence": 5,
+            "bids": [{"price": 99.0, "quantity": 3.0}],
+            "asks": [{"price": 101.0, "quantity": 4.0}]
+        });
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+
+        let mut driver = PaperDriver::new(None, paper_config(), vec!["BTCUSDT".into()])
+            .expect("构造")
+            .with_book_replay(&path, 1)
+            .expect("回放");
+        let count = Arc::new(AtomicUsize::new(0));
+        driver
+            .start(vec![Box::new(QuoteCount(count.clone()))])
+            .expect("start");
+        driver.tick().expect("tick 应成功");
+        assert_eq!(count.load(Ordering::SeqCst), 1, "每行记录触发一次 quote");
+        // EOF 后再 tick 不产生新回调
+        driver.tick().expect("EOF 后 tick 仍成功");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 }

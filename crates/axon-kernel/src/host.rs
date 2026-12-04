@@ -77,20 +77,24 @@ pub struct HostCtx {
 /// 与 `axon_core::OrderBookSnapshot` 的区别：本类型是 kernel 侧的**限档值对象**，
 /// 不依赖交易所实现，也不要求策略持锁。由 worker 装配层从实时簿转换后注入
 /// `HostCtx.books`；回测/无簿时为空 map。
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct BookSnapshot {
-    /// 快照时间戳（纳秒，交易所事件时间）
+    /// 快照时间戳（纳秒，交易所事件时间；回放文件中即记录 ts）
+    #[serde(default)]
     pub timestamp: i64,
     /// 买盘前 N 档，价格降序
+    #[serde(default)]
     pub bids: Vec<BookLevel>,
     /// 卖盘前 N 档，价格升序
+    #[serde(default)]
     pub asks: Vec<BookLevel>,
     /// 源簿序列号（交易所 depthUpdate 的最后更新序号；无则 None）
+    #[serde(default)]
     pub sequence: Option<u64>,
 }
 
 /// 盘口单档
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BookLevel {
     /// 价格
     pub price: f64,

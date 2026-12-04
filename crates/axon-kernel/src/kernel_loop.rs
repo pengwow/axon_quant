@@ -277,6 +277,13 @@ impl Kernel {
         Ok(())
     }
 
+    /// 入队但不写 journal。仅用于本地文件回放等"可随时重建、不属于崩溃恢复
+    /// 输入"的事件；真实交易所/历史 bar 输入仍必须走 [`Self::enqueue_external`]。
+    #[doc(hidden)]
+    pub fn enqueue_in_memory(&mut self, ev: Event) {
+        self.queue.push(ev);
+    }
+
     /// 把历史帧展开成收市 `BarClosed` 事件压入队列
     ///
     /// 事件时间戳 = 帧时间戳 + 周期（**收市时刻**，防前视）；生命周期再把引擎

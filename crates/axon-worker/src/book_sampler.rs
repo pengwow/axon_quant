@@ -5,11 +5,112 @@
 //! 避免把交易所 depth 增量误当全量快照。
 
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axon_kernel::{BookLevel, BookSnapshot};
 use tokio::sync::RwLock;
+
+/// 录制格式版本；文件每行一个独立 JSON 对象，便于流式追加/逐行回放。
+pub const BOOK_RECORD_VERSION: u8 = 1;
+
+/// JSONL 录制行（v1）。instrument 使用 `BASE/QUOTE`，由 InstrumentMode 还原。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct BookRecordV1 {
+    /// 格式版本，当前固定为 1
+    pub version: u8,
+    /// 品种 key，例如 `BTC/USDT`
+    pub instrument: String,
+    /// 快照时间戳（纳秒）
+    pub ts_ns: i64,
+    /// 源簿序号
+    #[serde(default)]
+    pub sequence: Option<u64>,
+    /// 买盘（价格降序）
+    #[serde(default)]
+    pub bids: Vec<BookLevel>,
+    /// 卖盘（价格升序）
+    #[serde(default)]
+    pub asks: Vec<BookLevel>,
+}
+
+impl BookRecordV1 {
+    /// 从 kernel 快照构造记录
+    pub fn from_snapshot(instrument: &str, snapshot: &BookSnapshot) -> Self {
+        Self {
+            version: BOOK_RECORD_VERSION,
+            instrument: instrument.to_string(),
+            ts_ns: snapshot.timestamp,
+            sequence: snapshot.sequence,
+            bids: snapshot.bids.clone(),
+            asks: snapshot.asks.clone(),
+        }
+    }
+
+    /// 转回 kernel 快照；版本不符返回错误
+    pub fn into_snapshot(self) -> Result<(String, BookSnapshot), String> {
+        if self.version != BOOK_RECORD_VERSION {
+            return Err(format!(
+                "不支持的簿录制版本 {}（当前支持 {BOOK_RECORD_VERSION}）",
+                self.version
+            ));
+        }
+        Ok((
+            self.instrument,
+            BookSnapshot {
+                timestamp: self.ts_ns,
+                bids: self.bids,
+                asks: self.asks,
+                sequence: self.sequence,
+            },
+        ))
+    }
+}
+
+/// 追加式 JSONL 录制器。
+///
+/// 写盘失败只熔断自身（`failed=true`），不向交易循环传播错误：盘口录制是
+/// 观测/研究能力，不能因此中断 paper/live 主流程。
+pub struct BookRecorder {
+    writer: Option<BufWriter<File>>,
+    /// 已写入行数（成功）
+    pub written: u64,
+}
+
+impl BookRecorder {
+    /// 打开/创建追加文件；打开失败返回 Err（装配期可提示配置错误）。
+    pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        Ok(Self {
+            writer: Some(BufWriter::new(file)),
+            written: 0,
+        })
+    }
+
+    /// 追加一条记录；失败后关闭 writer 并返回 false（调用方只告警一次）。
+    pub fn record(&mut self, record: &BookRecordV1) -> bool {
+        let Some(writer) = self.writer.as_mut() else {
+            return false;
+        };
+        let ok = (|| -> Result<(), Box<dyn std::error::Error>> {
+            serde_json::to_writer(&mut *writer, record)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+            Ok(())
+        })()
+        .is_ok();
+        if ok {
+            self.written += 1;
+        } else {
+            // 丢弃 writer，避免每 tick 重复失败/刷屏；文件句柄随 drop 关闭。
+            self.writer = None;
+        }
+        ok
+    }
+}
 
 /// 策略可见档数上限（每侧）：覆盖 top-of-book 与浅层不平衡特征。
 pub const BOOK_DEPTH_LIMIT: usize = 20;
@@ -96,9 +197,46 @@ impl BookSampler {
             .collect()
     }
 
-    /// 清理已移除品种的记录
+    /// 清理已移除品种的记录（仅在确定不再订阅时使用；TTL 场景应保留
+    /// tombstone，见 [`Self::sample`]）。
     pub fn forget(&mut self, key: &str) {
         self.last_progress.remove(key);
+    }
+
+    /// 共享的"取样→注入 kernel→过期清理"流程，paper/live 每拍调用。
+    ///
+    /// `key_of` 由调用方提供（通常 `BASE/QUOTE`），避免本模块依赖具体
+    /// Instrument 格式化方式。`recorder` 可选：仅在 seq 首次出现或推进时
+    /// 追加一行；录制失败熔断但不影响交易。
+    pub fn sync_to_kernel(
+        &mut self,
+        kernel: &mut axon_kernel::Kernel,
+        books: &HashMap<axon_core::Instrument, SharedBook>,
+        now: Instant,
+        mut key_of: impl FnMut(&axon_core::Instrument) -> String,
+        mut recorder: Option<&mut BookRecorder>,
+    ) {
+        for (instrument, book) in books {
+            let key = key_of(instrument);
+            let before_seq = self.last_progress.get(&key).map(|(seq, _)| *seq);
+            let Some(snapshot) = self.sample(&key, book, now) else {
+                continue;
+            };
+            let progressed = before_seq != snapshot.sequence;
+            if progressed && let Some(recorder) = recorder.as_deref_mut() {
+                let record = BookRecordV1::from_snapshot(&key, &snapshot);
+                if !recorder.record(&record) {
+                    tracing::warn!(instrument = %key, "簿录制写盘失败，已停止录制（不影响交易）");
+                }
+            }
+            kernel.set_book_snapshot(instrument.clone(), snapshot);
+        }
+        for key in self.expired_keys(now) {
+            if let Some((instrument, _)) = books.iter().find(|(inst, _)| key_of(inst) == key) {
+                kernel.remove_book(instrument);
+            }
+            // 不 forget：保留 tombstone，直至 seq 前进（见 sample）。
+        }
     }
 }
 
@@ -132,6 +270,53 @@ mod tests {
             last_update_id: 42,
             first_usable_update_id: 1,
         }))
+    }
+
+    #[test]
+    fn record_v1_serde_roundtrip_and_version_check() {
+        let snapshot = BookSnapshot {
+            timestamp: 123,
+            bids: vec![BookLevel {
+                price: 100.0,
+                quantity: 2.0,
+            }],
+            asks: vec![BookLevel {
+                price: 101.0,
+                quantity: 3.0,
+            }],
+            sequence: Some(9),
+        };
+        let record = BookRecordV1::from_snapshot("BTC/USDT", &snapshot);
+        let json = serde_json::to_string(&record).expect("序列化");
+        assert!(json.contains("\"version\":1"));
+        let parsed: BookRecordV1 = serde_json::from_str(&json).expect("反序列化");
+        let (key, back) = parsed.into_snapshot().expect("版本正确");
+        assert_eq!(key, "BTC/USDT");
+        assert_eq!(back, snapshot);
+
+        let mut bad = record.clone();
+        bad.version = 99;
+        assert!(bad.into_snapshot().is_err());
+    }
+
+    #[test]
+    fn recorder_appends_and_survives_bad_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("books.jsonl");
+        let mut recorder = BookRecorder::open(&path).expect("打开录制");
+        let snapshot = BookSnapshot {
+            timestamp: 1,
+            bids: vec![],
+            asks: vec![],
+            sequence: Some(1),
+        };
+        assert!(recorder.record(&BookRecordV1::from_snapshot("BTC/USDT", &snapshot)));
+        assert_eq!(recorder.written, 1);
+        let content = std::fs::read_to_string(&path).expect("读取");
+        assert_eq!(content.lines().count(), 1);
+
+        // 路径是目录：打开阶段报错（装配期可提示），不会 panic。
+        assert!(BookRecorder::open(dir.path()).is_err());
     }
 
     #[test]
