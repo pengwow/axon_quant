@@ -12,7 +12,7 @@
 策略产出意图之后，订单的登记、撮合入账与状态流转都不归策略管。一句话回答：订单生命周期由 `ExecutionSink` 及其背后的执行 / 账务层接管，策略只持有意图，详见 **§3 / §4**。
 
 **③ "事件驱动"的准确含义是什么？**
-不是轮询，也不是策略回调里直接下单。一句话回答："事件驱动"指主回路由 `EventQueue` 按"bar 收市"事件推进，Host 只对已收市的 bar 产出意图，精确含义见 **§5**。
+不是轮询，也不是策略回调里直接操作订单/账务。一句话回答："事件驱动"指主回路由 `EventQueue` 推进；收市 bar 触发主决策，实时 tick/quote 与订单/成交回报可触发可选回调，但所有意图仍统一经内核与 sink 提交，精确含义见 **§5**。
 
 ## 主回路与九步编排
 
@@ -107,7 +107,7 @@ Python 侧的宿主契约很薄：自定义策略**无需继承任何基类**，
 from axon_quant import worker
 
 class DualMAStrategy:
-    """最小宿主策略：收市 bar 进、意图出。无订单对象、无回调。"""
+    """最小宿主策略：收市 bar 进、意图出；不持有订单，也不实现可选回调。"""
 
     def __init__(self, fast=10, slow=30):
         self.fast, self.slow = fast, slow
@@ -129,10 +129,10 @@ kernel = worker.Kernel(initial_cash=100_000.0)
 kernel.add_strategy(DualMAStrategy(), name="dual_ma", symbol="BTC/USDT")
 # bars_by_symbol 构造示例见 modules.md 的 axon-worker 章节；states_by_symbol 注入同口径
 result = kernel.run(bars_by_symbol={"BTC/USDT": bars})
-# 成交结果不经回调送达：下一次 on_bar 拿到的 bar 与内核回填的账面(持仓/权益)即最新事实
+# 本例未实现 on_fill：下一次 on_bar 拿到的 bar 与内核回填的账面(持仓/权益)即最新事实
 ```
 
-本示例与 [strategy-development.md](strategy-development.md) 的示例视点不同——那里讲怎么写策略，这里强调**宿主契约面**：只产意图、不持有订单、无回调。示例刻意保持最小，更复杂的用法（RL / LLM 宿主）见 [modules.md](modules.md) 的 `axon-worker` 与 `axon-strategy` 章节。
+本示例与 [strategy-development.md](strategy-development.md) 的示例视点不同——那里讲怎么写策略，这里强调**宿主契约面**：只产意图、不持有订单；可选回调在本例中均未实现（默认空实现）。示例刻意保持最小，更复杂的用法（RL / LLM 宿主）见 [modules.md](modules.md) 的 `axon-worker` 与 `axon-strategy` 章节。
 
 ## 订单生命周期由内核托管
 
@@ -195,7 +195,7 @@ pub trait StrategyHost: Send {
 
 另一种常见交易引擎范式把订单对象交给策略持有：引擎把回执事件（已提交 / 部分成交 / 全部成交 / 已拒绝）作为回调推给策略，订单状态机由策略自记自管，执行细节因此成为策略代码的一部分。本内核选择的是意图式契约：策略表达目标，内核答账——理由见 §4。
 
-## 为什么不做回调
+## 为什么以 bar 决策为主、回调只做辅助
 
 ### 理由一：AI 策略不是订单事件的消费者
 
@@ -219,10 +219,10 @@ pub trait StrategyHost: Send {
 
 ### 代价与边界
 
-这个取舍不是免费的：意图式契约牺牲了"对成交事件立即反应"的能力。做市追价、冰山补单这类 bar 内才有意义的动作，只能等下一 bar 重新决策，或用限价意图（`OrderSpec.price`）近似表达。分两种情形回答"代价多大"：
+这个取舍不是免费的：bar 决策仍是主路径，但内核已提供可选的 `on_trade` / `on_quote` / `on_order` / `on_fill` 只读事件回调，默认空实现，重演期不触发；回调返回的意图仍走同一提交与风控口，`SetTarget` 延迟到 bar 末执行。做市追价、盘口特征、成交后反应因此可以在不接管订单状态机的前提下实现。边界是：回调里不能持有/修改订单对象、不能自记第二份 OMS，也不能绕过内核直接改仓；tick/quote 回调只在实时/paper 路径提供，历史回测的逐笔回放不在当前范围。
 
-- **bar 周期 = 决策周期**（本仓库默认形态）时，代价约等于零——决策本来就发生在收市 bar 之后，"下一 bar 再反应"与回调范式在实际时序上的差距被限制在同一根 bar 内；
-- **bar 内触发**（tick 级追价、盘口事件驱动）确实是意图式契约的边界。这条路属于内核与簿记层未来的扩展方向，不是策略层权限——下沉到内核才能继续保住上面四条理由。
+- **bar 周期 = 决策周期**（本仓库默认形态）时，bar 目标决策的代价约等于零——决策本来就发生在收市 bar 之后；
+- **bar 内触发**（tick 级追价、盘口事件驱动）走上述可选回调，但订单与账务仍由内核/sink 单点托管。需要多档历史簿、L3 逐笔撮合或回调内同步 rebalance 的策略，仍超出当前契约。
 
 ## "事件驱动"的分层语义
 
@@ -237,9 +237,9 @@ pub trait StrategyHost: Send {
 | ADR 0001（`docs/zh/adr/0001-rust-as-core-language.md`） | "AXON 是一个事件驱动的交易引擎，对延迟、吞吐和内存安全有极高要求" | 同上 |
 | — | **调度层 ✔** | `EventQueue` 二叉堆按时间戳驱动（攒齐 `GridFrame` 才触发一轮生命周期）+ journal 确定性重演 + resume 对账 |
 | — | **撮合层 ✔** | `crates/axon-backtest` 的 `BacktestEngine` 订单事件主循环（`order_submitted` / `order_cancelled` / `order_modified` / `fill`） |
-| — | **策略层 = 有意取舍** | bar 级目标决策（`on_bar → OrderIntent`），不订阅订单回执，理由见 §4 |
+| — | **策略层 = 有意取舍** | bar 级目标决策为主（`on_bar → OrderIntent`），可选 tick/quote/order/fill 只读回调；订单状态机仍由内核托管，理由见 §4 |
 
-这个映射不是本文的解读发挥——README 引言自带的策略范式说明已经写明（README_CN 原话）："事件驱动体现在调度层（EventQueue 主回路 + journal 确定性重演）与撮合层（`BacktestEngine` 订单事件）；订单生命周期由内核托管，不向策略开放事件回调"。与 §3 / §4 是同一口径。
+这个映射与 README 引言的策略范式说明一致：事件驱动体现在调度层（EventQueue 主回路 + journal 确定性重演）与撮合层（`BacktestEngine` 订单事件）；订单生命周期与账务由内核统一托管，策略侧只接收只读事件视图并返回意图。与 §3 / §4 是同一口径。
 
 ### 与自身演进路线的关系
 

@@ -14,7 +14,7 @@ English | **[中文](./README_CN.md)**
 
 > An event-driven trading engine for quantitative trading and reinforcement learning. Designed from the ground up with AI at its core, rather than "bolting on" ML modules to a traditional quant system.
 >
-> Strategy paradigm note: strategies are written as bar-level target decisions (`on_bar → Action`); the event-driven design lives in the scheduling layer (EventQueue main loop + deterministic journal replay) and the matching layer (`BacktestEngine` order events). Order lifecycle is managed by the kernel and not exposed to strategy callbacks.
+> Strategy paradigm note: strategies are primarily written as bar-level target decisions (`on_bar → Action`), with optional `on_trade` / `on_quote` / `on_order` / `on_fill` callbacks. The event-driven design lives in the scheduling layer (EventQueue main loop + deterministic journal replay) and the matching layer (`BacktestEngine` order events). The kernel owns order state and accounting; callbacks receive read-only event views and return intents instead of handing order objects to the strategy.
 
 Rust core for high-performance, Python interface for RL training, one codebase for the complete pipeline from backtesting to production.
 

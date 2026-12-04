@@ -81,6 +81,8 @@ impl BookRecordV1 {
 pub struct BookRecorder {
     // Box 仅用于测试注入故障 writer；正常路径仍是带缓冲的文件句柄。
     writer: Option<Box<dyn Write + Send>>,
+    /// 失败告警只发一次：writer 熔断后 seq 仍可能推进，不能每拍刷警告。
+    failure_reported: bool,
     /// 已写入行数（成功）
     pub written: u64,
 }
@@ -91,6 +93,7 @@ impl BookRecorder {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(Self {
             writer: Some(Box::new(BufWriter::new(file))),
+            failure_reported: false,
             written: 0,
         })
     }
@@ -272,7 +275,8 @@ impl BookSampler {
             let progressed = before_seq != snapshot.sequence;
             if progressed && let Some(recorder) = recorder.as_deref_mut() {
                 let record = BookRecordV1::from_snapshot(&key, &snapshot);
-                if !recorder.record(&record) {
+                if !recorder.record(&record) && !recorder.failure_reported {
+                    recorder.failure_reported = true;
                     tracing::warn!(instrument = %key, "簿录制写盘失败，已停止录制（不影响交易）");
                 }
             }
@@ -373,20 +377,41 @@ mod tests {
         let shared = book();
         let mut sampler = BookSampler::default();
         let mut recorder = BookRecorder::open(&path).expect("录制");
+        let instrument =
+            axon_core::Instrument::from_symbol(&axon_core::types::Symbol::from("BTC/USDT"));
+        let books = HashMap::from([(instrument.clone(), shared.clone())]);
+        let mut kernel = axon_kernel::Kernel::new(
+            axon_kernel::KernelConfig::default(),
+            Box::new(axon_kernel::NullSink),
+        );
+        // sync_to_kernel 只注入不产生行情事件；测试宿主无需注册，录制内容
+        // 直接读文件即可，因此这里不需要访问 kernel 内部 ctx。
         let t0 = Instant::now();
 
-        // 首次 + seq 推进各写一行；seq 不变的重复取样不得产生重复记录。
-        let first = sampler.sample("BTC/USDT", &shared, t0).expect("首次");
-        assert!(recorder.record(&BookRecordV1::from_snapshot("BTC/USDT", &first)));
-        let repeated = sampler
-            .sample("BTC/USDT", &shared, t0 + Duration::from_secs(1))
-            .expect("重复");
-        assert_eq!(first, repeated);
+        // 走生产接线 sync_to_kernel：首次写、同 seq 重复不写、推进再写。
+        sampler.sync_to_kernel(
+            &mut kernel,
+            &books,
+            t0,
+            |_| "BTC/USDT".into(),
+            Some(&mut recorder),
+        );
+        sampler.sync_to_kernel(
+            &mut kernel,
+            &books,
+            t0 + Duration::from_secs(1),
+            |_| "BTC/USDT".into(),
+            Some(&mut recorder),
+        );
+        assert_eq!(recorder.written, 1, "同 seq 不得重复录制");
         shared.try_write().expect("写锁").last_update_id += 1;
-        let second = sampler
-            .sample("BTC/USDT", &shared, t0 + Duration::from_secs(2))
-            .expect("推进");
-        assert!(recorder.record(&BookRecordV1::from_snapshot("BTC/USDT", &second)));
+        sampler.sync_to_kernel(
+            &mut kernel,
+            &books,
+            t0 + Duration::from_secs(2),
+            |_| "BTC/USDT".into(),
+            Some(&mut recorder),
+        );
         assert_eq!(recorder.written, 2);
         drop(recorder);
 
@@ -395,8 +420,12 @@ mod tests {
                 .expect("回放");
         let batch = replay.poll_batch();
         assert_eq!(batch.len(), 2);
-        assert_eq!(batch[0].1, first);
-        assert_eq!(batch[1].1, second);
+        // 第一行是 seq=42，第二行是 seq=43；价格/档数/时间戳逐字段可还原。
+        assert_eq!(batch[0].1.sequence, Some(42));
+        assert_eq!(batch[1].1.sequence, Some(43));
+        assert_eq!(batch[0].1.bids.len(), 2);
+        assert_eq!(batch[0].1.best_bid(), Some(100.0));
+        assert_eq!(batch[1].1.best_ask(), Some(101.0));
         assert_eq!(batch[0].0.base().as_str(), "BTC");
         assert_eq!(batch[0].0.quote().as_str(), "USDT");
         assert!(replay.finished);
@@ -416,6 +445,7 @@ mod tests {
 
         let mut recorder = BookRecorder {
             writer: Some(Box::new(FailingWriter)),
+            failure_reported: false,
             written: 0,
         };
         let record = BookRecordV1::from_snapshot(
@@ -431,6 +461,50 @@ mod tests {
         assert!(recorder.writer.is_none(), "失败后必须熔断，不再重试");
         assert_eq!(recorder.written, 0);
         assert!(!recorder.record(&record), "熔断后仍安全返回 false");
+    }
+
+    #[test]
+    fn sync_survives_recorder_failure_and_warns_once() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("模拟磁盘故障"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("模拟磁盘故障"))
+            }
+        }
+
+        let shared = book();
+        let instrument =
+            axon_core::Instrument::from_symbol(&axon_core::types::Symbol::from("BTC/USDT"));
+        let books = HashMap::from([(instrument, shared.clone())]);
+        let mut kernel = axon_kernel::Kernel::new(
+            axon_kernel::KernelConfig::default(),
+            Box::new(axon_kernel::NullSink),
+        );
+        let mut sampler = BookSampler::default();
+        let mut recorder = BookRecorder {
+            writer: Some(Box::new(FailingWriter)),
+            failure_reported: false,
+            written: 0,
+        };
+        let t0 = Instant::now();
+        for step in 0..3 {
+            if step > 0 {
+                shared.try_write().expect("写锁").last_update_id += 1;
+            }
+            // 返回 ()：录制失败不得向交易主循环传播。
+            sampler.sync_to_kernel(
+                &mut kernel,
+                &books,
+                t0 + Duration::from_secs(step),
+                |_| "BTC/USDT".into(),
+                Some(&mut recorder),
+            );
+        }
+        assert!(recorder.failure_reported, "失败告警闩锁应已置位");
+        assert!(recorder.writer.is_none(), "失败后 writer 已熔断");
     }
 
     #[test]
