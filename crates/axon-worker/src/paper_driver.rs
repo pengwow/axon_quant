@@ -335,6 +335,11 @@ impl PaperDriver {
 
     /// 推进一拍：排空交易所回报 → 泵行情 → 断线补齐 → 步进消化
     pub fn tick(&mut self) -> Result<(), String> {
+        self.tick_with_now(std::time::Instant::now())
+    }
+
+    /// `now` 可注入的 tick：生产用墙钟，测试用它确定性验证簿 TTL。
+    fn tick_with_now(&mut self, now: std::time::Instant) -> Result<(), String> {
         let kernel = self
             .kernel
             .as_mut()
@@ -364,7 +369,7 @@ impl PaperDriver {
         self.book_sampler.sync_to_kernel(
             kernel,
             &self.books,
-            std::time::Instant::now(),
+            now,
             |inst| format!("{}/{}", inst.base(), inst.quote()),
             self.book_recorder.as_mut(),
         );
@@ -372,7 +377,11 @@ impl PaperDriver {
         // TTL 与实时路径同值（30s 墙钟）：EOF/暂停后不再有新记录，簿到期移除；
         // 持续快进时每拍都有注入，视为鲜活。
         if let Some(replay) = self.book_replay.as_mut() {
-            let now = std::time::Instant::now();
+            // 先清理过期簿，避免本拍回调还能读到已停滞的品种。
+            for instrument in stale_replay_instruments(&self.replay_last_progress, now) {
+                kernel.remove_book(&instrument);
+                self.replay_last_progress.remove(&instrument);
+            }
             let batch = replay.poll_batch();
             for (instrument, snapshot) in batch {
                 self.replay_last_progress.insert(instrument.clone(), now);
@@ -380,10 +389,10 @@ impl PaperDriver {
                 let event = crate::book_sampler::quote_trigger_event(instrument, &snapshot);
                 // 回放事件可由文件重建，不写 journal，避免污染崩溃恢复输入。
                 kernel.enqueue_in_memory(event);
-            }
-            for instrument in stale_replay_instruments(&self.replay_last_progress, now) {
-                kernel.remove_book(&instrument);
-                self.replay_last_progress.remove(&instrument);
+                // 必须立即消化到队列空：kernel 的 quote 视图取自 ctx.books，
+                // 若同品种多行先整批 set 再统一 step，前面的 quote 会读到最后
+                // 一条快照（中间行被静默覆盖）。逐条注入、逐条分发保证一一对应。
+                while kernel.step().map_err(kerr)? {}
             }
         }
         while kernel.step().map_err(kerr)? {}
@@ -490,6 +499,7 @@ fn backfill_gap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     use axon_core::types::SwapSettle;
     use axon_kernel::{BarClosedEvent, HostCtx, InstrumentMode, OrderIntent, SeedLiquidity};
@@ -1006,5 +1016,144 @@ mod tests {
         // EOF 后再 tick 不产生新回调
         driver.tick().expect("EOF 后 tick 仍成功");
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    /// rows_per_tick>1 且同品种多行：每次 on_quote 必须看到与该事件同行的快照，
+    /// 不能被同批最后一条覆盖。
+    #[test]
+    fn replay_batch_same_symbol_keeps_each_quote_view() {
+        struct BidSequence(Arc<Mutex<Vec<f64>>>);
+        impl StrategyHost for BidSequence {
+            fn name(&self) -> &str {
+                "bid-sequence"
+            }
+            fn on_event(&mut self, _ev: &BarClosedEvent<'_>, _ctx: &HostCtx) -> Vec<OrderIntent> {
+                Vec::new()
+            }
+            fn on_quote(
+                &mut self,
+                ev: &axon_kernel::QuoteEvent<'_>,
+                ctx: &HostCtx,
+            ) -> Vec<OrderIntent> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(ev.book.best_bid().unwrap_or(f64::NAN));
+                let ctx_bid = ctx
+                    .books
+                    .get(ev.instrument)
+                    .and_then(|book| book.best_bid());
+                assert_eq!(ctx_bid, ev.book.best_bid(), "ctx 与事件必须是同一快照");
+                Vec::new()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("books-batch.jsonl");
+        let lines: Vec<String> = [99.0f64, 98.0, 97.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, bid)| {
+                serde_json::json!({
+                    "version": 1,
+                    "instrument": "BTC/USDT",
+                    "ts_ns": START + i as i64,
+                    "sequence": i as u64 + 1,
+                    "bids": [{"price": bid, "quantity": 1.0}],
+                    "asks": [{"price": bid + 2.0, "quantity": 1.0}]
+                })
+                .to_string()
+            })
+            .collect();
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+        let mut driver = PaperDriver::new(None, paper_config(), vec!["BTCUSDT".into()])
+            .expect("构造")
+            .with_book_replay(&path, 10)
+            .expect("回放");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        driver
+            .start(vec![Box::new(BidSequence(seen.clone()))])
+            .expect("start");
+        driver.tick().expect("tick 应成功");
+        assert_eq!(*seen.lock().unwrap(), vec![99.0, 98.0, 97.0]);
+    }
+
+    /// EOF 后不再有注入：超过 TTL 的下一拍必须真正从 ctx.books 移除。
+    #[test]
+    fn replay_book_expires_from_ctx_after_ttl() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct QuoteProbe {
+            quotes: Arc<AtomicUsize>,
+            book_present: Arc<Mutex<Option<bool>>>,
+            bar_books: Arc<Mutex<Vec<bool>>>,
+        }
+        impl StrategyHost for QuoteProbe {
+            fn name(&self) -> &str {
+                "quote-probe"
+            }
+            fn on_event(&mut self, _ev: &BarClosedEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent> {
+                self.bar_books.lock().unwrap().push(!ctx.books.is_empty());
+                Vec::new()
+            }
+            fn on_quote(
+                &mut self,
+                ev: &axon_kernel::QuoteEvent<'_>,
+                ctx: &HostCtx,
+            ) -> Vec<OrderIntent> {
+                self.quotes.fetch_add(1, Ordering::SeqCst);
+                *self.book_present.lock().unwrap() = Some(ctx.books.contains_key(ev.instrument));
+                Vec::new()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("books-ttl.jsonl");
+        let line = serde_json::json!({
+            "version": 1,
+            "instrument": "BTC/USDT",
+            "ts_ns": START,
+            "sequence": 1,
+            "bids": [{"price": 99.0, "quantity": 1.0}],
+            "asks": [{"price": 101.0, "quantity": 1.0}]
+        });
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+
+        let mut driver = PaperDriver::new(None, paper_config(), vec!["BTCUSDT".into()])
+            .expect("构造")
+            .with_book_replay(&path, 1)
+            .expect("回放");
+        let quotes = Arc::new(AtomicUsize::new(0));
+        let present = Arc::new(Mutex::new(None));
+        let bar_books = Arc::new(Mutex::new(Vec::new()));
+        driver
+            .start(vec![Box::new(QuoteProbe {
+                quotes: quotes.clone(),
+                book_present: present.clone(),
+                bar_books: bar_books.clone(),
+            })])
+            .expect("start");
+        let t0 = std::time::Instant::now();
+        feed_flat(&mut driver, "BTCUSDT", 0, 100.0);
+        driver.tick_with_now(t0).expect("首拍注入");
+        assert_eq!(quotes.load(Ordering::SeqCst), 1);
+        assert_eq!(*present.lock().unwrap(), Some(true));
+        assert_eq!(*bar_books.lock().unwrap(), vec![true], "首根 bar 应看到簿");
+
+        feed_flat(&mut driver, "BTCUSDT", 1, 100.0);
+        driver
+            .tick_with_now(t0 + crate::book_sampler::BOOK_TTL + std::time::Duration::from_nanos(1))
+            .expect("TTL 清理拍");
+        assert!(
+            driver.replay_last_progress.is_empty(),
+            "过期后应移除进展记录"
+        );
+        assert_eq!(quotes.load(Ordering::SeqCst), 1, "EOF 后不得再触发 quote");
+        assert_eq!(
+            *bar_books.lock().unwrap(),
+            vec![true, false],
+            "过期后的 bar 回调不得再读到旧簿"
+        );
     }
 }

@@ -458,11 +458,6 @@ impl LiveSink {
         &self.oms
     }
 
-    /// 下一笔提交将使用的内核订单号（测试需要预先拿到 id 才能发 Cancel）
-    pub fn peek_next_kernel_order_id(&self) -> u64 {
-        self.next_order_id
-    }
-
     /// 悬单的 client order id（转自网关；ACK 超时且交易所查无此单的订单）
     ///
     /// 对账用：会话重建对账把这些订单并入「孤儿本地单」告警（见 `live_driver`）。

@@ -5,7 +5,7 @@
 //! 避免把交易所 depth 增量误当全量快照。
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -79,7 +79,8 @@ impl BookRecordV1 {
 /// 写盘失败只熔断自身（`failed=true`），不向交易循环传播错误：盘口录制是
 /// 观测/研究能力，不能因此中断 paper/live 主流程。
 pub struct BookRecorder {
-    writer: Option<BufWriter<File>>,
+    // Box 仅用于测试注入故障 writer；正常路径仍是带缓冲的文件句柄。
+    writer: Option<Box<dyn Write + Send>>,
     /// 已写入行数（成功）
     pub written: u64,
 }
@@ -89,7 +90,7 @@ impl BookRecorder {
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(Self {
-            writer: Some(BufWriter::new(file)),
+            writer: Some(Box::new(BufWriter::new(file))),
             written: 0,
         })
     }
@@ -162,6 +163,8 @@ pub type SharedBook = Arc<RwLock<axon_book::Book>>;
 #[derive(Default)]
 pub struct BookSampler {
     last_progress: HashMap<String, (u64, Instant)>,
+    /// 每个品种上一次（按 seq）快照的展示时间戳
+    last_snapshot_ts: HashMap<String, i64>,
 }
 
 impl BookSampler {
@@ -183,10 +186,18 @@ impl BookSampler {
         {
             return None;
         }
+        // 同一 seq 的重复取样复用上一次的展示时间戳：源簿没有事件时间，
+        // 这样"序号不变"的快照逐字段稳定，录制去重/回放比较才有确定口径。
+        let timestamp = match self.last_progress.get(key) {
+            Some((last_seq, _)) if *last_seq == sequence => self
+                .last_snapshot_ts
+                .get(key)
+                .copied()
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)),
+            _ => chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+        };
         let snapshot = BookSnapshot {
-            // axon-book 只保留 update id，没有源事件时间；用取样时刻的墙钟
-            // 纳秒填充（仅展示用），TTL 由 last_progress 的 Instant 独立判断。
-            timestamp: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+            timestamp,
             bids: guard
                 .bids
                 .levels
@@ -219,6 +230,7 @@ impl BookSampler {
                 self.last_progress.insert(key.to_string(), (sequence, now));
             }
         }
+        self.last_snapshot_ts.insert(key.to_string(), timestamp);
         Some(snapshot)
     }
 
@@ -235,6 +247,7 @@ impl BookSampler {
     /// tombstone，见 [`Self::sample`]）。
     pub fn forget(&mut self, key: &str) {
         self.last_progress.remove(key);
+        self.last_snapshot_ts.remove(key);
     }
 
     /// 共享的"取样→注入 kernel→过期清理"流程，paper/live 每拍调用。
@@ -351,6 +364,73 @@ mod tests {
 
         // 路径是目录：打开阶段报错（装配期可提示），不会 panic。
         assert!(BookRecorder::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn recorded_file_replays_back_same_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("roundtrip.jsonl");
+        let shared = book();
+        let mut sampler = BookSampler::default();
+        let mut recorder = BookRecorder::open(&path).expect("录制");
+        let t0 = Instant::now();
+
+        // 首次 + seq 推进各写一行；seq 不变的重复取样不得产生重复记录。
+        let first = sampler.sample("BTC/USDT", &shared, t0).expect("首次");
+        assert!(recorder.record(&BookRecordV1::from_snapshot("BTC/USDT", &first)));
+        let repeated = sampler
+            .sample("BTC/USDT", &shared, t0 + Duration::from_secs(1))
+            .expect("重复");
+        assert_eq!(first, repeated);
+        shared.try_write().expect("写锁").last_update_id += 1;
+        let second = sampler
+            .sample("BTC/USDT", &shared, t0 + Duration::from_secs(2))
+            .expect("推进");
+        assert!(recorder.record(&BookRecordV1::from_snapshot("BTC/USDT", &second)));
+        assert_eq!(recorder.written, 2);
+        drop(recorder);
+
+        let mut replay =
+            crate::book_replay::FileBookReplay::open(&path, axon_kernel::InstrumentMode::Spot, 10)
+                .expect("回放");
+        let batch = replay.poll_batch();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].1, first);
+        assert_eq!(batch[1].1, second);
+        assert_eq!(batch[0].0.base().as_str(), "BTC");
+        assert_eq!(batch[0].0.quote().as_str(), "USDT");
+        assert!(replay.finished);
+    }
+
+    #[test]
+    fn recorder_write_failure_trips_without_panicking() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("模拟磁盘故障"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("模拟磁盘故障"))
+            }
+        }
+
+        let mut recorder = BookRecorder {
+            writer: Some(Box::new(FailingWriter)),
+            written: 0,
+        };
+        let record = BookRecordV1::from_snapshot(
+            "BTC/USDT",
+            &BookSnapshot {
+                timestamp: 1,
+                bids: vec![],
+                asks: vec![],
+                sequence: Some(1),
+            },
+        );
+        assert!(!recorder.record(&record), "写失败必须返回 false 供上层告警");
+        assert!(recorder.writer.is_none(), "失败后必须熔断，不再重试");
+        assert_eq!(recorder.written, 0);
+        assert!(!recorder.record(&record), "熔断后仍安全返回 false");
     }
 
     #[test]

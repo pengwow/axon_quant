@@ -5,8 +5,8 @@
 //! 回放只负责产出 `(Instrument, BookSnapshot)`，由 PaperDriver 注入 kernel
 //! 并构造 quote 触发事件。
 //!
-//! TTL：记录的是源事件时间（纳秒），PaperDriver 用记录自身的时间判断新鲜度；
-//! 回放不使用墙钟，因此"快进"文件时不会因为跑得快而误过期。
+//! TTL：与实时路径同为 30s 墙钟，从该品种最后一次注入快照起算；EOF、暂停
+//! 或文件读取停滞后到期移除。记录里的 `ts_ns` 只用作 quote 事件时间。
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -284,6 +284,21 @@ mod tests {
         assert_eq!(replay.poll_batch().len(), 1);
         assert_eq!(replay.skipped, 2, "空簿与坏 JSON 都应跳过");
         assert_eq!(replay.records, 1);
+    }
+
+    #[test]
+    fn huge_bad_line_is_skipped_without_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.jsonl");
+        // 2 MiB 坏行：read_line 会动态扩容；不得 panic，也不影响后续有效行。
+        let huge = "x".repeat(2 * 1024 * 1024);
+        let content = format!("{huge}\n{}\n", record_json("BTC/USDT", 1, 1));
+        std::fs::write(&path, content).unwrap();
+        let mut replay = FileBookReplay::open(&path, InstrumentMode::Spot, 10).unwrap();
+        let batch = replay.poll_batch();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(replay.skipped, 1);
+        assert_eq!(replay.lines_read, 2);
     }
 
     #[test]

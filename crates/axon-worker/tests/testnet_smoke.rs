@@ -2727,16 +2727,10 @@ fn testnet_book_and_strategy_callbacks() {
     assert!(quote > 0, "未收到真实行情 on_quote（depth 推流）");
     assert!(trade > 0, "未收到真实逐笔 on_trade");
 
-    // 4) 远离盘口的限价买单 → 撤单 → on_order。直接经 sink 提交，拿到内核
-    //    order_id 才能发 Cancel；宿主回调仍由 kernel 统一分发。
+    // 4) 远离盘口的限价买单 → REST 撤单 → WS 终态回报驱动 on_order。
+    //    订单经 sink 提交，宿主回调由 kernel 统一分发。
     let mark = mark_price(&runtime, &config);
     let limit_price = limit_price_below(mark);
-    let kernel_id = kernel
-        .sink()
-        .as_any()
-        .downcast_ref::<LiveSink>()
-        .expect("LiveSink")
-        .peek_next_kernel_order_id();
     {
         let sink = kernel
             .sink_mut()
@@ -2766,30 +2760,20 @@ fn testnet_book_and_strategy_callbacks() {
             .expect("LiveSink"),
     );
     println!(
-        "[events] 限价买单已受理 kernel_id={kernel_id} client=…{} price={limit_price}",
+        "[events] 限价买单已受理 client=…{} price={limit_price}",
         tail6(&oms_id.to_string())
     );
     // 撤单前确保订单已在交易所侧 NEW（避免竞态：先撤可能报未知订单）。
     let (status, _) = order_status(&runtime, &config, &oms_id);
     assert_eq!(status, "NEW", "限价单应停在 NEW（实际 {status}）");
-    {
-        let sink = kernel
-            .sink_mut()
-            .as_any_mut()
-            .downcast_mut::<LiveSink>()
-            .expect("LiveSink");
-        let mut core = KernelCore::new(&KernelConfig::default());
-        let events = sink
-            .submit(
-                OrderIntent::Cancel(kernel_id),
-                &mut core,
-                &HostCtx::default(),
-            )
-            .expect("撤单应成功");
-        for event in events {
-            kernel.enqueue_in_memory(event);
-        }
-    }
+    // 故意走 REST 撤单而不是 OrderIntent::Cancel：后者会在本地立即合成
+    // Cancelled 事件，无法证明 on_order 来自交易所 WS 终态回报。
+    signed_delete(
+        &runtime,
+        &config,
+        "/fapi/v1/order",
+        &format!("symbol={SYMBOL}&origClientOrderId={oms_id}"),
+    );
     let deadline = Instant::now() + STREAM_TIMEOUT;
     while Instant::now() < deadline {
         drive(&mut kernel, &mut pump, &mut sampler, &book);
@@ -2798,9 +2782,32 @@ fn testnet_book_and_strategy_callbacks() {
         }
         sleep(Duration::from_millis(250));
     }
-    assert!(counts.lock().unwrap().order > 0, "未收到 on_order 撤单回调");
+    let cancel_status = kernel
+        .sink()
+        .as_any()
+        .downcast_ref::<LiveSink>()
+        .expect("LiveSink")
+        .oms()
+        .snapshot()
+        .order_history
+        .iter()
+        .find(|record| record.order.id == oms_id)
+        .map(|record| record.order.status.clone());
+    assert!(
+        matches!(
+            cancel_status,
+            Some(OmsOrderStatus::Cancelled { filled_qty }) if filled_qty == Decimal::ZERO
+        ),
+        "OMS 未在 {}s 内收到 WS Cancelled 回报（当前 {cancel_status:?}）",
+        STREAM_TIMEOUT.as_secs()
+    );
+    assert!(
+        counts.lock().unwrap().order > 0,
+        "未收到 on_order 撤单回调（OMS 终态必须经 kernel 分发）"
+    );
 
-    // 5) 市价买单 → on_fill；fill 回调后的 ctx 必须已反映 OMS 净仓。
+    // 5) 市价买单 → on_fill；等累计成交量达到 0.001（可能分多笔回报）后，
+    //    再核对最终 ctx 持仓，不能要求首个 on_fill 就等于全部数量。
     {
         let sink = kernel
             .sink_mut()
@@ -2827,14 +2834,36 @@ fn testnet_book_and_strategy_callbacks() {
             .downcast_ref::<LiveSink>()
             .expect("LiveSink"),
     );
+    let expected_qty = Decimal::from_f64(SMOKE_QTY).expect("SMOKE_QTY 可转 Decimal");
     let deadline = Instant::now() + FILL_TIMEOUT;
+    let mut market_filled = false;
     while Instant::now() < deadline {
         drive(&mut kernel, &mut pump, &mut sampler, &book);
-        if counts.lock().unwrap().fill > 0 {
+        let filled = kernel
+            .sink()
+            .as_any()
+            .downcast_ref::<LiveSink>()
+            .expect("LiveSink")
+            .oms()
+            .snapshot()
+            .order_history
+            .iter()
+            .find(|record| record.order.id == market_id)
+            .map(|record| match &record.order.status {
+                OmsOrderStatus::Filled { filled_qty, .. } => *filled_qty,
+                OmsOrderStatus::PartiallyFilled { filled_qty, .. } => *filled_qty,
+                _ => Decimal::ZERO,
+            })
+            .unwrap_or(Decimal::ZERO);
+        if filled >= expected_qty {
+            market_filled = true;
             break;
         }
         sleep(Duration::from_millis(250));
     }
+    assert!(market_filled, "OMS 未在 {FILL_TIMEOUT:?} 内累计成交 0.001");
+    // 再驱动一拍，确保最后一条 Fill 事件已分发给 host。
+    drive(&mut kernel, &mut pump, &mut sampler, &book);
     let c = counts.lock().unwrap();
     println!(
         "[events] quote={} trade={} order={} fill={} fill_ctx_position={} last_ctx_position={}",
@@ -2843,7 +2872,8 @@ fn testnet_book_and_strategy_callbacks() {
     assert!(c.fill > 0, "未收到 on_fill 回调（市价单未成交？）");
     assert!(
         (c.fill_ctx_position - SMOKE_QTY).abs() < 1e-6,
-        "on_fill 时 ctx 持仓应已计入本次成交（实际 {}）",
+        "最后一次 on_fill 的 ctx 持仓应为累计净仓 {}（实际 {}）",
+        SMOKE_QTY,
         c.fill_ctx_position
     );
     drop(c);
