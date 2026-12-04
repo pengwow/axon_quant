@@ -62,6 +62,18 @@ pub struct PaperSnapshot {
     pub positions: BTreeMap<String, f64>,
 }
 
+/// 回放簿过期品种：超过 [`crate::book_sampler::BOOK_TTL`] 没有新记录注入。
+fn stale_replay_instruments(
+    progress: &HashMap<Instrument, std::time::Instant>,
+    now: std::time::Instant,
+) -> Vec<Instrument> {
+    progress
+        .iter()
+        .filter(|(_, last)| now.duration_since(**last) > crate::book_sampler::BOOK_TTL)
+        .map(|(instrument, _)| instrument.clone())
+        .collect()
+}
+
 /// 统一内核的纸面驱动器
 ///
 /// gateway 可选：`Some` 泵实时行情，`None` 走 [`Self::feed_bar`] 手工灌 bar。
@@ -95,6 +107,8 @@ pub struct PaperDriver {
     book_recorder: Option<BookRecorder>,
     /// 可选文件簿回放（与 gateway 互斥；feed_bar 模式可同时使用）
     book_replay: Option<crate::book_replay::FileBookReplay>,
+    /// 回放各品种最后一次注入的墙钟时刻，用于 EOF/停滞后的 TTL 清理
+    replay_last_progress: HashMap<Instrument, std::time::Instant>,
     /// start 成功后的引擎句柄，上层经它回灌当日盈亏（联动熔断）/ 跨日清零
     risk_handle: Option<RiskHandle>,
 }
@@ -152,6 +166,7 @@ impl PaperDriver {
             book_sampler: BookSampler::default(),
             book_recorder: None,
             book_replay: None,
+            replay_last_progress: HashMap::new(),
         })
     }
 
@@ -222,8 +237,8 @@ impl PaperDriver {
         Ok(self)
     }
 
-    /// 启用 JSONL 簿文件回放。与 gateway 实时簿互斥（同时设置返回 Err）；
-    /// `rows_per_tick` 为每拍推进的最大有效记录数（0 按 1 处理）。
+    /// 启用 JSONL 簿文件回放。与 gateway 实时行情互斥（同时设置返回 Err）；
+    /// `rows_per_tick` 为每拍推进的最大有效记录数，0 表示暂停推进。
     pub fn with_book_replay(
         mut self,
         path: impl AsRef<std::path::Path>,
@@ -354,44 +369,21 @@ impl PaperDriver {
             self.book_recorder.as_mut(),
         );
         // 3.6 文件回放：每拍推进 N 条，注入完整簿并构造 quote 触发事件。
-        // 复用 MarketDataPayload::OrderBookSnapshot 仅作回调触发器；kernel
-        // 不会用它覆盖簿或更新最新价（簿由 set_book_snapshot 显式注入）。
+        // TTL 与实时路径同值（30s 墙钟）：EOF/暂停后不再有新记录，簿到期移除；
+        // 持续快进时每拍都有注入，视为鲜活。
         if let Some(replay) = self.book_replay.as_mut() {
-            for (instrument, snapshot) in replay.poll_batch() {
-                let ts = axon_core::Timestamp::from_nanos(snapshot.timestamp);
-                let bids = snapshot
-                    .bids
-                    .iter()
-                    .map(|level| {
-                        axon_core::OrderBookLevel::new(
-                            axon_core::Price::from_f64(level.price),
-                            axon_core::Quantity::from_f64(level.quantity),
-                        )
-                    })
-                    .collect();
-                let asks = snapshot
-                    .asks
-                    .iter()
-                    .map(|level| {
-                        axon_core::OrderBookLevel::new(
-                            axon_core::Price::from_f64(level.price),
-                            axon_core::Quantity::from_f64(level.quantity),
-                        )
-                    })
-                    .collect();
-                kernel.set_book_snapshot(instrument.clone(), snapshot);
-                let event = Event::MarketData(MarketDataEvent::with_instrument(
-                    0,
-                    ts,
-                    instrument,
-                    MarketDataPayload::OrderBookSnapshot(axon_core::OrderBookSnapshot {
-                        timestamp: ts,
-                        bids,
-                        asks,
-                    }),
-                ));
+            let now = std::time::Instant::now();
+            let batch = replay.poll_batch();
+            for (instrument, snapshot) in batch {
+                self.replay_last_progress.insert(instrument.clone(), now);
+                kernel.set_book_snapshot(instrument.clone(), snapshot.clone());
+                let event = crate::book_sampler::quote_trigger_event(instrument, &snapshot);
                 // 回放事件可由文件重建，不写 journal，避免污染崩溃恢复输入。
                 kernel.enqueue_in_memory(event);
+            }
+            for instrument in stale_replay_instruments(&self.replay_last_progress, now) {
+                kernel.remove_book(&instrument);
+                self.replay_last_progress.remove(&instrument);
             }
         }
         while kernel.step().map_err(kerr)? {}
@@ -928,6 +920,40 @@ mod tests {
                 .is_empty(),
             "止损后应空仓"
         );
+    }
+
+    #[test]
+    fn replay_ttl_uses_last_injection_time() {
+        let instrument = Instrument::from_symbol(&axon_core::types::Symbol::from("BTC/USDT"));
+        let t0 = std::time::Instant::now();
+        let mut progress = HashMap::new();
+        progress.insert(instrument.clone(), t0);
+        assert!(
+            stale_replay_instruments(&progress, t0 + crate::book_sampler::BOOK_TTL).is_empty(),
+            "恰好在 TTL 边界内仍有效"
+        );
+        let expired = stale_replay_instruments(
+            &progress,
+            t0 + crate::book_sampler::BOOK_TTL + std::time::Duration::from_nanos(1),
+        );
+        assert_eq!(expired, vec![instrument]);
+    }
+
+    /// 簿订阅失败只告警：paper 仍能连接并处理 bar，策略只是没有簿视图。
+    #[test]
+    fn book_subscribe_failure_does_not_block_paper_flow() {
+        let (session, handle) =
+            crate::test_support::mock_session(axon_exchange::ExchangeId::Binance);
+        handle.state().fail_book_subscribe = true;
+        let mut driver = PaperDriver::new(Some(session), paper_config(), vec!["BTCUSDT".into()])
+            .expect("构造成功");
+        driver.connect().expect("簿失败不得阻断 connect");
+        driver
+            .start(vec![Box::new(RatioHost::new(vec![0.0]))])
+            .expect("start 成功");
+        feed_flat(&mut driver, "BTCUSDT", 0, 100.0);
+        driver.tick().expect("bar 主流程应正常");
+        assert!(driver.snapshot().expect("snapshot").positions.is_empty());
     }
 
     /// 回放的完整链路：JSONL → ctx.books 注入 → on_quote 回调。

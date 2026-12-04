@@ -11,6 +11,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axon_core::{
+    Event, MarketDataEvent, MarketDataPayload, OrderBookLevel, OrderBookSnapshot, Price, Quantity,
+    Timestamp,
+};
 use axon_kernel::{BookLevel, BookSnapshot};
 use tokio::sync::RwLock;
 
@@ -110,6 +114,36 @@ impl BookRecorder {
         }
         ok
     }
+}
+
+/// 构造一个仅用于触发 `on_quote` 的行情事件。
+///
+/// payload 携带同一快照，但 kernel 不会用它覆盖 `ctx.books`，也不会据此更新
+/// 最新价（depth 增量可能只是变动档，不是完整簿）。实时主订阅的 depth 事件
+/// 与文件回放都走这里的语义；调用方需先 `Kernel::set_book_snapshot`。
+pub fn quote_trigger_event(instrument: axon_core::Instrument, snapshot: &BookSnapshot) -> Event {
+    let ts = Timestamp::from_nanos(snapshot.timestamp);
+    let to_levels = |levels: &[BookLevel]| {
+        levels
+            .iter()
+            .map(|level| {
+                OrderBookLevel::new(
+                    Price::from_f64(level.price),
+                    Quantity::from_f64(level.quantity),
+                )
+            })
+            .collect()
+    };
+    Event::MarketData(MarketDataEvent::with_instrument(
+        0,
+        ts,
+        instrument,
+        MarketDataPayload::OrderBookSnapshot(OrderBookSnapshot {
+            timestamp: ts,
+            bids: to_levels(&snapshot.bids),
+            asks: to_levels(&snapshot.asks),
+        }),
+    ))
 }
 
 /// 策略可见档数上限（每侧）：覆盖 top-of-book 与浅层不平衡特征。
