@@ -4,9 +4,9 @@
 //!
 //! - Rust `Order::new(instrument_id, side, order_type, quantity, price)` 字段
 //!   名是 `instrument_id`,且**不**接受 `idempotency_key`(需 `with_idempotency_key`
-//!   链式)。Python 端 `PyOrder.__new__` 提供 `symbol` 关键字 + `idempotency_key`
-//!   关键字,内部转换:
-//!   - `symbol` → `instrument_id`(语义同,Python 端用更通用的 `symbol`)
+//!   链式)。Python 端 `PyOrder.__new__` 提供 `instrument_id` 关键字 +
+//!   `idempotency_key` 关键字,内部转换:
+//!   - Python 构造、getter 与 dict 均使用 `instrument_id`，不接受 `symbol=` 别名
 //!   - 内部用 `Order::with_idempotency_key` 链上,保持 Rust API 不变
 //!
 //! - `OrderStatus` 变体带数据:`PartiallyFilled` / `Filled` / `Cancelled` /
@@ -438,9 +438,9 @@ pub struct PyOrder {
 #[pymethods]
 impl PyOrder {
     #[new]
-    #[pyo3(signature = (symbol, side, order_type, quantity, price, idempotency_key=None))]
+    #[pyo3(signature = (instrument_id, side, order_type, quantity, price, idempotency_key=None))]
     fn new(
-        symbol: String,
+        instrument_id: String,
         // 注:`side` / `order_type` 用 `&Bound<PyAny>` 接收再 `extract::<PySide>()`
         // 显式提取。原因:PyO3 0.28 deprecate 了 `Clone` 类型的自动 `FromPyObject`,
         // `PySide` / `PyOrderType` 加 `skip_from_py_object` 后 PyO3 不能
@@ -455,7 +455,7 @@ impl PyOrder {
         let order_type: PyOrderType = order_type.extract()?;
         let qty = py_to_decimal(quantity)?;
         let prc = py_to_decimal(price)?;
-        let mut inner = RustOrder::new(symbol, side.into(), order_type.into(), qty, prc);
+        let mut inner = RustOrder::new(instrument_id, side.into(), order_type.into(), qty, prc);
         if let Some(k) = idempotency_key {
             inner = inner.with_idempotency_key(k);
         }
@@ -463,7 +463,7 @@ impl PyOrder {
     }
 
     #[getter]
-    fn symbol(&self) -> String {
+    fn instrument_id(&self) -> String {
         self.inner.instrument_id.clone()
     }
 
@@ -517,7 +517,7 @@ impl PyOrder {
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("order_id", self.inner.id.to_string())?;
-        d.set_item("symbol", &self.inner.instrument_id)?;
+        d.set_item("instrument_id", &self.inner.instrument_id)?;
         d.set_item("side", format!("{:?}", self.inner.side))?;
         d.set_item("order_type", format!("{:?}", self.inner.order_type))?;
         d.set_item("quantity", self.inner.quantity.to_string())?;
@@ -531,7 +531,7 @@ impl PyOrder {
 
     fn __repr__(&self) -> String {
         format!(
-            "Order(symbol={}, side={:?}, order_type={:?}, qty={}, price={}, status={:?})",
+            "Order(instrument_id={}, side={:?}, order_type={:?}, qty={}, price={}, status={:?})",
             self.inner.instrument_id,
             self.inner.side,
             self.inner.order_type,
@@ -692,7 +692,7 @@ mod tests {
                 rust_decimal::Decimal::from(50000),
                 Some("k1".into()),
             );
-            assert_eq!(order.symbol(), "BTC-USDT");
+            assert_eq!(order.instrument_id(), "BTC-USDT");
             assert_eq!(order.quantity(), "0.1");
             assert_eq!(order.price(), "50000");
             assert_eq!(order.idempotency_key(), Some("k1".into()));

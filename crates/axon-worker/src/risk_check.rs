@@ -204,13 +204,14 @@ impl EngineRiskCheck {
         if !limit_price.is_finite() || limit_price <= 0.0 {
             return Err(format!("非法委托价 {limit_price}，拒绝下单"));
         }
+        let instrument_id = spec.instrument_id.clone();
         let reference = ctx
             .books
-            .get(&spec.instrument)
+            .get(&instrument_id)
             .and_then(|book| book.mid_price())
             .or_else(|| {
                 ctx.last_price
-                    .get(&spec.instrument)
+                    .get(&instrument_id)
                     .copied()
                     .filter(|p| *p > 0.0)
             });
@@ -233,18 +234,19 @@ impl EngineRiskCheck {
     /// SetTarget 分支：先按权益换算目标数量，减仓放行、扩仓进引擎链
     fn check_set_target(
         &mut self,
+        instrument_id: &str,
         instrument: &Instrument,
         target_ratio: f64,
         ctx: &HostCtx,
     ) -> Result<(), String> {
         // 无报价 / 非正价：无法换算目标数量也无从评险，放行（撮合层处理无价场景）
-        let Some(&price) = ctx.last_price.get(instrument) else {
+        let Some(&price) = ctx.last_price.get(instrument_id) else {
             return Ok(());
         };
         if price <= 0.0 {
             return Ok(());
         }
-        let current = ctx.positions.get(instrument).copied().unwrap_or(0.0);
+        let current = ctx.positions.get(instrument_id).copied().unwrap_or(0.0);
         // 与 BacktestSink 同款的唯一换算点：target_qty = ratio × equity / price
         let target_qty = target_ratio * ctx.equity / price;
         // 平仓放行
@@ -278,7 +280,8 @@ impl EngineRiskCheck {
     /// 的情形按既有语义不算减仓，保持与 check_submit 一致）。
     fn is_risk_reducing_submit(spec: &OrderSpec, ctx: &HostCtx) -> bool {
         let qty = spec.quantity.as_f64();
-        let current = ctx.positions.get(&spec.instrument).copied().unwrap_or(0.0);
+        let instrument_id = &spec.instrument_id;
+        let current = ctx.positions.get(instrument_id).copied().unwrap_or(0.0);
         let delta = match spec.side {
             Side::Buy => qty,
             Side::Sell => -qty,
@@ -289,16 +292,16 @@ impl EngineRiskCheck {
 
     /// SetTarget 是否为减仓/平仓（无法换算时返回 None，交由后续逻辑处理）
     fn is_risk_reducing_target(
-        instrument: &Instrument,
+        instrument_id: &str,
         target_ratio: f64,
         ctx: &HostCtx,
     ) -> Option<bool> {
         let price = ctx
             .last_price
-            .get(instrument)
+            .get(instrument_id)
             .copied()
             .filter(|p| *p > 0.0)?;
-        let current = ctx.positions.get(instrument).copied().unwrap_or(0.0);
+        let current = ctx.positions.get(instrument_id).copied().unwrap_or(0.0);
         let target_qty = target_ratio * ctx.equity / price;
         Some(target_qty == 0.0 || (current * target_qty > 0.0 && target_qty.abs() <= current.abs()))
     }
@@ -306,7 +309,8 @@ impl EngineRiskCheck {
     /// Submit 分支：按目标净仓判断减仓 / 扩仓，市价无价单只跑引擎链
     fn check_submit(&mut self, spec: &OrderSpec, ctx: &HostCtx) -> Result<(), String> {
         let qty = spec.quantity.as_f64();
-        let current = ctx.positions.get(&spec.instrument).copied().unwrap_or(0.0);
+        let instrument_id = &spec.instrument_id;
+        let current = ctx.positions.get(instrument_id).copied().unwrap_or(0.0);
         let delta = match spec.side {
             Side::Buy => qty,
             Side::Sell => -qty,
@@ -331,7 +335,7 @@ impl EngineRiskCheck {
             .filter(|p| *p > 0.0)
             .or_else(|| {
                 ctx.last_price
-                    .get(&spec.instrument)
+                    .get(instrument_id)
                     .copied()
                     .filter(|p| *p > 0.0)
             });
@@ -392,6 +396,7 @@ impl RiskCheck for EngineRiskCheck {
             // 保持恒放行；交易所级撤单限频由网关侧限流负责。
             OrderIntent::Cancel(_) => Ok(()),
             OrderIntent::SetTarget {
+                instrument_id,
                 instrument,
                 target_ratio,
             } => {
@@ -400,12 +405,12 @@ impl RiskCheck for EngineRiskCheck {
                     return Err(format!("非法目标权益占比 {target_ratio}（允许 [-1, 1]）"));
                 }
                 // 减仓/平仓是熔断后的逃生通道：跳过频率限制。
-                let reducing =
-                    Self::is_risk_reducing_target(instrument, *target_ratio, ctx).unwrap_or(false);
+                let reducing = Self::is_risk_reducing_target(instrument_id, *target_ratio, ctx)
+                    .unwrap_or(false);
                 if !reducing {
                     self.check_rate(instrument, ctx)?;
                 }
-                self.check_set_target(instrument, *target_ratio, ctx)
+                self.check_set_target(instrument_id, instrument, *target_ratio, ctx)
             }
             OrderIntent::Submit(spec) => {
                 // 统一输入校验（无论是否启用价格带/频率）：非法数量或限价
@@ -477,17 +482,27 @@ fn mirror_portfolio(ctx: &HostCtx) -> Portfolio {
     let mut pf = Portfolio::new(Currency::USDT, 0.0);
     // equity 全额入保证金账户
     pf.deposit(Currency::USDT, ctx.equity);
-    for (instrument, &qty) in &ctx.positions {
+    for (instrument_id, &qty) in &ctx.positions {
         if qty == 0.0 {
             continue;
         }
-        let market = ctx.last_price.get(instrument).copied().filter(|p| *p > 0.0);
+        let market = ctx
+            .last_price
+            .get(instrument_id)
+            .copied()
+            .filter(|p| *p > 0.0);
         if let Some(price) = market {
             // 有报价的仓位才扣盯市市值——无报价仓位对杠杆无贡献（保守侧可接受）
             pf.deposit(Currency::USDT, -(qty * price).abs());
         }
-        let mut pos = Position::with_instrument(
-            instrument.clone(),
+        let Some(instrument_spec) = ctx.instrument_spec(instrument_id).cloned() else {
+            // 无结构化规格时不能构造 Portfolio 仓位；仅跳过该笔镜像，
+            // 名义额/订单级风控仍已执行。正常 Kernel 会提供完整索引。
+            continue;
+        };
+        let mut pos = Position::with_instrument_id(
+            instrument_id.clone().into(),
+            instrument_spec,
             Quantity::from_f64(qty),
             Price::from_f64(market.unwrap_or(0.0)),
         );
@@ -557,28 +572,35 @@ mod tests {
     }
 
     fn ctx(equity: f64, price: f64, current: f64) -> HostCtx {
+        let instrument = btc();
+        let instrument_id = instrument.legacy_routing_id();
         HostCtx {
             positions: if current != 0.0 {
-                HashMap::from([(btc(), current)])
+                HashMap::from([(instrument_id.clone(), current)])
             } else {
                 HashMap::new()
             },
             equity,
-            last_price: HashMap::from([(btc(), price)]),
+            last_price: HashMap::from([(instrument_id.clone(), price)]),
+            instrument_specs: HashMap::from([(instrument_id, instrument)]),
             ..HostCtx::default()
         }
     }
 
     fn set_target(ratio: f64) -> OrderIntent {
+        let instrument = btc();
         OrderIntent::SetTarget {
-            instrument: btc(),
+            instrument_id: instrument.legacy_routing_id(),
+            instrument,
             target_ratio: ratio,
         }
     }
 
     fn submit(side: Side, qty: f64, price: Option<f64>) -> OrderIntent {
+        let instrument = btc();
         OrderIntent::Submit(OrderSpec {
-            instrument: btc(),
+            instrument_id: instrument.legacy_routing_id(),
+            instrument,
             side,
             quantity: Quantity::from_f64(qty),
             price: price.map(Price::from_f64),
@@ -671,8 +693,11 @@ mod tests {
     fn submit_reduce_passes_priceless_market_only_engine_chain() {
         let (mut check, _h) = make_pair(5_000.0);
         // 无价环境下的减仓：new = 5 − 2 = 3，同向减仓放行
+        let instrument = btc();
+        let instrument_id = instrument.legacy_routing_id();
         let ctx = HostCtx {
-            positions: HashMap::from([(btc(), 5.0)]),
+            positions: HashMap::from([(instrument_id.clone(), 5.0)]),
+            instrument_specs: HashMap::from([(instrument_id, instrument)]),
             equity: 10_000.0,
             last_price: HashMap::new(),
             ..HostCtx::default()

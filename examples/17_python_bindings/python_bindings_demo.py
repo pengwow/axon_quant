@@ -240,7 +240,7 @@ def demo_oms() -> None:
 
     step(2, "提交限价订单")
     oid = mgr.submit(limit_order(
-        "BTC-USDT", "Buy", 0.1, 50_000,
+        "BTCUSDT.BINANCE", "Buy", 0.1, 50_000,
         idempotency_key="demo-001",
     ))
     value("订单 ID", oid)
@@ -254,14 +254,14 @@ def demo_oms() -> None:
 
     mgr.add_fill(
         order_id=oid, fill_id="fill-001",
-        symbol="BTC-USDT", price=50_000.0, quantity=0.05, fee=0.25,
+        instrument_id="BTCUSDT.BINANCE", price=50_000.0, quantity=0.05, fee=0.25,
     )
     value("当前状态", mgr.get_order_status(oid).kind)
     value("已成交量", mgr.get_order_status(oid).filled_qty)
 
     mgr.add_fill(
         order_id=oid, fill_id="fill-002",
-        symbol="BTC-USDT", price=50_000.0, quantity=0.05, fee=0.25,
+        instrument_id="BTCUSDT.BINANCE", price=50_000.0, quantity=0.05, fee=0.25,
     )
     value("最终状态", mgr.get_order_status(oid).kind)
     ok("订单完全成交: Filled")
@@ -271,14 +271,14 @@ def demo_oms() -> None:
     value("USDT 余额", f"{float(snap_final['cash'].get('USDT', 0)):,.2f}")
     positions = snap_final.get("positions", {})
     value("持仓数量", len(positions))
-    for sym, pos in positions.items():
-        info(f"  {sym}: qty={pos.quantity}, avg_price={pos.avg_price}")
+    for instrument_id, pos in positions.items():
+        info(f"  {instrument_id}: qty={pos.quantity}, avg_price={pos.avg_price}")
     ok("Portfolio 自动更新")
 
     step(5, "批量提交 + 撤单")
     oids = mgr.batch_submit([
-        limit_order("ETH-USDT", "Buy", 1.0, 3_000, idempotency_key="batch-1"),
-        limit_order("SOL-USDT", "Buy", 10, 100, idempotency_key="batch-2"),
+        limit_order("ETHUSDT.BINANCE", "Buy", 1.0, 3_000, idempotency_key="batch-1"),
+        limit_order("SOLUSDT.BINANCE", "Buy", 10, 100, idempotency_key="batch-2"),
     ])
     value("批量提交数量", len(oids))
     value("活跃订单数", mgr.active_count())
@@ -293,7 +293,7 @@ def demo_oms() -> None:
     step(6, "独立 Portfolio 类")
     p = Portfolio()
     p.deposit("USDT", 50_000)
-    p.apply_fill(fill_id="f1", symbol="BTC-USDT", price=50_000, quantity=0.1, fee=0)
+    p.apply_fill(fill_id="f1", instrument_id="BTCUSDT.BINANCE", price=50_000, quantity=0.1, fee=0)
     value("USDT 余额", p.cash["USDT"])
     value("持仓数", p.position_count())
     d = p.to_dict()

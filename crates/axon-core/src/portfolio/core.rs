@@ -828,7 +828,7 @@ mod tests {
         );
         assert_eq!(pos.instrument(), &spot);
         assert_eq!(pos.instrument.kind(), "spot");
-        assert_eq!(pos.symbol, Symbol::from("BTC/USDT"));
+        assert_eq!(pos.instrument_id, Symbol::from("BTC/USDT"));
     }
 
     #[test]

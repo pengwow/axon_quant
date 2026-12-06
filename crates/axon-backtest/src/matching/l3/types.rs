@@ -64,6 +64,12 @@ impl std::fmt::Display for Venue {
 /// - 新:`CrossPair::from_leg_pair(pair, ratio, max_qty)`(`pair: LegPair`)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CrossPair {
+    /// 第一腿的显式账户/簿 ID。旧快照缺省时由规格生成 label。
+    #[serde(default)]
+    pub spot_instrument_id: String,
+    /// 第二腿的显式账户/簿 ID。旧快照缺省时由规格生成 label。
+    #[serde(default)]
+    pub perp_instrument_id: String,
     /// 0.6.0 改:leg1/leg2 → `pair: LegPair`(spot/perp 配对)
     pub pair: LegPair,
     /// 交换比率(`leg1 / leg2`,L3 套利专用,与 `pair.hedge_ratio` 解耦)
@@ -76,9 +82,32 @@ impl CrossPair {
     /// 0.6.0 新:从 `LegPair` 构造 `CrossPair`(推荐 API)
     pub fn from_leg_pair(pair: LegPair, ratio: f64, max_quantity: Quantity) -> Self {
         Self {
+            spot_instrument_id: pair.spot.legacy_routing_id(),
+            perp_instrument_id: pair.perp.legacy_routing_id(),
             pair,
             ratio,
             max_quantity,
+        }
+    }
+
+    /// 显式指定两腿身份；用于同规格、不同 venue 或旧 Spot/Swap 同 label 的配对。
+    pub fn with_instrument_ids(
+        mut self,
+        spot_id: impl Into<String>,
+        perp_id: impl Into<String>,
+    ) -> Self {
+        self.spot_instrument_id = spot_id.into();
+        self.perp_instrument_id = perp_id.into();
+        self
+    }
+
+    /// 反序列化旧快照时补齐缺失 ID；新构造的 ID 始终非空。
+    pub fn ensure_instrument_ids(&mut self) {
+        if self.spot_instrument_id.is_empty() {
+            self.spot_instrument_id = self.pair.spot.legacy_routing_id();
+        }
+        if self.perp_instrument_id.is_empty() {
+            self.perp_instrument_id = self.pair.perp.legacy_routing_id();
         }
     }
 
@@ -88,11 +117,7 @@ impl CrossPair {
     /// `Instrument`,但语义上不强制 spot/perp 配对。这里保持同签名
     /// 但内部走 `LegPair::with_ratio` 包装(默认 `hedge_ratio = 1.0`)。
     pub fn new(leg1: Instrument, leg2: Instrument, ratio: f64, max_quantity: Quantity) -> Self {
-        Self {
-            pair: LegPair::with_ratio(leg1, leg2, ratio),
-            ratio,
-            max_quantity,
-        }
+        Self::from_leg_pair(LegPair::with_ratio(leg1, leg2, ratio), ratio, max_quantity)
     }
 
     /// 0.6.0 兼容 helper:`Symbol` → `Instrument` 桥接(用于旧测试)
@@ -153,7 +178,10 @@ impl PriceLevel {
 /// 单资产 L2 快照(0.6.0 改:`symbol: Symbol` → `instrument: Instrument`)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct L2Snapshot {
-    /// 资产(spot 或 swap)
+    /// 统一合约 ID；旧快照缺省时由 instrument 规格生成 legacy ID。
+    #[serde(default)]
+    pub instrument_id: String,
+    /// 合约规格
     pub instrument: Instrument,
     /// 最优买价
     pub best_bid: Option<Price>,
@@ -170,8 +198,12 @@ pub struct L2Snapshot {
 /// 多资产订单簿快照(0.6.0 BREAKING:`engines: HashMap<Symbol, _>` → `HashMap<Instrument, _>`)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MatchingEngineSnapshot {
-    /// 各资产的 L2 引擎快照(按 Instrument 索引)
+    /// legacy Rust/parity 视图；不作为新快照的身份主键。
+    #[serde(default)]
     pub engines: HashMap<Instrument, L2Snapshot>,
+    /// 新快照的统一 ID 主视图。
+    #[serde(default)]
+    pub engines_by_instrument_id: HashMap<String, L2Snapshot>,
     /// 跨资产交易对配置
     pub cross_pairs: Vec<CrossPair>,
     /// 批量撮合模式
@@ -185,6 +217,7 @@ impl MatchingEngineSnapshot {
     pub fn empty(batch_mode: BatchMode) -> Self {
         Self {
             engines: HashMap::new(),
+            engines_by_instrument_id: HashMap::new(),
             cross_pairs: Vec::new(),
             batch_mode,
             timestamp_ns: 0,

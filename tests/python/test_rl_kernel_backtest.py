@@ -39,7 +39,7 @@ def _bars(n=3, price=100.0):
 
 
 RESPONSE_KEYS = {
-    "symbol", "interval", "data_bars", "initial_capital", "total_pnl",
+    "instrument_id", "interval", "data_bars", "initial_capital", "total_pnl",
     "total_return_pct", "sharpe_ratio", "max_drawdown_pct", "win_rate",
     "num_trades", "profit_factor", "total_fees", "total_funding",
     "turnover", "engine",
@@ -53,7 +53,7 @@ def test_run_kernel_backtest_response_contract():
     raw = run_kernel_backtest(
         bars=_bars(),
         predict_fn=lambda obs: 0.5,
-        symbol="BTC/USDT",
+        instrument_id="BTCUSDT.BINANCE",
         interval="1h",
         spec=SPEC,
         initial_capital=10_000.0,
@@ -62,7 +62,7 @@ def test_run_kernel_backtest_response_contract():
     )
     assert set(raw) == RESPONSE_KEYS
     assert raw["engine"] == "kernel"
-    assert raw["symbol"] == "BTC/USDT"          # 设施回显入参（归一化 symbol）
+    assert raw["instrument_id"] == "BTCUSDT.BINANCE"
     assert raw["interval"] == "1h"
     assert raw["data_bars"] == 3
     assert raw["initial_capital"] == 10_000.0
@@ -89,7 +89,7 @@ def test_run_kernel_backtest_respects_fee_rate():
     raw = run_kernel_backtest(
         bars=_bars(),
         predict_fn=lambda obs: 0.5,
-        symbol="BTC/USDT",
+        instrument_id="BTCUSDT.BINANCE",
         interval="1h",
         spec=SPEC,
         initial_capital=10_000.0,

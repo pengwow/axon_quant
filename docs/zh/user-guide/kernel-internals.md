@@ -101,7 +101,7 @@ CHANGELOG 0.22.0（2026-10-26）引入 axon-kernel 时即声明：九步 per-bar
 
 ### Python 最小示例：意图式宿主
 
-Python 侧的宿主契约很薄：自定义策略**无需继承任何基类**，实现 `decide(bar)` 或 `on_bar(bar)` 方法、返回含 `action_type`（`"buy"` / `"sell"` / `"hold"`）/ `confidence` / `target_position` 的 dict 即可；注册口为 `kernel.add_strategy(strategy, name=None, symbol=None)`。
+Python 侧的宿主契约很薄：自定义策略**无需继承任何基类**，实现 `decide(bar)` 或 `on_bar(bar)` 方法、返回含 `action_type`（`"buy"` / `"sell"` / `"hold"`）/ `confidence` / `target_position` 的 dict 即可；注册口为 `kernel.add_strategy(strategy, name=None, instrument_id=None)`。
 
 ```python
 from axon_quant import worker
@@ -126,9 +126,9 @@ class DualMAStrategy:
         return {"action_type": "sell", "confidence": 0.8, "target_position": 0.0}
 
 kernel = worker.Kernel(initial_cash=100_000.0)
-kernel.add_strategy(DualMAStrategy(), name="dual_ma", symbol="BTC/USDT")
-# bars_by_symbol 构造示例见 modules.md 的 axon-worker 章节；states_by_symbol 注入同口径
-result = kernel.run(bars_by_symbol={"BTC/USDT": bars})
+kernel.add_strategy(DualMAStrategy(), name="dual_ma", instrument_id="BTCUSDT.BINANCE")
+# bars_by_instrument_id 构造示例见 modules.md 的 axon-worker 章节；states_by_instrument_id 注入同口径
+result = kernel.run(bars_by_instrument_id={"BTCUSDT.BINANCE": bars})
 # 本例未实现 on_fill：下一次 on_bar 拿到的 bar 与内核回填的账面(持仓/权益)即最新事实
 ```
 

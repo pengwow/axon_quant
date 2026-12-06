@@ -303,7 +303,11 @@ pub fn canonical_frames() -> Vec<GridFrame> {
     (0..CLOSES.len())
         .map(|idx| GridFrame {
             ts: Timestamp::from_nanos(START_NS + idx as i64 * ONE_MIN),
-            bars: vec![(instrument.clone(), canonical_bar(idx))],
+            bars: vec![(
+                instrument.legacy_routing_id(),
+                instrument.clone(),
+                canonical_bar(idx),
+            )],
             states: HashMap::new(),
         })
         .collect()
@@ -340,10 +344,12 @@ pub fn multi_symbol_frames() -> Vec<GridFrame> {
                 ts: Timestamp::from_nanos(ts),
                 bars: vec![
                     (
+                        a.legacy_routing_id(),
                         a.clone(),
                         bar_with_close(ts, MULTI_A_CLOSES[idx], MULTI_A_VOLUMES[idx]),
                     ),
                     (
+                        b.legacy_routing_id(),
                         b.clone(),
                         bar_with_close(ts, MULTI_B_CLOSES[idx], MULTI_B_VOLUMES[idx]),
                     ),
@@ -366,7 +372,10 @@ pub fn canonical_config_for(workload: CanonicalWorkload) -> KernelConfig {
 /// 多品种内核配置（不启用保证金 / 资金费 / EOD 强平，差异只在两个 leg）
 pub fn multi_symbol_config() -> KernelConfig {
     KernelConfig {
-        expected_instruments: HashSet::from([canonical_instrument(), multi_symbol_instrument_b()]),
+        expected_instruments: HashSet::from([
+            canonical_instrument().legacy_routing_id(),
+            multi_symbol_instrument_b().legacy_routing_id(),
+        ]),
         ..canonical_config()
     }
 }
@@ -388,6 +397,7 @@ pub fn canonical_config() -> KernelConfig {
         force_liquidate: false,
         margin_specs: HashMap::new(),
         instrument_mode: axon_kernel::InstrumentMode::Spot,
+        instruments_by_id: axon_kernel::InstrumentRegistry::new(),
         interval: "1m".to_string(),
         rebalance_threshold: 0.001,
         seed: SeedLiquidity {
@@ -396,8 +406,8 @@ pub fn canonical_config() -> KernelConfig {
             size_per_level: SEED_SIZE_PER_LEVEL,
         },
         capital_budget: None,
-        funding_by_symbol: BTreeMap::new(),
-        expected_instruments: HashSet::from([canonical_instrument()]),
+        funding_by_instrument_id: BTreeMap::new(),
+        expected_instruments: HashSet::from([canonical_instrument().legacy_routing_id()]),
     }
 }
 
@@ -556,6 +566,7 @@ impl StrategyHost for ScheduledMarketHost {
             .filter(|(bar_idx, _, _)| *bar_idx == idx)
             .map(|(_, side, qty)| {
                 OrderIntent::Submit(OrderSpec {
+                    instrument_id: ev.instrument_id.to_string(),
                     instrument: self.instrument.clone(),
                     side: *side,
                     quantity: Quantity::from_f64(*qty),
@@ -601,6 +612,7 @@ impl StrategyHost for PassiveLimitHost {
             .filter(|(bar_idx, _, _, _)| *bar_idx == idx)
             .map(|(_, side, qty, offset)| {
                 OrderIntent::Submit(OrderSpec {
+                    instrument_id: ev.instrument_id.to_string(),
                     instrument: self.instrument.clone(),
                     side: *side,
                     quantity: Quantity::from_f64(*qty),
@@ -668,6 +680,7 @@ impl StrategyHost for EmaCrossHost {
         let slow = self.slow.update(close);
         let target_ratio = if fast > slow { EMA_LONG_RATIO } else { 0.0 };
         vec![OrderIntent::SetTarget {
+            instrument_id: ev.instrument_id.to_string(),
             instrument: self.instrument.clone(),
             target_ratio,
         }]
@@ -701,15 +714,20 @@ impl StrategyHost for MultiSymbolRebalanceHost {
     fn on_event(&mut self, ev: &BarClosedEvent<'_>, _ctx: &HostCtx) -> Vec<OrderIntent> {
         // `on_event` 每帧被两个品种各调用一次；bar 序号只在二号品种（每帧最后
         // 一次调用）推进。这样两个品种读到的是同一个 bar 序号。
-        let (instrument, ratio) = if ev.instrument == &self.a {
-            (self.a.clone(), MULTI_A_RATIOS[self.bars_seen as usize])
+        let (instrument_id, instrument, ratio) = if ev.instrument == &self.a {
+            (
+                ev.instrument_id.to_string(),
+                self.a.clone(),
+                MULTI_A_RATIOS[self.bars_seen as usize],
+            )
         } else {
             debug_assert_eq!(ev.instrument, &self.b, "canonical 多品种只有两个 leg");
             let ratio = MULTI_B_RATIOS[self.bars_seen as usize];
             self.bars_seen += 1;
-            (self.b.clone(), ratio)
+            (ev.instrument_id.to_string(), self.b.clone(), ratio)
         };
         vec![OrderIntent::SetTarget {
+            instrument_id,
             instrument,
             target_ratio: ratio,
         }]

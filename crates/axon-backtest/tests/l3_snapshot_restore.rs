@@ -318,12 +318,12 @@ fn restore_then_engine_can_continue_matching() {
 #[test]
 fn restore_preserves_spot_perp_cross_pair() {
     let mut m = MultiAssetMatchingEngine::new();
-    m.register_cross_pair(CrossPair::new(
-        btc_spot(),
-        btc_perp(),
-        1.0,
-        Quantity::from_f64(0.5),
-    ))
+    let spot_id = "BTCUSDT.BINANCE";
+    let perp_id = "BTCUSDT-PERP.BINANCE";
+    m.register_cross_pair(
+        CrossPair::new(btc_spot(), btc_perp(), 1.0, Quantity::from_f64(0.5))
+            .with_instrument_ids(spot_id, perp_id),
+    )
     .expect("ok");
     assert_eq!(m.asset_count(), 2, "spot+perp 应 register 两个 instrument");
     assert_eq!(m.cross_pair_count(), 1);
@@ -341,4 +341,6 @@ fn restore_preserves_spot_perp_cross_pair() {
     let pair = &snap2.cross_pairs[0];
     assert_eq!(pair.leg1(), &btc_spot());
     assert_eq!(pair.leg2(), &btc_perp());
+    assert_eq!(pair.spot_instrument_id, spot_id);
+    assert_eq!(pair.perp_instrument_id, perp_id);
 }

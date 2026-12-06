@@ -111,6 +111,8 @@ pub struct ExchangeGateway {
     ack_timeout_ms: i64,
     /// 时间源（毫秒）
     clock: Clock,
+    /// 统一 ID→交易所 raw symbol；空表仅用于旧 Rust 调用。
+    instrument_ids: axon_kernel::InstrumentRegistry,
 }
 
 fn system_now_ms() -> i64 {
@@ -176,12 +178,19 @@ impl ExchangeGateway {
             dangling: BTreeSet::new(),
             ack_timeout_ms: ACK_TIMEOUT_MS,
             clock: Arc::new(system_now_ms),
+            instrument_ids: axon_kernel::InstrumentRegistry::default(),
         }
     }
 
     /// 设置 ACK 超时时限（毫秒；默认 [`ACK_TIMEOUT_MS`]）
     pub fn with_ack_timeout_ms(mut self, timeout_ms: i64) -> Self {
         self.ack_timeout_ms = timeout_ms;
+        self
+    }
+
+    /// 注入统一身份表；下单协议边界据此把完整 ID 转回交易所 raw symbol。
+    pub fn with_instrument_ids(mut self, registry: axon_kernel::InstrumentRegistry) -> Self {
+        self.instrument_ids = registry;
         self
     }
 
@@ -433,7 +442,7 @@ fn is_order_not_found(err: &ExchangeError) -> bool {
 
 impl LiveOrderGateway for ExchangeGateway {
     fn place(&mut self, order: &OmsOrder) -> Result<GatewayAck, String> {
-        let spec = to_order_spec(order)?;
+        let spec = to_order_spec(order, &self.instrument_ids)?;
         let symbol = spec.symbol.clone();
         let cid = spec.client_order_id;
         let ack = {
@@ -651,10 +660,24 @@ fn convert(
 
 /// OMS 订单 → 能力会话 OrderSpec
 ///
-/// 现货口径：`instrument_id` 是 `"BTC/USDT"`，去掉 `/` 得到 Binance 的
-/// `"BTCUSDT"`；合约 / OKX 的 symbol 口径不同，等接第二个交易所时再抽象。
-fn to_order_spec(order: &OmsOrder) -> Result<OrderSpec, String> {
-    let symbol = order.instrument_id.replace('/', "");
+/// 完整 ID（如 `BTCUSDT.BINANCE` / `BTCUSDT-PERP.BINANCE`）必须经 registry
+/// 正向查询交易所 raw symbol；只有旧 `"BTC/USDT"` OMS 调用保留去 `/` 兼容，
+/// 未注册的完整 ID 直接拒绝，禁止猜测 venue/class 或改写 `-PERP` 后缀。
+fn to_order_spec(
+    order: &OmsOrder,
+    registry: &axon_kernel::InstrumentRegistry,
+) -> Result<OrderSpec, String> {
+    let symbol = match registry.raw_symbol(&order.instrument_id) {
+        Some(raw) => raw.to_string(),
+        None if order.instrument_id.contains('.') => {
+            return Err(format!(
+                "订单 {} 的 instrument_id {} 未注册，无法取得交易所 raw symbol",
+                order.id, order.instrument_id
+            ));
+        }
+        // 旧 Rust OMS 调用只保存 BASE/QUOTE，保留原协议转换；完整 ID 禁止猜测。
+        None => order.instrument_id.replace('/', ""),
+    };
     if symbol.is_empty() {
         return Err(format!("订单 {} 缺 instrument_id", order.id));
     }
@@ -740,6 +763,8 @@ mod tests {
     use super::*;
     use crate::test_support::{FetchOrderReply, mock_session};
     use axon_exchange::types::{ExchangeId, Kline, OrderUpdate as ExchangeOrderUpdate};
+    use axon_kernel::{InstrumentMode, InstrumentRegistry};
+    use axon_oms::{OrderType as OmsOrderType, Side as OmsOrderSide};
 
     fn sample_kline() -> WsMessage {
         WsMessage::Kline(Kline {
@@ -770,6 +795,62 @@ mod tests {
             trade_id: Some(format!("binfut:BTCUSDT:{filled_qty}")),
             timestamp_ms: chrono::Utc::now().timestamp_millis(),
         })
+    }
+
+    fn oms_order_for_identity(instrument_id: &str) -> OmsOrder {
+        OmsOrder::new(
+            instrument_id.to_string(),
+            OmsOrderSide::Buy,
+            OmsOrderType::Limit,
+            Decimal::from(1),
+            Decimal::from(100),
+        )
+    }
+
+    #[test]
+    fn order_spec_maps_full_spot_id_to_raw_symbol_without_changing_oms_id() {
+        let mut registry = InstrumentRegistry::new();
+        registry
+            .resolve_and_register("BTCUSDT.BINANCE", InstrumentMode::Spot)
+            .unwrap();
+        let order = oms_order_for_identity("BTCUSDT.BINANCE");
+
+        let spec = to_order_spec(&order, &registry).unwrap();
+
+        assert_eq!(spec.symbol.0, "BTCUSDT");
+        assert_eq!(order.instrument_id, "BTCUSDT.BINANCE");
+    }
+
+    #[test]
+    fn order_spec_maps_full_perp_id_to_raw_symbol_without_changing_oms_id() {
+        let mut registry = InstrumentRegistry::new();
+        registry
+            .resolve_and_register(
+                "BTCUSDT-PERP.BINANCE",
+                InstrumentMode::Swap {
+                    settle: axon_core::types::instrument::SwapSettle::UsdMargin,
+                    contract_size: 1.0,
+                },
+            )
+            .unwrap();
+        let order = oms_order_for_identity("BTCUSDT-PERP.BINANCE");
+
+        let spec = to_order_spec(&order, &registry).unwrap();
+
+        assert_eq!(spec.symbol.0, "BTCUSDT");
+        assert_eq!(order.instrument_id, "BTCUSDT-PERP.BINANCE");
+    }
+
+    #[test]
+    fn order_spec_rejects_unregistered_full_id() {
+        let registry = InstrumentRegistry::new();
+        let order = oms_order_for_identity("BTCUSDT-PERP.BINANCE");
+
+        let error = to_order_spec(&order, &registry).unwrap_err();
+
+        assert!(error.contains("未注册"), "{error}");
+        assert!(error.contains("BTCUSDT-PERP.BINANCE"), "{error}");
+        assert_eq!(order.instrument_id, "BTCUSDT-PERP.BINANCE");
     }
 
     #[test]

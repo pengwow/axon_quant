@@ -259,14 +259,17 @@ from axon_quant.strategy import RuleStrategyImpl
 
 # ─── Rule strategy (dual-MA direction consistency) ────
 k = Kernel(initial_cash=100_000.0, interval="1m", futures=True)
-k.add_strategy(RuleStrategyImpl(name="ma_rule", symbol="BTCUSDT"))
-result = k.run(bars_by_symbol={"BTCUSDT": bars}, journal_path="/tmp/run.journal")
+k.add_strategy(RuleStrategyImpl(name="ma_rule", instrument_id="BTCUSDT-PERP.BINANCE"))
+result = k.run(
+    bars_by_instrument_id={"BTCUSDT-PERP.BINANCE": bars},
+    journal_path="/tmp/run.journal",
+)
 print(result.final_nav)
 
 # ─── Also works on the legacy BacktestRunner ──────────
 runner = BacktestRunner(initial_cash=100_000.0)
-runner.add_strategy(RuleStrategyImpl("rule1", "BTCUSDT"))
-result = runner.run(bars={"BTCUSDT": bars}, state_by_symbol={})
+runner.add_strategy(RuleStrategyImpl("rule1", "BTCUSDT.BINANCE"))
+result = runner.run(bars_by_instrument_id={"BTCUSDT.BINANCE": bars})
 ```
 
 **Rust side (developing a custom Strategy or wiring SDM / Swarm):**
@@ -324,7 +327,7 @@ let route = Arc::new(SwarmRouteStrategyImpl::new(
 
 ### Core Mechanism
 - **Three assembly chains, one kernel**:
-  - Backtest: `PyKernel.run(bars_by_symbol, states_by_symbol, journal_path)` → kernel `run_history` + `BacktestSink`
+  - Backtest: `PyKernel.run(bars_by_instrument_id, states_by_instrument_id, journal_path)` → kernel `run_history` + `BacktestSink`
   - Paper: `PyPaperDriver.start()` → `PaperSink` (L1 matching); bars are fed manually via `feed_bar`; hosts registered via `add_strategy` / `add_rl_strategy`
   - Live: `PyLiveDriver.connect()` → `start(journal_path)` → kernel `LiveDriver` (WS pump + ExchangeGateway + LiveSink) → `shutdown()`; crash recovery via `LiveRecovery.resume(journal_path)`
 - **KernelPump event pump**: aggregates WS `WsMessage::Ticker` / `WsMessage::Kline` into kernel `BarClosedEvent`, auto-detects and reports `Gap` (bar discontinuity)
@@ -354,10 +357,12 @@ import axon_quant.strategy as strategy
 
 # ─── Backtest (new path PyKernel) ────────────────────
 k = Kernel(initial_cash=100_000.0, interval="1m", futures=True)
-k.add_strategy(strategy.RuleStrategyImpl("ma", "BTCUSDT"))
-k.with_margin(specs={"BTC/USDT": {...}})          # optional: inject margin specs
-result = k.run(bars_by_symbol={"BTCUSDT": bars},
-               journal_path="/tmp/run.journal")  # record for replay
+k.add_strategy(strategy.RuleStrategyImpl("ma", "BTCUSDT-PERP.BINANCE"))
+k.with_margin(specs={"BTCUSDT-PERP.BINANCE": {...}})  # optional margin specs
+result = k.run(
+    bars_by_instrument_id={"BTCUSDT-PERP.BINANCE": bars},
+    journal_path="/tmp/run.journal",
+)  # record for replay
 print(result.final_nav, result.liquidations)
 
 # ─── Backtest (legacy 0.18.0 BacktestRunner, frozen) ─
@@ -2708,8 +2713,8 @@ axon-core ◄── axon-backtest ◄── axon-kernel ◄── axon-worker
 from axon_quant.worker import Kernel  # PyKernel, the Python wrapper for the kernel
 
 k = Kernel(initial_cash=100_000.0, interval="1m", futures=True)
-k.add_strategy(my_rule_strategy)
-k.run(bars_by_symbol={"BTCUSDT": [...]}, states_by_symbol={...},
+k.add_strategy(my_rule_strategy, instrument_id="BTCUSDT-PERP.BINANCE")
+k.run(bars_by_instrument_id={"BTCUSDT-PERP.BINANCE": [...]}, states_by_instrument_id={...},
       journal_path="/tmp/run.journal")  # record for replay_from
 result = k.result()
 print(result.final_nav)
@@ -2807,8 +2812,8 @@ let result2 = kernel.replay_from(Path::new("/tmp/run.journal"))?;
 from axon_quant.worker import Kernel  # PyKernel, the Python wrapper for the kernel
 
 k = Kernel(initial_cash=100_000.0, interval="1m", futures=True)
-k.add_strategy(my_rule_strategy)
-k.run(bars_by_symbol={"BTCUSDT": [...]}, states_by_symbol={...},
+k.add_strategy(my_rule_strategy, instrument_id="BTCUSDT-PERP.BINANCE")
+k.run(bars_by_instrument_id={"BTCUSDT-PERP.BINANCE": [...]}, states_by_instrument_id={...},
       journal_path="/tmp/run.journal")  # record for replay_from
 result = k.result()
 print(result.final_nav)

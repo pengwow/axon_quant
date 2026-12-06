@@ -70,7 +70,7 @@ fn deterministic_price() -> Decimal {
 fn kernel_config() -> KernelConfig {
     KernelConfig {
         initial_cash: INITIAL_CASH,
-        expected_instruments: [btc()].into_iter().collect(),
+        expected_instruments: [btc().legacy_routing_id()].into_iter().collect(),
         ..KernelConfig::default()
     }
 }
@@ -126,6 +126,7 @@ impl StrategyHost for CycleHost {
         let ratio = CYCLE_RATIOS[self.idx.min(CYCLE_RATIOS.len() - 1)];
         self.idx = (self.idx + 1).min(CYCLE_RATIOS.len() - 1);
         vec![OrderIntent::SetTarget {
+            instrument_id: ev.instrument_id.to_string(),
             instrument: ev.instrument.clone(),
             target_ratio: ratio,
         }]
@@ -339,7 +340,11 @@ fn crash_resume_reconciles_and_matches_full_run() {
     let frames: Vec<GridFrame> = (0..5)
         .map(|idx| GridFrame {
             ts: Timestamp::from_nanos(START + idx as i64 * ONE_MIN),
-            bars: vec![(btc(), bar(START + idx as i64 * ONE_MIN))],
+            bars: vec![(
+                btc().legacy_routing_id(),
+                btc(),
+                bar(START + idx as i64 * ONE_MIN),
+            )],
             states: Default::default(),
         })
         .collect();

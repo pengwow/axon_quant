@@ -38,8 +38,9 @@ pub struct ModelArtifact {
 /// 数量与均价用 Decimal 字符串落盘，避免 f64 往返丢精度。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestPosition {
-    /// instrument_key（`BASE/QUOTE`，与 live 侧 `fetch_venue_snapshot` 的口径一致）
-    pub symbol: String,
+    /// 统一合约身份；旧 journal 的 `symbol` 仅在恢复时作为别名接受。
+    #[serde(alias = "symbol")]
+    pub instrument_id: String,
     /// 带符号净额（正 = 多，负 = 空），Decimal 字符串
     pub quantity: String,
     /// 交易所 avg_entry_price，Decimal 字符串，仅供 OMS 盈亏展示
@@ -117,7 +118,7 @@ mod tests {
     fn manifest_positions_roundtrip() {
         let manifest = RunManifest {
             initial_positions: Some(vec![ManifestPosition {
-                symbol: "BTC/USDT".into(),
+                instrument_id: "BTCUSDT-PERP.BINANCE".into(),
                 quantity: "-0.5".into(),
                 avg_price: "100.25".into(),
             }]),
@@ -126,6 +127,26 @@ mod tests {
         let raw = serde_json::to_string(&manifest).expect("序列化");
         let roundtrip: RunManifest = serde_json::from_str(&raw).expect("反序列化");
         assert_eq!(roundtrip, manifest);
+    }
+
+    #[test]
+    fn manifest_position_restores_legacy_symbol_without_writing_it() {
+        let position = ManifestPosition {
+            instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+            quantity: "1".into(),
+            avg_price: "100".into(),
+        };
+        let value = serde_json::to_value(&position).expect("序列化");
+        assert_eq!(value["instrument_id"], "BTCUSDT-PERP.BINANCE");
+        assert!(value.get("symbol").is_none());
+
+        let legacy = serde_json::json!({
+            "symbol": "BTC/USDT",
+            "quantity": "1",
+            "avg_price": "100"
+        });
+        let restored: ManifestPosition = serde_json::from_value(legacy).expect("旧 journal 恢复");
+        assert_eq!(restored.instrument_id, "BTC/USDT");
     }
 
     /// 旧 journal 缺 initial_positions 字段读回 None（行为兼容）

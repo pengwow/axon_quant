@@ -218,8 +218,11 @@ impl RiskMetricsReport {
 /// 前端据此核对杠杆 / 模式 / 档位来源是否按预期生效，而不是回显提交值。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EffectiveMarginSpec {
-    /// 品种 key（"BASE/QUOTE"）
+    /// 内部保证金 key（旧 Rust 路径为 "BASE/QUOTE"）。
     pub symbol: String,
+    /// 完整统一合约身份；旧直接引擎调用未注册映射时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_id: Option<String>,
     /// 实际生效杠杆
     pub leverage: f64,
     /// `"isolated"` / `"cross"`
@@ -371,12 +374,18 @@ pub struct RunResult {
     /// 序列化:键转为品种标签字符串(见 `instrument_f64_map_serde`)。
     #[serde(serialize_with = "instrument_f64_map_serde::serialize")]
     pub positions: HashMap<Instrument, f64>,
+    /// 统一身份持仓快照；旧 `positions` 保留给 Rust parity 调用。
+    pub positions_by_instrument_id: HashMap<String, f64>,
     /// T3.5 新增:leg 目标仓位快照(`instrument -> target_position`)
     #[serde(serialize_with = "instrument_f64_map_serde::serialize")]
     pub leg_targets: HashMap<Instrument, f64>,
+    /// 统一身份目标仓位快照。
+    pub leg_targets_by_instrument_id: HashMap<String, f64>,
     /// T3.5 新增:每 instrument 最新 mark 价格(`instrument -> mark_price`)
     #[serde(serialize_with = "instrument_f64_map_serde::serialize")]
     pub marks: HashMap<Instrument, f64>,
+    /// 统一身份的最新 mark 价格；full-ID 路径完整输出，旧路径保持原键。
+    pub marks_by_instrument_id: HashMap<String, f64>,
     /// 0.5.0 新增(Phase C):累计 funding 结算 PnL(正=收,负=付)
     ///
     /// 来源:由 `BacktestEngine::handle_funding` 在收到 `Event::Funding` 时
@@ -442,9 +451,12 @@ impl Default for RunResult {
             win_rate: 0.0,
             sharpe_ratio: 0.0,
             positions: HashMap::new(),
+            positions_by_instrument_id: HashMap::new(),
             // T3.5 新增
             leg_targets: HashMap::new(),
+            leg_targets_by_instrument_id: HashMap::new(),
             marks: HashMap::new(),
+            marks_by_instrument_id: HashMap::new(),
             // 0.5.0 新增(Phase C)
             total_funding_pnl: 0.0,
             // 0.5.0 新增(Phase D)
@@ -497,6 +509,8 @@ pub struct RunStats {
 /// 多空分别的 PnL,可拆分。
 #[derive(Debug, Clone, Default)]
 struct PositionState {
+    /// 合约规格只用于行情/保证金类型判断；持仓账户键是 instrument_id。
+    instrument: Option<Instrument>,
     /// 当前持仓量(正=Long,负=Short,0=空仓)
     quantity: f64,
     /// 加权平均成本(每次同向加仓时按 (|p|*cost + |n|*price)/|new| 更新)
@@ -538,8 +552,8 @@ struct PositionState {
 ///   由 `Event::Mark` 写入,供未来 funding 结算/未实现 PnL 估值)
 #[derive(Debug, Default)]
 struct BacktestState {
-    /// per-instrument 持仓状态(T3.5 改:原 `HashMap<String, PositionState>`)
-    position_states: HashMap<Instrument, PositionState>,
+    /// 统一 instrument_id → 持仓状态；结构化规格保存在 PositionState 内。
+    position_states: HashMap<String, PositionState>,
     /// 交易指标收集器(胜率/夏普)
     trading_metrics: TradingMetrics,
     /// 当前现金(buy 减 / sell 增 / ±fee)
@@ -558,10 +572,12 @@ struct BacktestState {
     /// 只在 case (3)(4)(5) push;`fills_detail` 是 **每笔 MatchFill** 都记,
     /// 适用 partial fill / 同向加仓 / 反手等场景,补 L3 级别可观测性。
     fills_detail: Vec<FillRecord>,
-    /// T3.5 新增:每 leg 目标仓位(`HashMap<Instrument, LegConfig>`)
-    legs: HashMap<Instrument, LegConfig>,
+    /// instrument_id → 目标腿；LegConfig.instrument 保留撮合规格。
+    legs: HashMap<String, LegConfig>,
     /// T3.5 新增:每 instrument 最新 mark 价格缓存(`Event::Mark` 写入)
-    mark_cache: HashMap<Instrument, Price>,
+    mark_cache: HashMap<String, Price>,
+    /// mark 事件携带的合约规格，仅供旧结构化结果视图使用。
+    mark_instruments: HashMap<String, Instrument>,
     /// 0.19.0 新增:当前 bar 各 instrument 的 mid_price(`begin_bar` / `begin_bar_multi` 写入)
     ///
     /// 用作 `compute_nav` 的 **per-instrument** mark fallback:`mark_cache` 缺该 instrument
@@ -572,7 +588,7 @@ struct BacktestState {
     /// 时所有持仓都会用末 leg 的价格估值 —— 例如 BTC 持仓被用 ETH 的价格盯市,
     /// `bar_nav_curve` 因此完全失真,而 `final_nav` / `total_pnl` 又取自该曲线的末帧
     /// (见 `build_result`),导致多品种回测 PnL 错误。
-    bar_mid_by_instrument: HashMap<Instrument, f64>,
+    bar_mid_by_instrument: HashMap<String, f64>,
     /// 0.5.0 新增(Phase C):累计 funding 结算 PnL(`Event::Funding` 累加)
     total_funding_pnl: f64,
     /// 0.7.1 新增:每 bar 末 mark-to-market NAV 曲线(`(Timestamp, nav)`)
@@ -605,7 +621,7 @@ struct BacktestState {
     ///
     /// 空账本时 `compute_nav` / `compute_balance` 的 `Σ isolated` 为 0.0,
     /// 与旧公式逐位一致(浮点加 0.0 是精确操作)。
-    isolated: HashMap<Instrument, f64>,
+    isolated: HashMap<String, f64>,
 }
 
 /// Leg 配置(策略目标仓位)
@@ -622,7 +638,9 @@ struct BacktestState {
 /// `Clone` 而非 `Copy`:`Instrument` 内部含 `Symbol(String)`,堆分配。
 #[derive(Debug, Clone, PartialEq)]
 pub struct LegConfig {
-    /// 品种
+    /// 统一账户/路由 ID
+    pub instrument_id: String,
+    /// 合约规格
     pub instrument: Instrument,
     /// 目标净持仓(正=Long,负=Short,0=空仓)
     pub target_position: f64,
@@ -630,11 +648,13 @@ pub struct LegConfig {
 
 impl Default for LegConfig {
     fn default() -> Self {
+        let instrument = Instrument::Spot(SpotInstrument {
+            base: Symbol::default(),
+            quote: Symbol::default(),
+        });
         Self {
-            instrument: Instrument::Spot(SpotInstrument {
-                base: Symbol::default(),
-                quote: Symbol::default(),
-            }),
+            instrument_id: instrument.legacy_routing_id(),
+            instrument,
             target_position: 0.0,
         }
     }
@@ -689,7 +709,7 @@ pub struct BacktestEngine {
     /// 0.7.0 起支持 per-leg 独立配置(spot 和 perp 不同 half_spread / depth /
     /// size_per_level,符合 spot 紧 / perp 松的 real market 规律)。
     /// 配合 `default_seed_liquidity_config` 实现"统一 + 覆写"两层语义。
-    seed_liquidity_per_leg: HashMap<Instrument, SeedLiquidityConfig>,
+    seed_liquidity_per_leg: HashMap<String, SeedLiquidityConfig>,
     /// 0.7.0 改:默认虚拟流动性种子配置(向后兼容 0.6.0 全局 API)
     ///
     /// 调用方仍可用 `with_seed_liquidity(half_spread, depth, size)` 设默认;
@@ -722,12 +742,12 @@ pub struct BacktestEngine {
     /// 启用后,`begin_bar` 收尾遍历 schedules,根据
     /// `last_funding_ts[instrument] + interval_ns <= bar_ts` 触发 funding 结算
     /// (走 `push_funding` 派发路径)。
-    funding_schedules: HashMap<Instrument, FundingSchedule>,
+    funding_schedules: HashMap<String, FundingSchedule>,
     /// 0.6.0 新增(Phase 2):每 instrument 上次 funding 结算时间戳
     ///
     /// `with_funding_schedule` 启用时初始化为 `Timestamp::from_nanos(0)`,
     /// 首次 `begin_bar`(bar_ts 任意 > 0)即触发 1 次 funding 结算。
-    last_funding_ts: HashMap<Instrument, Timestamp>,
+    last_funding_ts: HashMap<String, Timestamp>,
     /// 0.9.0 D1.1c 新增:可选 seed,由 `with_seed` builder 设置
     ///
     /// 透传到内部 `SimulatedClock` 与随机事件源(seed-driven mock data),
@@ -757,11 +777,10 @@ pub struct BacktestEngine {
     /// 可用保证金限制"）；不影响已成交部分的口径。逐仓看自由现金，
     /// 全仓看 NAV − 已占用初始保证金。
     shortfall_count: u32,
-    /// 上一次 `check_margin` 中被强平的品种（"BASE/QUOTE"）
-    ///
-    /// `check_margin` 每次开头清空,只保留"最近一次检查"的结果；worker 在
-    /// 下一根 bar 用它阻止 Hold 决策把刚被清掉的仓位原样开回来。
+    /// 上一次 `check_margin` 中被强平的账户 instrument_id。
     liquidated_last_bar: HashSet<String>,
+    /// 是否由 Python/驱动注册了完整 ID；旧 Rust 路径保持原保证金 label。
+    has_full_instrument_ids: bool,
 }
 
 impl std::fmt::Debug for BacktestEngine {
@@ -874,7 +893,39 @@ impl BacktestEngine {
             liquidation_events: Vec::new(),
             shortfall_count: 0,
             liquidated_last_bar: HashSet::new(),
+            has_full_instrument_ids: false,
         }
+    }
+
+    /// 标记调用方使用完整 ID。具体 ID 随订单、bar 与目标显式传入，
+    /// 不再通过结构化规格反查；此开关只决定旧保证金 label 的兼容口径。
+    pub fn with_full_instrument_ids(mut self) -> Self {
+        self.has_full_instrument_ids = true;
+        self
+    }
+
+    /// 旧 Rust 规格入口的对外账户/保证金键；新路径应直接传递显式 ID。
+    pub fn account_instrument_id(&self, instrument: &Instrument) -> String {
+        instrument.legacy_routing_id()
+    }
+
+    /// 旧 Rust 路径对外仍显示 BASE/QUOTE；完整 ID 由状态键直接提供。
+    fn display_instrument_id(&self, instrument: &Instrument) -> String {
+        instrument_key(instrument)
+    }
+
+    /// 保证金 tracker 的配置/动作键。
+    fn margin_key_for(&self, instrument_id: &str, instrument: &Instrument) -> String {
+        if self.has_full_instrument_ids {
+            instrument_id.to_string()
+        } else {
+            self.display_instrument_id(instrument)
+        }
+    }
+
+    /// 保证金输出键：完整 ID 模式原样输出；旧模式的 label 保持原值。
+    fn output_account_key(&self, internal_key: &str) -> String {
+        internal_key.to_string()
     }
 
     /// 替换撮合引擎(Stage 3 新增,支持 Python 端自定义 Engine 真注入)
@@ -980,8 +1031,24 @@ impl BacktestEngine {
         depth_levels: usize,
         size_per_level: f64,
     ) -> &mut Self {
+        self.with_seed_liquidity_for_id(
+            &instrument.legacy_routing_id(),
+            half_spread,
+            depth_levels,
+            size_per_level,
+        )
+    }
+
+    /// 显式 ID 的 per-leg 种子配置；同 label 的 spot/perp 或跨 venue 必须用此入口。
+    pub fn with_seed_liquidity_for_id(
+        &mut self,
+        instrument_id: &str,
+        half_spread: f64,
+        depth_levels: usize,
+        size_per_level: f64,
+    ) -> &mut Self {
         self.seed_liquidity_per_leg.insert(
-            instrument,
+            instrument_id.to_string(),
             SeedLiquidityConfig {
                 half_spread,
                 depth_levels,
@@ -1015,6 +1082,16 @@ impl BacktestEngine {
     /// 参数 `symbol: Symbol` 替换为 `instrument: Instrument` 以支持
     /// 多品种路由(seed 用 `Order::spot(instrument.base(), ...)` 构造)。
     pub fn begin_bar(&mut self, mid_price: f64, instrument: Instrument) {
+        self.begin_bar_for_id(&instrument.legacy_routing_id(), mid_price, instrument);
+    }
+
+    /// 显式 ID 的单 leg bar 入口。
+    pub fn begin_bar_for_id(
+        &mut self,
+        instrument_id: &str,
+        mid_price: f64,
+        instrument: Instrument,
+    ) {
         // 0.6.0 新增(Phase 1):bar_id 自增,放最前以保证每次 begin_bar 都推进
         // bar_id(无论 seed_liquidity 是否启用)。这样:
         // - guard 让同 bar 多次 `rebalance_to_target` 只触发一次
@@ -1023,14 +1100,14 @@ impl BacktestEngine {
         // 0.7.0 改:per-leg + default 双层 seed 配线
         let cfg = self
             .seed_liquidity_per_leg
-            .get(&instrument)
+            .get(instrument_id)
             .copied()
             .or(self.default_seed_liquidity_config);
         // 0.19.0 新增:记录本 bar 该 instrument 的 mid_price,作为 compute_nav 的
         // per-instrument mark fallback(必须在 instrument 被 seed_liquidity 移动前 clone)
         self.bt_state
             .bar_mid_by_instrument
-            .insert(instrument.clone(), mid_price);
+            .insert(instrument_id.to_string(), mid_price);
         if let Some(cfg) = cfg {
             // ponytail:无效参数(no-op)与有效参数走同一路径,避免 L1 内部再判一次
             if mid_price > 0.0
@@ -1038,19 +1115,19 @@ impl BacktestEngine {
                 && cfg.depth_levels != 0
                 && cfg.size_per_level > 0.0
             {
-                // 1) 清空该 instrument 的旧种子(0.7.0 改:从 clear_book 改为
-                //    clear_book_for,只清该 instrument,不影响其他 leg)
-                self.config.matching_engine.clear_book_for(&instrument);
+                // 1) 只清该 ID 的旧种子，不影响其他 venue/leg。
+                self.config.matching_engine.clear_book_for_id(instrument_id);
                 // 2) 重新挂单(seed id 单调递增,避免与策略订单 id 冲突)
                 let next_id = self
                     .seed_liquidity_next_id
                     .load(std::sync::atomic::Ordering::Relaxed);
-                let new_next_id = self.config.matching_engine.seed_liquidity(
+                let new_next_id = self.config.matching_engine.seed_liquidity_for_id(
+                    instrument_id,
                     mid_price,
                     cfg.half_spread,
                     cfg.depth_levels,
                     cfg.size_per_level,
-                    instrument, // 改: 原 symbol (T2.3)
+                    instrument,
                     next_id,
                 );
                 self.seed_liquidity_next_id
@@ -1108,34 +1185,48 @@ impl BacktestEngine {
     where
         I: IntoIterator<Item = (Instrument, f64)>,
     {
+        let mapped = legs
+            .into_iter()
+            .map(|(instrument, price)| (instrument.legacy_routing_id(), instrument, price));
+        self.begin_bar_multi_for_id(mapped);
+    }
+
+    /// 显式 ID 的多 leg bar 入口，迭代顺序由调用方保持。
+    pub fn begin_bar_multi_for_id<I>(&mut self, legs: I)
+    where
+        I: IntoIterator<Item = (String, Instrument, f64)>,
+    {
         // 0.7.0 改:在开始之前 bar_id 推进一次(funding + rebalance 都按 1 次算)
         self.bar_id += 1;
         // 1) 对每 leg 各调 clear_book_for + seed_liquidity
         //    ponytail:先 collect 避免 `seed_liquidity(&mut self.matching)`
         //    与 `seed_liquidity_per_leg.get()` 的借用冲突
-        let per_leg: HashMap<Instrument, SeedLiquidityConfig> = self.seed_liquidity_per_leg.clone();
+        let per_leg = self.seed_liquidity_per_leg.clone();
         let default_cfg = self.default_seed_liquidity_config;
         // 0.7.1 新增:记录最后一个 leg 的 mid_price,作为 NAV 采样时的 mark fallback
         let mut last_mid: f64 = 0.0;
-        for (instrument, mid_price) in legs {
+        for (instrument_id, instrument, mid_price) in legs {
             last_mid = mid_price;
             // 0.19.0 新增:per-instrument mid_price 供 compute_nav 回退估值
             // (多 instrument 共用一个标量 fallback 会把 A 品种持仓用 B 品种价格盯市)
             self.bt_state
                 .bar_mid_by_instrument
-                .insert(instrument.clone(), mid_price);
-            let cfg = per_leg.get(&instrument).copied().or(default_cfg);
+                .insert(instrument_id.clone(), mid_price);
+            let cfg = per_leg.get(&instrument_id).copied().or(default_cfg);
             if let Some(cfg) = cfg
                 && mid_price > 0.0
                 && cfg.half_spread > 0.0
                 && cfg.depth_levels != 0
                 && cfg.size_per_level > 0.0
             {
-                self.config.matching_engine.clear_book_for(&instrument);
+                self.config
+                    .matching_engine
+                    .clear_book_for_id(&instrument_id);
                 let next_id = self
                     .seed_liquidity_next_id
                     .load(std::sync::atomic::Ordering::Relaxed);
-                let new_next_id = self.config.matching_engine.seed_liquidity(
+                let new_next_id = self.config.matching_engine.seed_liquidity_for_id(
+                    &instrument_id,
                     mid_price,
                     cfg.half_spread,
                     cfg.depth_levels,
@@ -1226,16 +1317,21 @@ impl BacktestEngine {
         let bar_ts = self.config.clock.now();
         // 0.26.0 起：同帧多品种决策/强平序 = 品种标签字典序（与 rebalance/EOD/划转
         // 共用 [`Self::instrument_order_key`]，见其文档；消除 HashMap 迭代序漂移）。
-        let mut schedules: Vec<(Instrument, FundingSchedule)> = self
+        let mut schedules: Vec<(String, FundingSchedule)> = self
             .funding_schedules
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        schedules.sort_by_key(|(inst, _)| instrument_order_key(inst));
-        for (instrument, schedule) in schedules {
+        if self.has_full_instrument_ids {
+            schedules.sort_by(|(a, _), (b, _)| a.cmp(b));
+        } else {
+            // 旧 Rust 保持按规格 label 排序，避免改变 canonical 的同帧顺序。
+            schedules.sort_by_key(|(_, schedule)| instrument_order_key(&schedule.instrument));
+        }
+        for (instrument_id, schedule) in schedules {
             let prev_ts = self
                 .last_funding_ts
-                .get(&instrument)
+                .get(&instrument_id)
                 .copied()
                 .unwrap_or(Timestamp::from_nanos(0));
             let mut next_ts = schedule.next_funding_ts(prev_ts);
@@ -1243,15 +1339,21 @@ impl BacktestEngine {
                 let mark = if schedule.mark_aware {
                     self.bt_state
                         .mark_cache
-                        .get(&instrument)
+                        .get(&instrument_id)
                         .copied()
                         .unwrap_or_else(|| Price::from_f64(0.0))
                         .as_f64()
                 } else {
                     0.0
                 };
-                self.push_funding(instrument.clone(), schedule.fixed_rate, mark, next_ts);
-                self.last_funding_ts.insert(instrument.clone(), next_ts);
+                self.push_funding_for_id(
+                    &instrument_id,
+                    schedule.instrument.clone(),
+                    schedule.fixed_rate,
+                    mark,
+                    next_ts,
+                );
+                self.last_funding_ts.insert(instrument_id.clone(), next_ts);
                 next_ts = schedule.next_funding_ts(next_ts);
             }
         }
@@ -1345,16 +1447,22 @@ impl BacktestEngine {
     /// }
     /// ```
     pub fn set_target_position(&mut self, instrument: Instrument, target: f64) {
-        // ponytail:HashMap::entry(key).or_insert_with(...) 拿 key 后无法再借用
-        // key 本身。解法:先 clone,再 or_insert_with(|| ...) 用 clone 构造。
-        // Instrument 内部含 Symbol(String) 堆分配,但本函数调用频率低(每根
-        // bar ≤ 1 次),clone 开销可忽略。
-        let key = instrument.clone();
+        self.set_target_position_for_id(&instrument.legacy_routing_id(), instrument, target);
+    }
+
+    /// 显式 ID 设置目标腿；同一规格的不同 venue 独立保存。
+    pub fn set_target_position_for_id(
+        &mut self,
+        instrument_id: &str,
+        instrument: Instrument,
+        target: f64,
+    ) {
         self.bt_state
             .legs
-            .entry(instrument)
+            .entry(instrument_id.to_string())
             .or_insert_with(|| LegConfig {
-                instrument: key,
+                instrument_id: instrument_id.to_string(),
+                instrument,
                 target_position: 0.0,
             })
             .target_position = target;
@@ -1365,9 +1473,14 @@ impl BacktestEngine {
     /// 返回 `None` 当该 instrument 从未 `set_target_position` 过。
     /// 返回 `Some(target)` 当已设置过;值允许为负(表示空头目标)。
     pub fn get_target_position(&self, instrument: &Instrument) -> Option<f64> {
+        self.get_target_position_for_id(&self.account_instrument_id(instrument))
+    }
+
+    /// 按显式 ID 查询目标腿；同规格不同 venue/leg 不会互相覆盖。
+    pub fn get_target_position_for_id(&self, instrument_id: &str) -> Option<f64> {
         self.bt_state
             .legs
-            .get(instrument)
+            .get(instrument_id)
             .map(|l| l.target_position)
     }
 
@@ -1376,9 +1489,14 @@ impl BacktestEngine {
     /// 返回 0.0 当该 instrument 从无成交(pos 状态不存在);否则返回
     /// `PositionState::quantity`(正=Long,负=Short,0=空仓)。
     pub fn get_position(&self, instrument: &Instrument) -> f64 {
+        self.get_position_for_id(&instrument.legacy_routing_id())
+    }
+
+    /// 按统一 ID 读取持仓；同规格跨 venue 不合并。
+    pub fn get_position_for_id(&self, instrument_id: &str) -> f64 {
         self.bt_state
             .position_states
-            .get(instrument)
+            .get(instrument_id)
             .map(|p| p.quantity)
             .unwrap_or(0.0)
     }
@@ -1388,6 +1506,15 @@ impl BacktestEngine {
     /// 只搬运 `cash → isolated`,不动持仓与已实现盈亏,所以划转前后 NAV 不变。
     /// 调用方(编排层)负责按 `名义 / leverage` 决定划入多少。
     pub fn deposit_isolated(&mut self, instrument: &Instrument, margin: f64) {
+        self.deposit_isolated_for_id(&self.account_instrument_id(instrument), instrument, margin);
+    }
+
+    fn deposit_isolated_for_id(
+        &mut self,
+        instrument_id: &str,
+        instrument: &Instrument,
+        margin: f64,
+    ) {
         // 保证金模式下自由余额不足时只划可用部分：cash 不允许被保证金划转扣成负数。
         // 缺口由 `rebalance_to_target` 的开仓缩量负责，这里只是最后一道保险。
         // 非保证金品种（含 spot）沿用旧语义，不做夹取，保持与历史结果逐位一致。
@@ -1403,7 +1530,7 @@ impl BacktestEngine {
         *self
             .bt_state
             .isolated
-            .entry(instrument.clone())
+            .entry(instrument_id.to_string())
             .or_insert(0.0) += margin;
     }
 
@@ -1411,10 +1538,15 @@ impl BacktestEngine {
     ///
     /// `amount` 会被夹到当前余额,不会把子账户扣成负数;余额清零时移除条目。
     pub fn release_isolated(&mut self, instrument: &Instrument, amount: f64) {
+        self.release_isolated_for_id(&self.account_instrument_id(instrument), amount);
+    }
+
+    fn release_isolated_for_id(&mut self, account_id: &str, amount: f64) {
+        let account_id = account_id.to_string();
         let cur = self
             .bt_state
             .isolated
-            .get(instrument)
+            .get(&account_id)
             .copied()
             .unwrap_or(0.0);
         let release = amount.clamp(0.0, cur);
@@ -1424,17 +1556,21 @@ impl BacktestEngine {
         self.bt_state.cash += release;
         let left = cur - release;
         if left <= 1e-12 {
-            self.bt_state.isolated.remove(instrument);
+            self.bt_state.isolated.remove(&account_id);
         } else {
-            self.bt_state.isolated.insert(instrument.clone(), left);
+            self.bt_state.isolated.insert(account_id, left);
         }
     }
 
     /// 逐仓子账户余额(不存在时 0)
     pub fn isolated_balance(&self, instrument: &Instrument) -> f64 {
+        self.isolated_balance_for_id(&self.account_instrument_id(instrument))
+    }
+
+    fn isolated_balance_for_id(&self, instrument_id: &str) -> f64 {
         self.bt_state
             .isolated
-            .get(instrument)
+            .get(instrument_id)
             .copied()
             .unwrap_or(0.0)
     }
@@ -1506,24 +1642,26 @@ impl BacktestEngine {
         // T3.5 改:position_states key 直接是 `Instrument`,不再走
         // `key_to_instrument` 解析;`to_liquidate` 直接拿 `&Instrument` 副本
         // 用于构造 `Order::spot(..., instrument.base, instrument.quote, ...)`。
-        let mut to_liquidate: Vec<(Instrument, f64)> = self
+        let mut to_liquidate: Vec<(String, Instrument, f64)> = self
             .bt_state
             .position_states
             .iter()
             .filter(|(_, p)| p.quantity.abs() > 1e-9)
-            .map(|(inst, p)| (inst.clone(), p.quantity))
+            .filter_map(|(account_id, p)| {
+                Some((account_id.clone(), p.instrument.clone()?, p.quantity))
+            })
             .collect();
         // 0.26.0 起:同帧多品种决策 / 强平序 = 品种标签字典序(键定义见
         // [`instrument_order_key`])。`position_states` 是 HashMap,迭代序由
         // 随机化的 `RandomState` 决定;不排序会让下方 `EOD_LIQUIDATE_ID_BASE + idx`
         // 的 order id ↔ 品种分配随运行漂移,且强平顺序影响账务。单品种时排序是恒等。
-        to_liquidate.sort_by_key(|(inst, _)| instrument_order_key(inst));
+        to_liquidate.sort_by_key(|(_, inst, _)| instrument_order_key(inst));
         if to_liquidate.is_empty() {
             return;
         }
 
         // 用 enumerate 替代外部可变计数器,clippy explicit_counter_loop 合规
-        for (idx, (instrument, qty)) in to_liquidate.into_iter().enumerate() {
+        for (idx, (account_id, instrument, qty)) in to_liquidate.into_iter().enumerate() {
             // qty > 0 → 持 long,平仓卖;qty < 0 → 持 short,平仓买
             let side = if qty > 0.0 { Side::Sell } else { Side::Buy };
             let close_qty = qty.abs();
@@ -1533,7 +1671,7 @@ impl BacktestEngine {
             // 订单被拒,**perp 持仓残留**,`final_nav` 错。
             //
             // 0.5.0 在 `rebalance_to_target` 修过同类 bug,这条 EOD 路径漏修。
-            let order = crate::matching::l3::engine_l3::build_leg_order(
+            let mut order = crate::matching::l3::engine_l3::build_leg_order(
                 EOD_LIQUIDATE_ID_BASE + idx as u64,
                 &instrument,
                 side,
@@ -1541,6 +1679,8 @@ impl BacktestEngine {
                 Quantity::from_f64(close_qty),
                 TimeInForce::IOC,
             );
+            // full-ID 模式下必须路由到对应簿；legacy account_id 与订单默认值相同。
+            order.instrument_id = account_id.clone();
             // 走 submit(同步),fill 走 apply_fill 6 状态机正常处理
             let result = self.config.matching_engine.submit(order);
             for fill in &result.fills {
@@ -1552,7 +1692,7 @@ impl BacktestEngine {
                 if self.stats.total_pnl > self.stats.pnl_peak {
                     self.stats.pnl_peak = self.stats.total_pnl;
                 }
-                self.apply_fill(&instrument, side, fill);
+                self.apply_fill_for_id(&account_id, &instrument, side, fill);
             }
         }
     }
@@ -1613,6 +1753,11 @@ impl BacktestEngine {
         // 由 [`instrument_to_key`] 编码;T3.5 会把 position_states 换成
         // `HashMap<Instrument, _>` 之后,直接传 `&Instrument` 即可。
         let instrument = order.instrument.clone();
+        let instrument_id = if order.instrument_id.is_empty() {
+            instrument.legacy_routing_id()
+        } else {
+            order.instrument_id.clone()
+        };
         let side = order.side;
         let active_before = self.config.matching_engine.active_order_count();
         let result = self.config.matching_engine.submit(order);
@@ -1634,7 +1779,7 @@ impl BacktestEngine {
                         self.stats.pnl_peak = self.stats.total_pnl;
                     }
                     // 阶段 B:6 状态机处理
-                    self.apply_fill(&instrument, side, fill);
+                    self.apply_fill_for_id(&instrument_id, &instrument, side, fill);
                 }
             }
             // 无 fill 但挂入订单簿 ⇒ accepted（pending）
@@ -1664,21 +1809,17 @@ impl BacktestEngine {
     /// 不存在的"同向减仓"分支:fill 方向不变只会加仓,无法减仓(在主循环语义下);
     /// 如果将来加 reconcile 路径,该分支会出现在另外的状态机里。
     ///
-    /// T2.4 改:`symbol: &str` 替换为 `instrument: &Instrument` 以支持
-    /// 6 状态机:处理单笔 fill,更新 BacktestState
-    ///
-    /// T3.5 改:`position_states` 现在以 `&Instrument` 直接作 key,
-    /// 不再走 `instrument_to_key` 字符串编解码。`TradeRecord` 已含
-    /// `instrument: Instrument`(T2.4),用于 per-instrument 审计。
-    fn apply_fill(
+    /// 处理单笔 fill 并更新现金、持仓、交易与审计状态。
+    /// `instrument_id` 是账务主键；`instrument` 只提供合约规格。
+    fn apply_fill_for_id(
         &mut self,
+        instrument_id: &str,
         instrument: &Instrument,
         side: Side,
         fill: &crate::matching::MatchFill,
     ) {
-        // 先取值再可变借用:否则 `self.config` 与 `&mut self` 同时借用冲突
         let rate = self.config.fee_config.taker_rate;
-        self.apply_fill_with_fee(instrument, side, fill, rate);
+        self.apply_fill_with_fee_for_id(instrument_id, instrument, side, fill, rate);
     }
 
     /// 该 instrument 是否走保证金账务（spec 存在且为永续）
@@ -1686,18 +1827,25 @@ impl BacktestEngine {
     /// 只有期货(swap)才可能带保证金：spot 即便同名 key 出现在 specs 里也不改
     /// 现金流口径，保证现货路径与旧实现逐位一致。
     fn is_margined(&self, instrument: &Instrument) -> bool {
+        self.is_margined_for_id(&instrument.legacy_routing_id(), instrument)
+    }
+
+    fn is_margined_for_id(&self, instrument_id: &str, instrument: &Instrument) -> bool {
         let Some(tracker) = self.margin.as_ref() else {
             return false;
         };
         matches!(instrument, Instrument::Swap(_))
-            && tracker.specs().contains_key(&instrument_key(instrument))
+            && tracker
+                .specs()
+                .contains_key(&self.margin_key_for(instrument_id, instrument))
     }
 
     /// 按指定费率处理单笔 fill(供强平路径使用:强平费 ≠ taker 费率)
     ///
     /// 函数体与原 `apply_fill` 完全一致,只有手续费率由调用方给定。
-    fn apply_fill_with_fee(
+    fn apply_fill_with_fee_for_id(
         &mut self,
+        instrument_id: &str,
         instrument: &Instrument,
         side: Side,
         fill: &crate::matching::MatchFill,
@@ -1714,7 +1862,7 @@ impl BacktestEngine {
         let notional = fill_price * fill_qty;
         let fee = notional * fee_rate;
         self.bt_state.fee_accumulator += fee;
-        if self.is_margined(instrument) {
+        if self.is_margined_for_id(instrument_id, instrument) {
             // 保证金模式不搬名义：持仓的合约价值由保证金/权益口径承担，不占自由余额。
             // 开仓/加仓这里只扣手续费；平仓的已实现盈亏在下方 6 状态机算完后
             // 统一按 Δrealized_pnl 记回 cash（开仓时为 0，不影响）。
@@ -1738,16 +1886,19 @@ impl BacktestEngine {
         // - backtest 报表/审计需要的"事件时间"是后者(`self.config.clock`)
         // fill_id 取 push 前下标，保证全局唯一且等于 fills_detail 下标
         let fill_id = self.bt_state.fills_detail.len() as u32;
-        self.bt_state.fills_detail.push(FillRecord::new(
-            self.config.clock.now(),
-            instrument.clone(),
-            fill.taker_order_id,
-            fill.maker_order_id,
-            side,
-            fill.price,
-            fill.quantity,
-            fill_id,
-        ));
+        self.bt_state.fills_detail.push(
+            FillRecord::new(
+                self.config.clock.now(),
+                instrument.clone(),
+                fill.taker_order_id,
+                fill.maker_order_id,
+                side,
+                fill.price,
+                fill.quantity,
+                fill_id,
+            )
+            .with_instrument_id(instrument_id),
+        );
 
         // ── 2. 6 状态机 ──────────────────────────────
         let signed_qty = if side == Side::Buy {
@@ -1759,17 +1910,19 @@ impl BacktestEngine {
         // `&Instrument` 作 key,无需 `instrument_to_key` 派生字符串。
         // 先记录已实现盈亏基线：保证金模式下本笔 fill 结束后只把"本次实现的
         // 盈亏"记回 cash，不能把历史累计值重复入账。
+        let account_id = instrument_id.to_string();
         let realized_before = self
             .bt_state
             .position_states
-            .get(instrument)
+            .get(&account_id)
             .map(|p| p.realized_pnl)
             .unwrap_or(0.0);
         let pos = self
             .bt_state
             .position_states
-            .entry(instrument.clone())
+            .entry(account_id.clone())
             .or_default();
+        pos.instrument = Some(instrument.clone());
         let p = pos.quantity;
         let n = signed_qty;
 
@@ -1826,17 +1979,20 @@ impl BacktestEngine {
                     fill.taker_order_id,
                     fill.maker_order_id,
                 );
-                self.bt_state.trades.push(TradeRecord::new(
-                    trade,
-                    (total_pnl * 1e6) as i64,
-                    (total_fee * 1e6) as i64,
-                    (total_close_qty * n.signum() * 1e6) as i64,
-                    instrument.clone(), // T2.4 新增
-                    entry_price,
-                    entry_time_ns,
-                    entry_fill_ids,
-                    exit_fill_ids,
-                ));
+                self.bt_state.trades.push(
+                    TradeRecord::new(
+                        trade,
+                        (total_pnl * 1e6) as i64,
+                        (total_fee * 1e6) as i64,
+                        (total_close_qty * n.signum() * 1e6) as i64,
+                        instrument.clone(), // T2.4 新增
+                        entry_price,
+                        entry_time_ns,
+                        entry_fill_ids,
+                        exit_fill_ids,
+                    )
+                    .with_instrument_id(instrument_id),
+                );
                 // 清仓
                 pos.quantity = 0.0;
                 pos.avg_cost = 0.0;
@@ -1902,17 +2058,20 @@ impl BacktestEngine {
                     fill.taker_order_id,
                 );
                 // 旧仓 net_quantity = -total_close_qty * p.signum()
-                self.bt_state.trades.push(TradeRecord::new(
-                    close_trade,
-                    (total_pnl * 1e6) as i64,
-                    (total_fee * 1e6) as i64,
-                    (-total_close_qty * p.signum() * 1e6) as i64,
-                    instrument.clone(), // T2.4 新增
-                    entry_price,
-                    entry_time_ns,
-                    old_fill_ids,
-                    exit_fill_ids,
-                ));
+                self.bt_state.trades.push(
+                    TradeRecord::new(
+                        close_trade,
+                        (total_pnl * 1e6) as i64,
+                        (total_fee * 1e6) as i64,
+                        (-total_close_qty * p.signum() * 1e6) as i64,
+                        instrument.clone(), // T2.4 新增
+                        entry_price,
+                        entry_time_ns,
+                        old_fill_ids,
+                        exit_fill_ids,
+                    )
+                    .with_instrument_id(instrument_id),
+                );
                 // 开反向 n + p
                 pos.quantity = n + p;
                 pos.avg_cost = fill_price;
@@ -1930,11 +2089,11 @@ impl BacktestEngine {
             _ => {}
         }
 
-        if self.is_margined(instrument) {
+        if self.is_margined_for_id(instrument_id, instrument) {
             let realized_after = self
                 .bt_state
                 .position_states
-                .get(instrument)
+                .get(&account_id)
                 .map(|p| p.realized_pnl)
                 .unwrap_or(0.0);
             // 平仓/反手时把本次实现的盈亏记回自由余额（开仓/加仓时为 0）。
@@ -1995,9 +2154,17 @@ impl BacktestEngine {
     /// 幂等性:同一 `instrument` 多次 mark 事件,后到的覆盖前到的(最新价生效)。
     /// spec §5.2 / §4.4。
     fn handle_mark(&mut self, mark: MarkEvent) {
+        let instrument_id = if mark.instrument_id.is_empty() {
+            mark.instrument.legacy_routing_id()
+        } else {
+            mark.instrument_id.clone()
+        };
         self.bt_state
             .mark_cache
-            .insert(mark.instrument, mark.mark_price);
+            .insert(instrument_id.clone(), mark.mark_price);
+        self.bt_state
+            .mark_instruments
+            .insert(instrument_id, mark.instrument.clone());
 
         // Phase B 改(0.5.0):Mark 事件现在也触 NAV 重采样,让 equity_curve
         // 反映 mark 价变化对未实现 PnL 的影响。频率受用户 push 节奏控制
@@ -2046,21 +2213,24 @@ impl BacktestEngine {
             .bt_state
             .position_states
             .iter()
-            .map(|(inst, pos)| {
+            .filter_map(|(instrument_id, pos)| {
+                let inst = pos.instrument.as_ref()?;
                 let mark = self
                     .bt_state
                     .mark_cache
-                    .get(inst)
+                    .get(instrument_id)
                     .map(|m| m.as_f64())
-                    // 0.19.0:mark 缺失时优先用**该 instrument 自己本 bar 的 mid_price**,
-                    // 而不是所有 instrument 共用末 leg 的标量 `fallback_mark` ——
-                    // 多品种共享账户下后者会把 A 品种持仓用 B 品种价格估值,NAV/PnL 失真。
-                    .or_else(|| self.bt_state.bar_mid_by_instrument.get(inst).copied())
+                    .or_else(|| {
+                        self.bt_state
+                            .bar_mid_by_instrument
+                            .get(instrument_id)
+                            .copied()
+                    })
                     .unwrap_or(fallback_mark);
-                if self.is_margined(inst) {
-                    (pos.quantity * (mark - pos.avg_cost), 0.0)
+                if self.is_margined_for_id(instrument_id, inst) {
+                    Some((pos.quantity * (mark - pos.avg_cost), 0.0))
                 } else {
-                    (0.0, pos.quantity * mark)
+                    Some((0.0, pos.quantity * mark))
                 }
             })
             .fold((0.0, 0.0), |acc, x| (acc.0 + x.0, acc.1 + x.1));
@@ -2101,13 +2271,18 @@ impl BacktestEngine {
             .bt_state
             .position_states
             .iter()
-            .map(|(inst, pos)| {
+            .map(|(instrument_id, pos)| {
                 let mark = self
                     .bt_state
                     .mark_cache
-                    .get(inst)
+                    .get(instrument_id)
                     .map(|m| m.as_f64())
-                    .or_else(|| self.bt_state.bar_mid_by_instrument.get(inst).copied())
+                    .or_else(|| {
+                        self.bt_state
+                            .bar_mid_by_instrument
+                            .get(instrument_id)
+                            .copied()
+                    })
                     .unwrap_or(pos.avg_cost);
                 pos.quantity * (mark - pos.avg_cost)
             })
@@ -2140,10 +2315,15 @@ impl BacktestEngine {
         }
 
         // 找当前持仓(可能为 0:尚无成交,funding 入账为 0)
+        let instrument_id = if funding.instrument_id.is_empty() {
+            funding.instrument.legacy_routing_id()
+        } else {
+            funding.instrument_id.clone()
+        };
         let qty = self
             .bt_state
             .position_states
-            .get(&funding.instrument)
+            .get(&instrument_id)
             .map(|p| p.quantity)
             .unwrap_or(0.0);
         let cash_delta = funding.cash_delta_for(qty);
@@ -2190,12 +2370,31 @@ impl BacktestEngine {
         mark_price: f64,
         timestamp: Timestamp,
     ) {
-        let evt = FundingEvent::new(
+        self.push_funding_for_id(
+            &instrument.legacy_routing_id(),
+            instrument,
+            funding_rate,
+            mark_price,
+            timestamp,
+        );
+    }
+
+    /// 显式 ID 的 funding 入队；规格只用于 spot/swap 与费率计算。
+    pub fn push_funding_for_id(
+        &mut self,
+        instrument_id: &str,
+        instrument: Instrument,
+        funding_rate: f64,
+        mark_price: f64,
+        timestamp: Timestamp,
+    ) {
+        let mut evt = FundingEvent::new(
             instrument,
             funding_rate,
             Price::from_f64(mark_price),
             timestamp,
         );
+        evt.instrument_id = instrument_id.to_string();
         self.event_queue.push(Event::Funding(evt));
     }
 
@@ -2242,11 +2441,20 @@ impl BacktestEngine {
     ///
     /// 0.7.1 改:返回 `&mut Self` 供链式调用。
     pub fn with_funding_schedule(&mut self, schedule: FundingSchedule) -> &mut Self {
+        self.with_funding_schedule_for_id(&schedule.instrument.legacy_routing_id(), schedule)
+    }
+
+    /// 显式 ID 注册 funding schedule。
+    pub fn with_funding_schedule_for_id(
+        &mut self,
+        instrument_id: &str,
+        schedule: FundingSchedule,
+    ) -> &mut Self {
         self.last_funding_ts
-            .entry(schedule.instrument.clone())
+            .entry(instrument_id.to_string())
             .or_insert(Timestamp::from_nanos(0));
         self.funding_schedules
-            .insert(schedule.instrument.clone(), schedule);
+            .insert(instrument_id.to_string(), schedule);
         self
     }
 
@@ -2256,7 +2464,12 @@ impl BacktestEngine {
     ///
     /// 0.7.1 改:返回 `&mut Self` 供链式调用。
     pub fn with_funding_schedule_disable(&mut self, instrument: &Instrument) -> &mut Self {
-        self.funding_schedules.remove(instrument);
+        self.with_funding_schedule_disable_for_id(&instrument.legacy_routing_id())
+    }
+
+    /// 按显式 ID 关闭 funding schedule，不影响同 raw 的另一腿。
+    pub fn with_funding_schedule_disable_for_id(&mut self, instrument_id: &str) -> &mut Self {
+        self.funding_schedules.remove(instrument_id);
         self
     }
 
@@ -2275,10 +2488,26 @@ impl BacktestEngine {
     ///
     /// 实际产生的 fill 数(0 = 无需减仓或未成交)。
     pub fn risk_reduce(&mut self, instrument: &Instrument, target_qty: f64, fee_rate: f64) -> u64 {
+        self.risk_reduce_for_id(
+            &instrument.legacy_routing_id(),
+            instrument,
+            target_qty,
+            fee_rate,
+        )
+    }
+
+    /// 按统一 ID 执行风险减仓。
+    pub fn risk_reduce_for_id(
+        &mut self,
+        instrument_id: &str,
+        instrument: &Instrument,
+        target_qty: f64,
+        fee_rate: f64,
+    ) -> u64 {
         let current = self
             .bt_state
             .position_states
-            .get(instrument)
+            .get(instrument_id)
             .map(|p| p.quantity)
             .unwrap_or(0.0);
         if current.abs() < 1e-12 {
@@ -2300,7 +2529,7 @@ impl BacktestEngine {
         let order_id = self
             .rebalance_next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let order = crate::matching::l3::engine_l3::build_leg_order(
+        let mut order = crate::matching::l3::engine_l3::build_leg_order(
             order_id,
             instrument,
             side,
@@ -2308,13 +2537,14 @@ impl BacktestEngine {
             Quantity::from_f64(delta.abs()),
             TimeInForce::IOC,
         );
+        order.instrument_id = instrument_id.to_string();
         let result = self.config.matching_engine.submit(order);
         let mut filled = 0u64;
         for fill in &result.fills {
             self.stats.orders_accepted += 1;
             self.stats.fills += 1;
             self.stats.total_pnl += fill_pnl_delta(fill);
-            self.apply_fill_with_fee(instrument, side, fill, fee_rate);
+            self.apply_fill_with_fee_for_id(instrument_id, instrument, side, fill, fee_rate);
             filled += 1;
         }
         filled
@@ -2336,50 +2566,55 @@ impl BacktestEngine {
             return;
         }
         // 先收集目标(不可变借用),再统一划转(可变借用),避免借用冲突
-        let mut targets: Vec<(Instrument, f64, String)> = Vec::new();
+        let mut targets: Vec<(String, Instrument, f64, String)> = Vec::new();
         if let Some(tracker) = self.margin.as_ref() {
-            for (inst, pos) in &self.bt_state.position_states {
-                let sym = instrument_key(inst);
-                if tracker.mode_of(&sym) != MarginMode::Isolated {
+            for (instrument_id, pos) in &self.bt_state.position_states {
+                let Some(inst) = pos.instrument.as_ref() else {
+                    continue;
+                };
+                let margin_key = self.margin_key_for(instrument_id, inst);
+                if tracker.mode_of(&margin_key) != MarginMode::Isolated {
                     continue;
                 }
-                let price = self.judged_price(inst, pos.avg_cost);
-                // 清仓后 quantity=0 → required=0 → 全额释放剩余保证金
-                let required = tracker.required_isolated(&sym, pos.quantity.abs() * price);
-                targets.push((inst.clone(), required, sym));
+                let price = self.judged_price_for_id(instrument_id, pos.avg_cost);
+                let required = tracker.required_isolated(&margin_key, pos.quantity.abs() * price);
+                targets.push((instrument_id.clone(), inst.clone(), required, margin_key));
             }
         }
         // 0.26.0 起:同帧多品种决策 / 强平序 = 品种标签字典序(键定义见
         // [`instrument_order_key`])。`position_states` 是 HashMap,而下方
         // `deposit_isolated` 在自由余额不足时会被夹小(见循环末尾注释),因此
         // 划转顺序直接决定各品种实得保证金金额 —— 必须与执行序解耦。
-        targets.sort_by_key(|(inst, _, _)| instrument_order_key(inst));
-        for (inst, required, sym) in targets {
-            let held = self.isolated_balance(&inst);
+        targets.sort_by_key(|(_, inst, _, _)| instrument_order_key(inst));
+        for (instrument_id, inst, required, sym) in targets {
+            let held = self.isolated_balance_for_id(&instrument_id);
             if required > held {
-                self.deposit_isolated(&inst, required - held);
+                self.deposit_isolated_for_id(&instrument_id, &inst, required - held);
             } else if held > required {
-                self.release_isolated(&inst, held - required);
+                self.release_isolated_for_id(&instrument_id, held - required);
             }
             // 两边账本必须一致:tracker 负责判定,引擎账本负责 NAV。
             // 以引擎实际余额为准：deposit 可能在现金不足时被夹小。
-            let actual = self.isolated_balance(&inst);
+            let actual = self.isolated_balance_for_id(&instrument_id);
             if let Some(tracker) = self.margin.as_mut() {
                 tracker.set_isolated(&sym, actual);
             }
         }
     }
 
-    /// 单个 instrument 的判定价:`mark_cache` → 本 bar 的 mid → 调用方给的兜底价
-    ///
-    /// 保证金核定与快照共用同一套顺序,避免"核定用均价、判定用 mark"导致
-    /// 两边算出不同的保证金需求。
-    fn judged_price(&self, instrument: &Instrument, fallback: f64) -> f64 {
+    /// 单个账户 ID 的判定价:`mark_cache` → 本 bar 的 mid → 调用方给的兜底价。
+    /// 保证金核定与快照共用同一套顺序，避免两边算出不同需求。
+    fn judged_price_for_id(&self, instrument_id: &str, fallback: f64) -> f64 {
         self.bt_state
             .mark_cache
-            .get(instrument)
+            .get(instrument_id)
             .map(|m| m.as_f64())
-            .or_else(|| self.bt_state.bar_mid_by_instrument.get(instrument).copied())
+            .or_else(|| {
+                self.bt_state
+                    .bar_mid_by_instrument
+                    .get(instrument_id)
+                    .copied()
+            })
             .unwrap_or(fallback)
     }
 
@@ -2420,22 +2655,23 @@ impl BacktestEngine {
             let Some(inst) = self.instrument_for_symbol(&act.symbol) else {
                 continue;
             };
-            let before_qty = self.get_position(&inst);
-            let filled = self.risk_reduce(&inst, act.target_qty, act.fee_rate);
+            let account_id = act.symbol.clone();
+            let before_qty = self.get_position_for_id(&account_id);
+            let filled = self.risk_reduce_for_id(&account_id, &inst, act.target_qty, act.fee_rate);
             if filled == 0 {
                 continue;
             }
             // 强平后把目标位清零：否则下一根 bar 的 begin_bar 会按旧 target 原样开回来
-            if let Some(leg) = self.bt_state.legs.get_mut(&inst) {
+            if let Some(leg) = self.bt_state.legs.get_mut(&account_id) {
                 leg.target_position = 0.0;
             }
-            self.liquidated_last_bar.insert(act.symbol.clone());
-            let after_qty = self.get_position(&inst);
+            self.liquidated_last_bar.insert(account_id.clone());
+            let after_qty = self.get_position_for_id(&account_id);
             let reduced_qty = (before_qty - after_qty).abs();
             let fee = reduced_qty * price * act.fee_rate;
 
             if act.margin_mode == MarginMode::Isolated {
-                let held = self.isolated_balance(&inst);
+                let held = self.isolated_balance_for_id(&account_id);
                 self.margin
                     .as_mut()
                     .expect("margin 存在性已在上方判定")
@@ -2449,12 +2685,13 @@ impl BacktestEngine {
                 // 强平费在 apply_fill 里已从 cash 扣过一次,这里的多释放部分正是把它补回,
                 // 等效于"逐仓强平费从子账户扣"(设计 §2.3),NAV 只损失一次费用。
                 if held > kept {
-                    self.release_isolated(&inst, held - kept);
+                    self.release_isolated_for_id(&account_id, held - kept);
                 }
             }
 
             events.push(LiquidationEvent {
                 timestamp_ns,
+                instrument_id: Some(account_id.clone()),
                 symbol: act.symbol.clone(),
                 margin_mode: act.margin_mode,
                 tier_from: act.tier_from,
@@ -2509,20 +2746,27 @@ impl BacktestEngine {
         &self.liquidated_last_bar
     }
 
-    /// 把 tracker 的 "BASE/QUOTE" 字符串映射回引擎内部 `Instrument`
+    /// 保证金账户 ID → 结构化合约规格。
     ///
-    /// 只从 `position_states` 找:强平只针对有持仓的品种,已清仓的条目
-    /// 仍留在 map 里(quantity=0),但不会产生新的强平动作。
-    ///
-    /// 逆查按 `HashMap` 迭代序取第一条匹配,因此同一 `"BASE/QUOTE"` 同时存在
-    /// spot + swap 时结果不确定(既有缺陷)。该组合在 0.26.0 被
-    /// `margin_snapshot` 的 `debug_assert!` 直接拒绝(见该函数内的语义边界注释)。
-    fn instrument_for_symbol(&self, symbol: &str) -> Option<Instrument> {
+    /// 新路径直接按完整 ID 精确查找；旧 Rust 路径仍按 `BASE/QUOTE` 兼容。
+    fn instrument_for_symbol(&self, account_id: &str) -> Option<Instrument> {
+        if let Some(pos) = self.bt_state.position_states.get(account_id)
+            && let Some(instrument) = &pos.instrument
+        {
+            return Some(instrument.clone());
+        }
+        if let Some(leg) = self.bt_state.legs.get(account_id) {
+            return Some(leg.instrument.clone());
+        }
         self.bt_state
             .position_states
-            .keys()
-            .find(|inst| instrument_key(inst) == symbol)
-            .cloned()
+            .values()
+            .find(|pos| {
+                pos.instrument
+                    .as_ref()
+                    .is_some_and(|inst| instrument_key(inst) == account_id)
+            })
+            .and_then(|pos| pos.instrument.clone())
     }
 
     /// 构建保证金判定所需的只读快照
@@ -2534,31 +2778,18 @@ impl BacktestEngine {
         let mut positions = HashMap::new();
         let mut prices = HashMap::new();
         let mut unrealized = HashMap::new();
-        for (inst, pos) in &self.bt_state.position_states {
+        for (instrument_id, pos) in &self.bt_state.position_states {
             if pos.quantity.abs() < 1e-12 {
-                continue; // 已清仓,不参与名义 / 维持保证金求和
+                continue;
             }
-            let sym = instrument_key(inst);
-            // 0.26.0 语义边界(F4):保证金账本 / 强平逆查都以 `"BASE/QUOTE"`
-            // 为键。同一 BASE/QUOTE 的 spot + swap 同时持仓时,本快照会把两条
-            // 持仓合并成一条(后插入静默覆盖),强平执行侧
-            // `instrument_for_symbol` 的反查也会随 HashMap 迭代序漂移。
-            // 这是既有缺陷,0.26.0 不做键域传播,改为「文档声明不支持 + 断言拦截」:
-            // debug 直接打断,release 告警一次防静默。
-            if positions.contains_key(&sym) {
-                debug_assert!(
-                    false,
-                    "0.26.0 语义边界:同一 BASE/QUOTE 的 spot+swap 同时配 margin 不支持\
-                     (保证金快照按 \"BASE/QUOTE\" 合并键、强平逆查歧义);\
-                     请只保留一个 margined leg,或改用不同 BASE/QUOTE"
-                );
-                warn_once_symbol_collision(&sym);
-            }
-            // 判定价复用 `judged_price`:保证金核定与强平判定必须用同一套兜底顺序
-            let price = self.judged_price(inst, pos.avg_cost);
-            positions.insert(sym.clone(), pos.quantity);
-            prices.insert(sym.clone(), price);
-            unrealized.insert(sym, (price - pos.avg_cost) * pos.quantity);
+            let Some(inst) = pos.instrument.as_ref() else {
+                continue;
+            };
+            let margin_key = self.margin_key_for(instrument_id, inst);
+            let price = self.judged_price_for_id(instrument_id, pos.avg_cost);
+            positions.insert(margin_key.clone(), pos.quantity);
+            prices.insert(margin_key.clone(), price);
+            unrealized.insert(margin_key, (price - pos.avg_cost) * pos.quantity);
         }
         MarginSnapshot {
             positions,
@@ -2605,25 +2836,35 @@ impl BacktestEngine {
         // 收集要 rebalance 的 leg(避免 borrow/mut borrow 冲突:先 copy 一份)
         // 复制为 (instrument, target) 元组列表;后续用 instrument 直接查
         // position_states 拿 current。
-        let mut legs: Vec<(Instrument, f64)> = self
+        let mut legs: Vec<(String, Instrument, f64)> = self
             .bt_state
             .legs
             .iter()
-            .map(|(inst, leg)| (inst.clone(), leg.target_position))
+            .map(|(account_id, leg)| {
+                (
+                    account_id.clone(),
+                    leg.instrument.clone(),
+                    leg.target_position,
+                )
+            })
             .collect();
         // 0.26.0 起:同帧多品种决策 / 强平序 = 品种标签字典序(键定义见
         // [`instrument_order_key`])。`bt_state.legs` 是 HashMap,迭代序不稳定:
         // 不排序会让下方 `rebalance_next_id.fetch_add` 的 order id ↔ 品种分配
         // 以及逐笔成交顺序随运行漂移(多品种回测曾因此不可复现)。单品种恒等。
-        legs.sort_by_key(|(inst, _)| instrument_order_key(inst));
+        if self.has_full_instrument_ids {
+            legs.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
+        } else {
+            legs.sort_by_key(|(_, inst, _)| instrument_order_key(inst));
+        }
 
         let mut triggered = 0u64;
         // 用 rebalance_next_id 原子计数器确保多次 rebalance 调用 id 唯一
-        for (instrument, target) in legs.into_iter() {
+        for (account_id, instrument, target) in legs.into_iter() {
             let current = self
                 .bt_state
                 .position_states
-                .get(&instrument)
+                .get(&account_id)
                 .map(|p| p.quantity)
                 .unwrap_or(0.0);
             let delta = target - current;
@@ -2641,13 +2882,13 @@ impl BacktestEngine {
             if self.frozen && increasing {
                 continue;
             }
-            if increasing && self.is_margined(&instrument) {
-                let sym = instrument_key(&instrument);
+            if increasing && self.is_margined_for_id(&account_id, &instrument) {
+                let margin_key = self.margin_key_for(&account_id, &instrument);
                 let margin_info = self.margin.as_ref().map(|t| {
                     (
-                        t.mode_of(&sym),
+                        t.mode_of(&margin_key),
                         t.specs()
-                            .get(&sym)
+                            .get(&margin_key)
                             .map(|s| s.leverage.max(1.0))
                             .unwrap_or(1.0),
                     )
@@ -2656,7 +2897,7 @@ impl BacktestEngine {
                     let price = self
                         .bt_state
                         .bar_mid_by_instrument
-                        .get(&instrument)
+                        .get(&account_id)
                         .copied()
                         .unwrap_or(0.0);
                     if price > 0.0 {
@@ -2677,30 +2918,34 @@ impl BacktestEngine {
                                     .bt_state
                                     .position_states
                                     .iter()
-                                    .filter(|(inst, pos)| {
+                                    .filter(|(id, pos)| {
+                                        let Some(inst) = pos.instrument.as_ref() else {
+                                            return false;
+                                        };
                                         pos.quantity.abs() >= 1e-12
-                                            && self.is_margined(inst)
-                                            && self
-                                                .margin
-                                                .as_ref()
-                                                .map(|t| {
-                                                    t.mode_of(&instrument_key(inst))
-                                                        == MarginMode::Cross
-                                                })
-                                                .unwrap_or(false)
+                                            && self.is_margined_for_id(id, inst)
+                                            && self.margin.as_ref().is_some_and(|t| {
+                                                t.mode_of(&self.margin_key_for(id, inst))
+                                                    == MarginMode::Cross
+                                            })
                                     })
-                                    .map(|(inst, pos)| {
+                                    .filter_map(|(id, pos)| {
+                                        let inst = pos.instrument.as_ref()?;
+                                        let margin_key = self.margin_key_for(id, inst);
                                         let lev = self
                                             .margin
                                             .as_ref()
                                             .and_then(|t| {
                                                 t.specs()
-                                                    .get(&instrument_key(inst))
+                                                    .get(&margin_key)
                                                     .map(|s| s.leverage.max(1.0))
                                             })
                                             .unwrap_or(1.0);
-                                        pos.quantity.abs() * self.judged_price(inst, pos.avg_cost)
-                                            / lev
+                                        Some(
+                                            pos.quantity.abs()
+                                                * self.judged_price_for_id(id, pos.avg_cost)
+                                                / lev,
+                                        )
                                     })
                                     .sum();
                                 let nav = self.compute_nav(self.config.clock.now(), price);
@@ -2726,7 +2971,7 @@ impl BacktestEngine {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // 0.7.0 改:用 build_leg_order 复用 seed_liquidity / liquidate_eod 的
             // 派发逻辑,避免 4 处分散维护(防止其中一处漏改 spot/swap 派发)。
-            let order = crate::matching::l3::engine_l3::build_leg_order(
+            let mut order = crate::matching::l3::engine_l3::build_leg_order(
                 order_id,
                 &instrument,
                 side,
@@ -2734,6 +2979,7 @@ impl BacktestEngine {
                 Quantity::from_f64(qty),
                 TimeInForce::IOC,
             );
+            order.instrument_id = account_id.clone();
             // 同步提交走 MatchingEngine(同 EOD 模式,不入事件队列)
             let result = self.config.matching_engine.submit(order);
             for fill in &result.fills {
@@ -2744,7 +2990,7 @@ impl BacktestEngine {
                     self.stats.pnl_peak = self.stats.total_pnl;
                 }
                 // 走 6 状态机更新持仓 / cash / realized_pnl
-                self.apply_fill(&instrument, side, fill);
+                self.apply_fill_for_id(&account_id, &instrument, side, fill);
                 triggered += 1;
             }
         }
@@ -2824,27 +3070,94 @@ impl BacktestEngine {
         };
 
         // 5. positions 快照(T3.5 改:`HashMap<Instrument, f64>`)
-        let positions: HashMap<Instrument, f64> = self
+        let positions_by_instrument_id: HashMap<String, f64> = self
             .bt_state
             .position_states
             .iter()
-            .filter(|(_, p)| p.quantity.abs() > 1e-9)
-            .map(|(inst, p)| (inst.clone(), p.quantity))
+            .filter(|(_, p)| p.quantity.abs() > 1e-9 && p.instrument.is_some())
+            .map(|(instrument_id, p)| {
+                let output_id = if self.has_full_instrument_ids || instrument_id.contains('.') {
+                    instrument_id.clone()
+                } else {
+                    self.display_instrument_id(p.instrument.as_ref().expect("已过滤缺规格持仓"))
+                };
+                (output_id, p.quantity)
+            })
             .collect();
+        let positions: HashMap<Instrument, f64> = if self.has_full_instrument_ids {
+            HashMap::new()
+        } else {
+            self.bt_state
+                .position_states
+                .values()
+                .filter(|p| p.quantity.abs() > 1e-9)
+                .filter_map(|p| Some((p.instrument.clone()?, p.quantity)))
+                .collect()
+        };
 
-        // 5b. T3.5 新增:leg_targets + marks 快照
-        let leg_targets: HashMap<Instrument, f64> = self
+        // 5b. leg_targets + marks 快照
+        let leg_targets_by_instrument_id: HashMap<String, f64> = self
             .bt_state
             .legs
             .iter()
-            .map(|(inst, cfg)| (inst.clone(), cfg.target_position))
+            .map(|(instrument_id, cfg)| {
+                let output_id = if self.has_full_instrument_ids || instrument_id.contains('.') {
+                    instrument_id.clone()
+                } else {
+                    self.display_instrument_id(&cfg.instrument)
+                };
+                (output_id, cfg.target_position)
+            })
             .collect();
-        let marks: HashMap<Instrument, f64> = self
+        let leg_targets: HashMap<Instrument, f64> = if self.has_full_instrument_ids {
+            HashMap::new()
+        } else {
+            self.bt_state
+                .legs
+                .values()
+                .map(|cfg| (cfg.instrument.clone(), cfg.target_position))
+                .collect()
+        };
+        let marks_by_instrument_id: HashMap<String, f64> = self
             .bt_state
             .mark_cache
             .iter()
-            .map(|(inst, p)| (inst.clone(), p.as_f64()))
+            .map(|(instrument_id, price)| {
+                let output_id = if self.has_full_instrument_ids || instrument_id.contains('.') {
+                    instrument_id.clone()
+                } else if let Some(instrument) = self.bt_state.mark_instruments.get(instrument_id) {
+                    self.display_instrument_id(instrument)
+                } else if let Some(pos) = self.bt_state.position_states.get(instrument_id) {
+                    pos.instrument
+                        .as_ref()
+                        .map(|inst| self.display_instrument_id(inst))
+                        .unwrap_or_else(|| instrument_id.clone())
+                } else {
+                    instrument_id.clone()
+                };
+                (output_id, price.as_f64())
+            })
             .collect();
+        // Greek/风险视图仍以结构化规格为键；交易路由不使用该 map。
+        // full-ID 模式禁止再生成旧 BASE/QUOTE 视图，避免同 raw spot/perp 合并。
+        let marks: HashMap<Instrument, f64> = if self.has_full_instrument_ids {
+            HashMap::new()
+        } else {
+            self.bt_state
+                .mark_cache
+                .iter()
+                .filter_map(|(id, price)| {
+                    let instrument = self
+                        .bt_state
+                        .position_states
+                        .get(id)
+                        .and_then(|pos| pos.instrument.clone())
+                        .or_else(|| self.bt_state.legs.get(id).map(|leg| leg.instrument.clone()))
+                        .or_else(|| self.bt_state.mark_instruments.get(id).cloned())?;
+                    Some((instrument, price.as_f64()))
+                })
+                .collect()
+        };
 
         // 6. win_rate / sharpe_ratio 从 TradingMetrics 取
         //    默认按 15-min bar 年化(每根 bar 900s,一年 35040 根)
@@ -2883,9 +3196,12 @@ impl BacktestEngine {
             win_rate,
             sharpe_ratio,
             positions,
+            positions_by_instrument_id,
             // T3.5 新增
             leg_targets,
+            leg_targets_by_instrument_id,
             marks,
+            marks_by_instrument_id,
             // 0.5.0 新增(Phase C):funding 累计 PnL
             total_funding_pnl: self.bt_state.total_funding_pnl,
             // 0.5.0 新增(Phase D):rebalance 触发次数(累计所有
@@ -2916,6 +3232,7 @@ impl BacktestEngine {
             .specs()
             .iter()
             .map(|(symbol, spec)| EffectiveMarginSpec {
+                instrument_id: Some(self.output_account_key(symbol)),
                 symbol: symbol.clone(),
                 leverage: spec.leverage,
                 margin_mode: match spec.mode {
@@ -2940,23 +3257,6 @@ fn instrument_key(inst: &Instrument) -> String {
         Instrument::Spot(s) => format!("{}/{}", s.base.as_str(), s.quote.as_str()),
         Instrument::Swap(s) => format!("{}/{}", s.base.as_str(), s.quote.as_str()),
     }
-}
-
-/// 同一 `"BASE/QUOTE"` 下 spot + swap 同持(见 [`instrument_key`] 的键合并)的
-/// 告警去重(0.26.0 F4)
-///
-/// debug 构建由 `margin_snapshot` 里的 `debug_assert!` 直接打断;release 构建
-/// 断言被编译掉,所以这里补一次进程级 `warn!`,避免"静默互相覆盖"没有痕迹。
-/// 用 `Once` 而不是每 bar 每品种告警:该组合应被彻底禁止,刷屏没有额外信息量。
-fn warn_once_symbol_collision(symbol: &str) {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| {
-        tracing::warn!(
-            symbol,
-            "0.26.0 语义边界:同一 BASE/QUOTE 的 spot+swap 同时配 margin 不支持\
-             (保证金快照合并键 / 强平逆查歧义),结果不可依赖;本进程仅告警一次"
-        );
-    });
 }
 
 /// 同帧多品种决策 / 强平序的统一排序键(0.26.0 C4 新增)
@@ -3519,6 +3819,74 @@ mod tests {
         assert_eq!(result.marks.len(), 2);
     }
 
+    #[test]
+    fn same_spec_different_full_ids_isolate_positions_marks_and_fills() {
+        let mut q = EventQueue::new();
+        let mut b = EventBuilder::new(0);
+        let instrument = Instrument::Spot(SpotInstrument {
+            base: Symbol::from("BTC"),
+            quote: Symbol::from("USDT"),
+        });
+        let binance_id = "BTCUSDT.BINANCE";
+        let okx_id = "BTCUSDT.OKX";
+
+        for (order_id, instrument_id, price, quantity, ts) in [
+            (1, binance_id, 100.0, 2.0, 1_000),
+            (2, okx_id, 100.0, 3.0, 2_000),
+        ] {
+            let mut ask = make_limit_order(order_id, "BTC", "USDT", Side::Sell, price, quantity);
+            ask.instrument = instrument.clone();
+            ask.instrument_id = instrument_id.to_string();
+            q.push(b.order(
+                Timestamp::from_nanos(ts),
+                order_id,
+                OrderAction::Submitted(ask),
+            ));
+
+            let mut buy =
+                make_limit_order(order_id + 10, "BTC", "USDT", Side::Buy, price, quantity);
+            buy.instrument = instrument.clone();
+            buy.instrument_id = instrument_id.to_string();
+            q.push(b.order(
+                Timestamp::from_nanos(ts + 1),
+                order_id + 10,
+                OrderAction::Submitted(buy),
+            ));
+
+            let mut mark = MarkEvent::new(
+                instrument.clone(),
+                Price::from_f64(if order_id == 1 { 110.0 } else { 90.0 }),
+                Timestamp::from_nanos(ts + 2),
+            );
+            mark.instrument_id = instrument_id.to_string();
+            q.push(Event::Mark(mark));
+        }
+
+        let mut engine = BacktestEngine::new(simple_config(), q).with_full_instrument_ids();
+        let result = engine.run();
+
+        assert_eq!(result.positions_by_instrument_id[binance_id], 2.0);
+        assert_eq!(result.positions_by_instrument_id[okx_id], 3.0);
+        assert_eq!(result.marks_by_instrument_id[binance_id], 110.0);
+        assert_eq!(result.marks_by_instrument_id[okx_id], 90.0);
+        assert!(result.positions.is_empty());
+        assert!(result.marks.is_empty());
+        for fill in &result.fills_detail {
+            assert!(
+                fill.instrument_id == binance_id || fill.instrument_id == okx_id,
+                "成交必须保留显式完整 ID: {}",
+                fill.instrument_id
+            );
+        }
+        let buy_ids: HashSet<&str> = result
+            .fills_detail
+            .iter()
+            .filter(|fill| fill.quantity.as_f64() > 0.0)
+            .map(|fill| fill.instrument_id.as_str())
+            .collect();
+        assert_eq!(buy_ids, HashSet::from([binance_id, okx_id]));
+    }
+
     /// 无 mark 事件时 marks 应为空 HashMap
     #[test]
     fn test_marks_empty_when_no_mark_event() {
@@ -3819,15 +4187,41 @@ mod tests {
             contract_size: 1.0,
         });
 
-        // delta-neutral: spot long +1, swap short -1
-        engine.set_target_position(btc_spot.clone(), 1.0);
-        engine.set_target_position(btc_swap.clone(), -1.0);
+        // 旧 label API 无法区分同 BASE/QUOTE 的 spot/swap；显式账户 ID 才能隔离。
+        let spot_id = "BTC/USDT:SPOT";
+        let swap_id = "BTC/USDT:SWAP";
+        engine.set_target_position_for_id(spot_id, btc_spot.clone(), 1.0);
+        engine.set_target_position_for_id(swap_id, btc_swap.clone(), -1.0);
 
-        assert_eq!(engine.get_target_position(&btc_spot), Some(1.0));
-        assert_eq!(engine.get_target_position(&btc_swap), Some(-1.0));
+        assert_eq!(engine.get_target_position_for_id(spot_id), Some(1.0));
+        assert_eq!(engine.get_target_position_for_id(swap_id), Some(-1.0));
         // 互不串扰
         assert_eq!(engine.get_position(&btc_spot), 0.0);
         assert_eq!(engine.get_position(&btc_swap), 0.0);
+    }
+
+    #[test]
+    fn full_ids_key_account_snapshots_without_changing_legacy_view() {
+        let inst = Instrument::Spot(SpotInstrument {
+            base: Symbol::from("BTC"),
+            quote: Symbol::from("USDT"),
+        });
+        let instrument_id = "BTCUSDT.BINANCE";
+        let mut engine =
+            BacktestEngine::new(simple_config(), EventQueue::new()).with_full_instrument_ids();
+        engine.set_target_position_for_id(instrument_id, inst.clone(), 0.5);
+
+        let result = engine.run();
+        assert_eq!(
+            result.leg_targets_by_instrument_id.get(instrument_id),
+            Some(&0.5)
+        );
+        assert_eq!(
+            result.leg_targets.get(&inst),
+            None,
+            "完整 ID 路径不再生成 BASE/QUOTE 旧视图"
+        );
+        assert_eq!(engine.account_instrument_id(&inst), "BTC/USDT");
     }
 
     /// leg_targets 出现在 RunResult 快照中
@@ -4582,16 +4976,21 @@ mod tests {
         let btc_spot = btc_spot_inst();
         let btc_swap = btc_swap_inst();
 
+        let spot_id = "BTC/USDT:SPOT";
+        let swap_id = "BTC/USDT:SWAP";
         // spot book 预挂 sell 1.0(让 spot buy 能吃)
-        push_sell_order(&mut q, &mut b, 1, btc_spot.clone(), 50_000.0, 1.0);
+        let mut ask = make_limit_order(1, "BTC", "USDT", Side::Sell, 50_000.0, 1.0);
+        ask.instrument = btc_spot.clone();
+        ask.instrument_id = spot_id.to_string();
+        q.push(b.order(Timestamp::from_nanos(0), 1, OrderAction::Submitted(ask)));
         // swap book 不挂单(让 swap sell 没对手,验证 L1 按 instrument 隔离)
         // 关键:swap 上 0 流动性,swap rebalance 发 sell 没 fill,total triggered = 1
 
         let mut engine = BacktestEngine::new(simple_config(), q);
         engine.run();
 
-        engine.set_target_position(btc_spot.clone(), 1.0);
-        engine.set_target_position(btc_swap.clone(), -1.0);
+        engine.set_target_position_for_id(spot_id, btc_spot.clone(), 1.0);
+        engine.set_target_position_for_id(swap_id, btc_swap.clone(), -1.0);
 
         let triggered = engine.rebalance_to_target(Some(1e-6));
         // spot 1 fill + swap 0 fill(sell 没对手) = 1
@@ -4600,10 +4999,10 @@ mod tests {
             "spot fill 1 + swap no fill = 1(关键:swap sell 无 buy 对手)"
         );
         // spot position 应=+1.0
-        assert!((engine.get_position(&btc_spot) - 1.0).abs() < 1e-9);
+        assert!((engine.get_position_for_id(spot_id) - 1.0).abs() < 1e-9);
         // swap 没 fill → position = 0
         assert!(
-            engine.get_position(&btc_swap).abs() < 1e-9,
+            engine.get_position_for_id(swap_id).abs() < 1e-9,
             "swap 应=0(无对手 fill)"
         );
     }
@@ -4972,24 +5371,41 @@ mod tests {
         let btc_perp = btc_swap_inst();
         let btc_spot = btc_spot_inst();
 
+        let spot_id = "BTC/USDT:SPOT";
+        let perp_id = "BTC/USDT:SWAP";
+
         // 1) 推 perp mark + 预挂 perp BUY 0.1
-        push_mark_event(&mut q, &mut b, btc_perp.clone(), 50_000.0, 1_000);
-        push_perp_buy(&mut q, &mut b, 2, btc_perp.clone(), 50_001.0, 0.1);
+        let mut mark = MarkEvent::new(
+            btc_perp.clone(),
+            Price::from_f64(50_000.0),
+            Timestamp::from_nanos(1_000),
+        );
+        mark.instrument_id = perp_id.to_string();
+        q.push(Event::Mark(mark));
+        let mut perp_buy = crate::matching::l3::engine_l3::build_leg_order(
+            2,
+            &btc_perp,
+            Side::Buy,
+            OrderType::Limit {
+                price: Price::from_f64(50_001.0),
+            },
+            Quantity::from_f64(0.1),
+            TimeInForce::GTC,
+        );
+        perp_buy.instrument_id = perp_id.to_string();
+        q.push(b.order(
+            Timestamp::from_nanos(1_000),
+            2,
+            OrderAction::Submitted(perp_buy),
+        ));
         // 预挂 spot ask(让 begin_bar_multi rebalance spot long 能撮合)
+        let mut spot_ask = make_limit_order(3, "BTC", "USDT", Side::Sell, 50_001.0, 1.0);
+        spot_ask.instrument = btc_spot.clone();
+        spot_ask.instrument_id = spot_id.to_string();
         q.push(b.order(
             Timestamp::from_nanos(4_000),
             3,
-            OrderAction::Submitted(Order::spot(
-                3,
-                "BTC",
-                "USDT",
-                Side::Sell,
-                OrderType::Limit {
-                    price: Price::from_f64(50_001.0),
-                },
-                Quantity::from_f64(1.0),
-                TimeInForce::GTC,
-            )),
+            OrderAction::Submitted(spot_ask),
         ));
 
         let mut engine = BacktestEngine::new(simple_config(), q);
@@ -4997,31 +5413,36 @@ mod tests {
         engine.run();
         // 3) 启用 auto_rebalance + 目标 spot long +1, perp short -0.1
         engine.with_auto_rebalance(1e-6);
-        engine.set_target_position(btc_spot.clone(), 1.0);
-        engine.set_target_position(btc_perp.clone(), -0.1);
+        engine.set_target_position_for_id(spot_id, btc_spot.clone(), 1.0);
+        engine.set_target_position_for_id(perp_id, btc_perp.clone(), -0.1);
         // 4) 启用 8h funding schedule(只对 perp)
-        engine.with_funding_schedule(FundingSchedule::fixed_8h(btc_perp.clone(), 0.0001));
+        engine.with_funding_schedule_for_id(
+            perp_id,
+            FundingSchedule::fixed_8h(btc_perp.clone(), 0.0001),
+        );
         // 5) 跳 8h
         engine
             .config
             .clock
             .set(Timestamp::from_nanos(8 * 3600 * 1_000_000_000));
         // 6) begin_bar_multi(spot+perp 同 bar):rebalance → funding
-        let legs: Vec<(axon_core::types::Instrument, f64)> =
-            vec![(btc_spot.clone(), 50_000.0), (btc_perp.clone(), 50_000.0)];
-        engine.begin_bar_multi(legs);
+        let legs = vec![
+            (spot_id.to_string(), btc_spot.clone(), 50_000.0),
+            (perp_id.to_string(), btc_perp.clone(), 50_000.0),
+        ];
+        engine.begin_bar_multi_for_id(legs);
         // 7) 消费 funding event
         let result = engine.run();
         // sanity:spot long +1, perp short -0.1
         assert!(
-            (engine.get_position(&btc_spot) - 1.0).abs() < 1e-9,
+            (engine.get_position_for_id(spot_id) - 1.0).abs() < 1e-9,
             "spot 应=+1.0,got {}",
-            engine.get_position(&btc_spot)
+            engine.get_position_for_id(spot_id)
         );
         assert!(
-            (engine.get_position(&btc_perp) - (-0.1)).abs() < 1e-9,
+            (engine.get_position_for_id(perp_id) - (-0.1)).abs() < 1e-9,
             "perp 应=-0.1,got {}",
-            engine.get_position(&btc_perp)
+            engine.get_position_for_id(perp_id)
         );
         // 期望:perp short -0.1 收 funding = +0.5(spot 无 funding,跳过)
         assert!(
@@ -5578,8 +5999,16 @@ mod tests {
         let default_cfg = engine.default_seed_liquidity_config.unwrap();
         assert!((default_cfg.half_spread - 0.1).abs() < 1e-9);
         // per-leg spot/perp 已设
-        assert!(engine.seed_liquidity_per_leg.contains_key(&btc_spot));
-        assert!(engine.seed_liquidity_per_leg.contains_key(&btc_perp));
+        assert!(
+            engine
+                .seed_liquidity_per_leg
+                .contains_key(&btc_spot.legacy_routing_id())
+        );
+        assert!(
+            engine
+                .seed_liquidity_per_leg
+                .contains_key(&btc_perp.legacy_routing_id())
+        );
     }
 
     /// 0.7.1 新增:链式调用风格无副作用(顺序敏感)

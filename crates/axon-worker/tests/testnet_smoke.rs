@@ -205,6 +205,7 @@ fn testnet_smoke_limit_cancel_market_reconcile() {
     );
     sink.submit(
         OrderIntent::Submit(OrderSpec {
+            instrument_id: btc().legacy_routing_id(),
             instrument: btc(),
             side: CoreSide::Buy,
             quantity: Quantity::from_f64(SMOKE_QTY),
@@ -265,6 +266,7 @@ fn testnet_smoke_limit_cancel_market_reconcile() {
     // ── 4) 市价买单 → 轮询 LiveSink 直到 OMS 收到 Filled ─────────────────
     sink.submit(
         OrderIntent::Submit(OrderSpec {
+            instrument_id: btc().legacy_routing_id(),
             instrument: btc(),
             side: CoreSide::Buy,
             quantity: Quantity::from_f64(SMOKE_QTY),
@@ -381,6 +383,7 @@ fn testnet_smoke_limit_cancel_market_reconcile() {
     // ── 6) 收尾：留一笔未成交挂单，验证 shutdown 会撤单 + disconnect ─────
     sink.submit(
         OrderIntent::Submit(OrderSpec {
+            instrument_id: btc().legacy_routing_id(),
             instrument: btc(),
             side: CoreSide::Buy,
             quantity: Quantity::from_f64(SMOKE_QTY),
@@ -858,7 +861,7 @@ fn local_snapshot(sink: &LiveSink) -> LocalSnapshot {
         .into_iter()
         .filter_map(|position| {
             let quantity = position.quantity.to_f64()?;
-            (quantity.abs() > f64::EPSILON).then_some((position.symbol, quantity))
+            (quantity.abs() > f64::EPSILON).then_some((position.instrument_id, quantity))
         })
         .collect();
     let fill_ids = sink
@@ -2628,7 +2631,7 @@ fn testnet_book_and_strategy_callbacks() {
         fn on_trade(&mut self, ev: &TradeEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent> {
             let mut c = self.counts.lock().unwrap();
             c.trade += 1;
-            c.last_ctx_position = ctx.positions.get(ev.instrument).copied().unwrap_or(0.0);
+            c.last_ctx_position = ctx.position(ev.instrument_id).unwrap_or(0.0);
             Vec::new()
         }
         fn on_quote(
@@ -2640,7 +2643,7 @@ fn testnet_book_and_strategy_callbacks() {
             c.quote += 1;
             c.books_seen = ctx.books.len();
             assert!(
-                ctx.books.contains_key(ev.instrument),
+                ctx.book(ev.instrument_id).is_some(),
                 "on_quote 时 ctx.books 必须已注入同一品种"
             );
             Vec::new()
@@ -2652,7 +2655,9 @@ fn testnet_book_and_strategy_callbacks() {
         ) -> Vec<OrderIntent> {
             let mut c = self.counts.lock().unwrap();
             c.order += 1;
-            c.last_ctx_position = ctx.positions.get(&btc_swap()).copied().unwrap_or(0.0);
+            c.last_ctx_position = ctx
+                .position(ev.instrument_id.as_deref().unwrap_or("BTC/USDT"))
+                .unwrap_or(0.0);
             println!(
                 "[events] on_order order_id={} action={:?}",
                 ev.order_id, ev.action
@@ -2662,7 +2667,9 @@ fn testnet_book_and_strategy_callbacks() {
         fn on_fill(&mut self, ev: &axon_kernel::FillEventView, ctx: &HostCtx) -> Vec<OrderIntent> {
             let mut c = self.counts.lock().unwrap();
             c.fill += 1;
-            c.fill_ctx_position = ctx.positions.get(&btc_swap()).copied().unwrap_or(0.0);
+            c.fill_ctx_position = ctx
+                .position(ev.instrument_id.as_deref().unwrap_or("BTC/USDT"))
+                .unwrap_or(0.0);
             println!(
                 "[events] on_fill price={} qty={} ctx_position={}",
                 ev.price, ev.quantity, c.fill_ctx_position
@@ -2699,9 +2706,8 @@ fn testnet_book_and_strategy_callbacks() {
         }
         sampler.sync_to_kernel(
             kernel,
-            &HashMap::from([(btc_swap(), book.clone())]),
+            &HashMap::from([(btc_swap().legacy_routing_id(), book.clone())]),
             Instant::now(),
-            |_| format!("{BASE}/{QUOTE}"),
             None,
         );
         kernel.poll_external().expect("poll_external");
@@ -2741,6 +2747,7 @@ fn testnet_book_and_strategy_callbacks() {
         let events = sink
             .submit(
                 OrderIntent::Submit(OrderSpec {
+                    instrument_id: btc_swap().legacy_routing_id(),
                     instrument: btc_swap(),
                     side: CoreSide::Buy,
                     quantity: Quantity::from_f64(SMOKE_QTY),
@@ -2817,6 +2824,7 @@ fn testnet_book_and_strategy_callbacks() {
         let mut core = KernelCore::new(&KernelConfig::default());
         sink.submit(
             OrderIntent::Submit(OrderSpec {
+                instrument_id: btc_swap().legacy_routing_id(),
                 instrument: btc_swap(),
                 side: CoreSide::Buy,
                 quantity: Quantity::from_f64(SMOKE_QTY),
@@ -2882,7 +2890,7 @@ fn testnet_book_and_strategy_callbacks() {
     let local = kernel
         .sink()
         .strategy_positions()
-        .and_then(|positions| positions.get(&btc_swap()).copied())
+        .and_then(|positions| positions.get(&btc_swap().legacy_routing_id()).copied())
         .unwrap_or(0.0);
     let venue = position_amount(&runtime, &config).to_f64().unwrap_or(0.0);
     println!("[events] strategy_positions BTC={local} / venue positionAmt={venue}");

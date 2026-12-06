@@ -20,7 +20,7 @@
 - 状态机:``OrderStatus`` —— ``New`` / ``Submitted`` / ``Acknowledged`` /
   ``PartiallyFilled`` / ``Filled`` / ``Cancelled`` / ``Rejected``
 - 组合:``Portfolio`` —— 独立可构造,生产用 ``OrderManager.snapshot_balance``
-- 持仓:``Position`` —— ``symbol`` / ``quantity`` / ``avg_price`` / ``realized_pnl`
+- 持仓:``Position`` —— ``instrument_id`` / ``quantity`` / ``avg_price`` / ``realized_pnl``
 - 异常:``OmsError`` —— 继承 builtin ``PyException`` 而非 ``AxonError``,
   避免 ``axon-oms`` 反向依赖 ``axon-python`` 造成 cargo 循环
 
@@ -37,14 +37,14 @@
     oms.deposit("USDT", 100_000)
 
     # 2) 提交订单(走工厂函数自动处理 Decimal)
-    oid = oms.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000, idempotency_key="k1"))
+    oid = oms.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000, idempotency_key="k1"))
     oms.update_status(oid, OrderStatus(kind="Acknowledged"))
 
     # 3) 处理 fill:状态机 + portfolio
     oms.add_fill(
         order_id=oid,
         fill_id="f1",
-        symbol="BTC-USDT",
+        instrument_id="BTCUSDT.BINANCE",
         price=50_000,
         quantity=0.1,  # 正=buy
         fee=0,
@@ -114,7 +114,7 @@ OrderDict = dict[str, Any]
 
 
 def limit_order(
-    symbol: str,
+    instrument_id: str,
     side: str,
     quantity: float | str | Decimal,
     price: float | str | Decimal,
@@ -127,10 +127,11 @@ def limit_order(
     ``axon_quant.backtest.spot_instrument()`` / ``swap_instrument()`` 构造
     或手写但需匹配 Rust 端 ``parse_instrument`` 协议);提供时通过
     ``Order.with_instrument()`` 链式注入,供跨 leg 风险约束 / 路由使用。
-    不提供时仅以 ``symbol`` 字符串作为规范化标识符(向后兼容)。
+    不提供时仅以 ``instrument_id`` 作为统一合约身份；交易所 raw symbol
+    只应出现在 exchange order / 行情边界，不写入 OMS 持仓身份。
 
     Args:
-        symbol: 交易对符号,如 ``"BTC-USDT"``
+        instrument_id: 完整统一合约身份，如 ``"BTCUSDT.BINANCE"``
         side: 订单方向,``"Buy"`` / ``"Sell"``(大小写不敏感)
         quantity: 订单数量(浮点 / 字符串 / ``Decimal``,推荐字符串保精度)
         price: 限价单价(同 quantity)
@@ -142,7 +143,7 @@ def limit_order(
     """
     py_side = Side.Buy if str(side).strip().lower() == "buy" else Side.Sell
     order = Order(
-        symbol=str(symbol),
+        instrument_id=str(instrument_id),
         side=py_side,
         order_type=OrderType.Limit,
         quantity=Decimal(str(quantity)),
@@ -155,7 +156,7 @@ def limit_order(
 
 
 def market_order(
-    symbol: str,
+    instrument_id: str,
     side: str,
     quantity: float | str | Decimal,
     idempotency_key: Optional[str] = None,
@@ -166,7 +167,7 @@ def market_order(
     0.6.0 起:可选 ``instrument`` 参数,语义与 ``limit_order`` 一致。
 
     Args:
-        symbol: 交易对符号
+        instrument_id: 完整统一合约身份
         side: ``"Buy"`` / ``"Sell"``
         quantity: 订单数量
         idempotency_key: 幂等性键(可选)
@@ -177,7 +178,7 @@ def market_order(
     """
     py_side = Side.Buy if str(side).strip().lower() == "buy" else Side.Sell
     order = Order(
-        symbol=str(symbol),
+        instrument_id=str(instrument_id),
         side=py_side,
         order_type=OrderType.Market,
         quantity=Decimal(str(quantity)),

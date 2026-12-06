@@ -125,7 +125,7 @@ pub fn run_full_trading_flow() {
     assert_eq!(oms.active_count(), 1, "filled 订单保留在 active(新设计)");
     assert_eq!(oms.snapshot_positions().len(), 1, "portfolio 收到 1 个持仓");
     let pos = &oms.snapshot_positions()[0];
-    assert_eq!(pos.symbol, "BTC-USDT");
+    assert_eq!(pos.instrument_id, "BTC-USDT");
     assert_eq!(pos.quantity, rust_decimal::Decimal::new(1, 3));
 
     let metrics = risk_engine.get_metrics(&portfolio);

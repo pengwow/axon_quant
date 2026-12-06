@@ -144,6 +144,15 @@ impl Instrument {
         format!("{}/{}", self.base().as_str(), self.quote().as_str())
     }
 
+    /// 旧 Rust 构造路径的内部路由键。
+    ///
+    /// 历史引擎的账户/持仓 map 以 `Instrument` 为键，其对外身份一直是
+    /// `BASE/QUOTE`；同 label 的 Spot/Swap 只在旧路径中互斥使用。新
+    /// Python/驱动路径必须使用完整 ID，不得通过本函数反查身份。
+    pub fn legacy_routing_id(&self) -> String {
+        self.label()
+    }
+
     /// 0.5.0 新增:从 `Symbol` 派生 `Instrument`(兼容旧 API)
     ///
     /// `Symbol` 格式约定:

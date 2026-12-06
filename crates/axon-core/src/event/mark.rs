@@ -20,7 +20,10 @@ use crate::types::{Instrument, Price};
 /// 详见 spec §4.4。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkEvent {
-    /// 品种
+    /// 统一合约身份（旧 Rust 构造路径为确定性 legacy ID）
+    #[serde(default)]
+    pub instrument_id: String,
+    /// 合约规格
     pub instrument: Instrument,
     /// 标记价格
     pub mark_price: Price,
@@ -32,6 +35,7 @@ impl MarkEvent {
     /// 创建 Mark 事件
     pub fn new(instrument: Instrument, mark_price: Price, timestamp: Timestamp) -> Self {
         Self {
+            instrument_id: instrument.legacy_routing_id(),
             instrument,
             mark_price,
             timestamp,

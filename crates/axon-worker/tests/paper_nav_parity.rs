@@ -93,6 +93,7 @@ impl StrategyHost for ScriptHost {
         self.idx += 1;
         match ratio {
             Some(r) => vec![OrderIntent::SetTarget {
+                instrument_id: ev.instrument_id.to_string(),
                 instrument: ev.instrument.clone(),
                 target_ratio: r,
             }],

@@ -85,8 +85,8 @@ def main() -> int:
     # builder 链式注入。`spot_instrument` / `swap_instrument` 工厂从
     # `axon_quant.backtest` 复用,spot 形式 `{"kind": "spot", ...}` /
     # swap 形式 `{"kind": "swap", "settle": ..., "contract_size": ...}`。
-    BTC_USDT = "BTC-USDT"
-    ETH_USDT = "ETH-USDT"
+    BTC_USDT = "BTCUSDT.BINANCE"
+    ETH_USDT = "ETHUSDT.BINANCE"
     BTC_SPOT = spot_instrument("BTC", "USDT")
     ETH_SPOT = spot_instrument("ETH", "USDT")
 
@@ -125,7 +125,7 @@ def main() -> int:
     oms.add_fill(
         order_id=oid,
         fill_id="fill-001",
-        symbol=BTC_USDT,
+        instrument_id=BTC_USDT,
         price=50_000.0,
         quantity=0.05,
         fee=0.25,
@@ -139,7 +139,7 @@ def main() -> int:
     oms.add_fill(
         order_id=oid,
         fill_id="fill-002",
-        symbol=BTC_USDT,
+        instrument_id=BTC_USDT,
         price=50_000.0,
         quantity=0.05,
         fee=0.25,

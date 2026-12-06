@@ -507,7 +507,7 @@ mod tests {
 
     fn make_pos(inst: Instrument, qty: f64) -> Position {
         Position {
-            symbol: inst.label().into(),
+            instrument_id: inst.label().into(),
             instrument: inst,
             quantity: Quantity::from_f64(qty),
             avg_cost: Price::from_f64(50_000.0),

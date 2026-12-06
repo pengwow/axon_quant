@@ -1,5 +1,5 @@
 {
-  "reasoning": "0.26.0 initial baseline: single-symbol canonical workloads (spec 2026-11-25 C3)",
+  "reasoning": "0.26.0 initial baseline: single-symbol canonical workloads (spec 2026-11-25 C3)；2026 统一合约身份迁移：新增 positions_by_instrument_id / leg_targets_by_instrument_id，既有数值与事件不变",
   "workload": "ema_cross",
   "config_hash": "422e1a3b8305023d67e22657af2f6717bd2129428b13457d6d76b1cf43df3c52",
   "metrics": {
@@ -197,6 +197,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000006,
         "price": 102.0,
         "quantity": 10.0,
@@ -213,6 +214,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000007,
         "price": 102.5,
         "quantity": 10.0,
@@ -229,6 +231,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000008,
         "price": 103.0,
         "quantity": 10.0,
@@ -245,6 +248,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000012,
         "price": 103.5,
         "quantity": 10.0,
@@ -261,6 +265,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000013,
         "price": 104.0,
         "quantity": 9.261083743842363,
@@ -277,6 +282,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000021,
         "price": 100.5,
         "quantity": 0.73843440623655,
@@ -293,6 +299,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000024,
         "price": 100.0,
         "quantity": 0.47091584159304034,
@@ -309,6 +316,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000033,
         "price": 97.5,
         "quantity": 10.0,
@@ -325,6 +333,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000034,
         "price": 97.0,
         "quantity": 10.0,
@@ -341,6 +350,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000035,
         "price": 96.5,
         "quantity": 10.0,
@@ -357,6 +367,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000039,
         "price": 98.5,
         "quantity": 10.0,
@@ -373,6 +384,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000040,
         "price": 98.0,
         "quantity": 8.993565179198853,
@@ -389,6 +401,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000042,
         "price": 101.5,
         "quantity": 10.0,
@@ -405,6 +418,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000043,
         "price": 102.0,
         "quantity": 10.0,
@@ -421,6 +435,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000044,
         "price": 102.5,
         "quantity": 10.0,
@@ -437,6 +452,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000048,
         "price": 104.5,
         "quantity": 10.0,
@@ -453,6 +469,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000049,
         "price": 105.0,
         "quantity": 8.120628344210111,
@@ -469,6 +486,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000057,
         "price": 105.5,
         "quantity": 1.1865483864692834,
@@ -485,6 +503,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000063,
         "price": 103.0,
         "quantity": 0.4349694254271199,
@@ -501,6 +520,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000066,
         "price": 105.5,
         "quantity": 0.5550631217569304,
@@ -515,11 +535,15 @@
     "leg_targets": {
       "BTC/USDT": 46.71250724509937
     },
+    "leg_targets_by_instrument_id": {
+      "BTC/USDT": 46.71250724509937
+    },
     "liquidation_count": 0,
     "liquidation_events": [],
     "margin_applied": false,
     "margin_specs_effective": [],
     "marks": {},
+    "marks_by_instrument_id": {},
     "max_drawdown": 282.7667050819946,
     "max_drawdown_pct": 0.02827667050819946,
     "nav_peak": 10000.0,
@@ -528,6 +552,9 @@
     "orders_modified": 0,
     "orders_rejected": 0,
     "positions": {
+      "BTC/USDT": 47.05417365407064
+    },
+    "positions_by_instrument_id": {
       "BTC/USDT": 47.05417365407064
     },
     "price_basis": "close",
@@ -577,6 +604,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "net_quantity": -49731999,
         "realized_pnl": -269662248,
         "trade": {

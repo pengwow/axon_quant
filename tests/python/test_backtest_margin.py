@@ -20,8 +20,8 @@ def _bars(start: float, step: float, n: int):
 class BuyStrategy:
     """鸭子类型策略：恒定买入，保证有持仓参与保证金检查。"""
 
-    def __init__(self, symbol: str):
-        self.symbol = symbol
+    def __init__(self, instrument_id: str):
+        self.instrument_id = instrument_id
 
     def on_bar(self, bar):
         return {"action_type": "buy", "confidence": 0.8, "target_position": 1.0}
@@ -46,10 +46,10 @@ def test_with_margin_is_callable():
 
 def test_margin_fields_default_when_disabled():
     """未启用保证金时结果字段保持中性默认值。"""
-    runner = worker.BacktestRunner(initial_cash=10_000.0)
-    runner.add_strategy(BuyStrategy("BTC/USDT"), symbol="BTC/USDT")
+    runner = worker.BacktestRunner(initial_cash=10_000.0, futures=True)
+    runner.add_strategy(BuyStrategy("BTCUSDT-PERP.BINANCE"), instrument_id="BTCUSDT-PERP.BINANCE")
 
-    result = runner.run(bars_by_symbol={"BTC/USDT": _bars(100.0, 1.0, 5)})
+    result = runner.run(bars_by_instrument_id={"BTCUSDT-PERP.BINANCE": _bars(100.0, 1.0, 5)})
 
     assert result.liquidation_events == []
     assert result.insurance_fund_loss == 0.0
@@ -64,10 +64,10 @@ def test_margin_fields_default_when_disabled():
 def test_with_margin_runs_with_minimal_brackets():
     """传入最小档位配置能正常跑完（不要求触发强平）。"""
     runner = worker.BacktestRunner(initial_cash=10_000.0, futures=True)
-    runner.add_strategy(BuyStrategy("BTC/USDT"), symbol="BTC/USDT")
+    runner.add_strategy(BuyStrategy("BTCUSDT-PERP.BINANCE"), instrument_id="BTCUSDT-PERP.BINANCE")
     runner.with_margin(
         {
-            "BTC/USDT": {
+            "BTCUSDT-PERP.BINANCE": {
                 "leverage": 10.0,
                 "mode": "cross",
                 "brackets": BTC_BRACKETS,
@@ -75,7 +75,7 @@ def test_with_margin_runs_with_minimal_brackets():
         }
     )
 
-    result = runner.run(bars_by_symbol={"BTC/USDT": _bars(100.0, 1.0, 5)})
+    result = runner.run(bars_by_instrument_id={"BTCUSDT-PERP.BINANCE": _bars(100.0, 1.0, 5)})
 
     assert result.n_bars == 5
     assert isinstance(result.liquidation_events, list)
@@ -84,7 +84,7 @@ def test_with_margin_runs_with_minimal_brackets():
     assert result.margin_applied is True
     assert result.margin_specs_effective == [
         {
-            "symbol": "BTC/USDT",
+            "instrument_id": "BTCUSDT-PERP.BINANCE",
             "leverage": 10.0,
             "margin_mode": "cross",
             "bracket_source": "default",
@@ -97,10 +97,10 @@ def test_with_margin_runs_with_minimal_brackets():
 
 def test_result_exposes_effective_specs_and_counts():
     """未启用保证金时新增结果字段保持中性默认值，且旧 flag 已删除。"""
-    runner = worker.BacktestRunner(initial_cash=10_000.0)
-    runner.add_strategy(BuyStrategy("BTC/USDT"), symbol="BTC/USDT")
+    runner = worker.BacktestRunner(initial_cash=10_000.0, futures=True)
+    runner.add_strategy(BuyStrategy("BTCUSDT-PERP.BINANCE"), instrument_id="BTCUSDT-PERP.BINANCE")
 
-    result = runner.run(bars_by_symbol={"BTC/USDT": _bars(100.0, 1.0, 5)})
+    result = runner.run(bars_by_instrument_id={"BTCUSDT-PERP.BINANCE": _bars(100.0, 1.0, 5)})
 
     assert result.margin_applied is False
     assert result.margin_specs_effective == []

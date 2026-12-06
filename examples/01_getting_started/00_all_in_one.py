@@ -364,7 +364,7 @@ def demo_oms() -> None:
     # 2. 提交限价买单
     step(2, "提交限价买单: 买入 0.1 BTC @ 50,000")
     oid = oms.submit(
-        limit_order("BTC-USDT", "Buy", 0.1, 50_000, idempotency_key="order-001")
+        limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000, idempotency_key="order-001")
     )
     value("订单 ID", oid)
     status = oms.get_order_status(oid)
@@ -381,7 +381,7 @@ def demo_oms() -> None:
     oms.add_fill(
         order_id=oid,
         fill_id="fill-001",
-        symbol="BTC-USDT",
+        instrument_id="BTCUSDT.BINANCE",
         price=50_000.0,
         quantity=0.05,  # 买入 0.05 BTC (正数 = buy)
         fee=0.25,
@@ -395,7 +395,7 @@ def demo_oms() -> None:
     oms.add_fill(
         order_id=oid,
         fill_id="fill-002",
-        symbol="BTC-USDT",
+        instrument_id="BTCUSDT.BINANCE",
         price=50_000.0,
         quantity=0.05,  # 再成交 0.05 BTC
         fee=0.25,
@@ -421,7 +421,7 @@ def demo_oms() -> None:
     # 7. 批量提交
     step(7, "批量提交多个订单")
     orders = [
-        limit_order("ETH-USDT", "Buy", 1.0, 3_000, idempotency_key=f"batch-{i}")
+        limit_order("ETHUSDT.BINANCE", "Buy", 1.0, 3_000, idempotency_key=f"batch-{i}")
         for i in range(3)
     ]
     ids = oms.batch_submit(orders)

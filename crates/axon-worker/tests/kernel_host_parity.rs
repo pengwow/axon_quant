@@ -60,7 +60,7 @@ impl Strategy for StateAbsoluteStrategy {
         &self.name
     }
 
-    fn symbol(&self) -> &str {
+    fn instrument_id(&self) -> &str {
         &self.symbol
     }
 

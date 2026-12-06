@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use axon_kernel::{BookSnapshot, InstrumentMode};
+use axon_kernel::{BookSnapshot, InstrumentMode, InstrumentRegistry};
 
 use crate::book_sampler::BookRecordV1;
 
@@ -21,6 +21,8 @@ pub struct FileBookReplay {
     path: PathBuf,
     reader: BufReader<File>,
     mode: InstrumentMode,
+    /// 新 paper/live 入口的完整身份表；存在时禁止 default 猜测未知品种。
+    registry: Option<InstrumentRegistry>,
     rows_per_tick: usize,
     /// 已读取行号（从 1 开始）
     pub lines_read: u64,
@@ -43,6 +45,25 @@ impl FileBookReplay {
         mode: InstrumentMode,
         rows_per_tick: usize,
     ) -> Result<Self, String> {
+        Self::open_inner(path, mode, None, rows_per_tick)
+    }
+
+    /// 新入口使用注册表解析完整 ID 与旧 BASE/QUOTE 录制。
+    pub fn open_with_registry(
+        path: impl AsRef<Path>,
+        mode: InstrumentMode,
+        registry: InstrumentRegistry,
+        rows_per_tick: usize,
+    ) -> Result<Self, String> {
+        Self::open_inner(path, mode, Some(registry), rows_per_tick)
+    }
+
+    fn open_inner(
+        path: impl AsRef<Path>,
+        mode: InstrumentMode,
+        registry: Option<InstrumentRegistry>,
+        rows_per_tick: usize,
+    ) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path)
             .map_err(|e| format!("打开簿回放文件 {} 失败: {e}", path.display()))?;
@@ -63,7 +84,7 @@ impl FileBookReplay {
                 continue;
             }
             saw_line = true;
-            if parse_line(&line, mode).is_ok() {
+            if parse_line(&line, mode, registry.as_ref()).is_ok() {
                 valid += 1;
                 break;
             }
@@ -84,6 +105,7 @@ impl FileBookReplay {
             path,
             reader,
             mode,
+            registry,
             rows_per_tick,
             lines_read: 0,
             records: 0,
@@ -94,7 +116,7 @@ impl FileBookReplay {
 
     /// 推进最多 `rows_per_tick` 条有效记录。EOF 返回空 Vec 且 `finished=true`；
     /// `rows_per_tick=0` 时不读文件、不改变状态。
-    pub fn poll_batch(&mut self) -> Vec<(axon_core::Instrument, BookSnapshot)> {
+    pub fn poll_batch(&mut self) -> Vec<(String, axon_core::Instrument, BookSnapshot)> {
         if self.finished || self.rows_per_tick == 0 {
             return Vec::new();
         }
@@ -122,10 +144,10 @@ impl FileBookReplay {
             if line.trim().is_empty() {
                 continue;
             }
-            match parse_line(&line, self.mode) {
-                Ok((instrument, snapshot)) => {
+            match parse_line(&line, self.mode, self.registry.as_ref()) {
+                Ok((instrument_id, instrument, snapshot)) => {
                     self.records += 1;
-                    out.push((instrument, snapshot));
+                    out.push((instrument_id, instrument, snapshot));
                 }
                 Err(err) => {
                     self.skipped += 1;
@@ -145,10 +167,20 @@ impl FileBookReplay {
 fn parse_line(
     line: &str,
     mode: InstrumentMode,
-) -> Result<(axon_core::Instrument, BookSnapshot), String> {
+    registry: Option<&InstrumentRegistry>,
+) -> Result<(String, axon_core::Instrument, BookSnapshot), String> {
     let record: BookRecordV1 =
         serde_json::from_str(line).map_err(|e| format!("JSON 解析失败: {e}"))?;
     let (key, snapshot) = record.into_snapshot()?;
+    if let Some(registry) = registry {
+        let (instrument_id, instrument) = registry
+            .resolve_recorded(key.trim())
+            .ok_or_else(|| format!("簿录制品种 {key:?} 未在当前 instrument_ids 中注册"))?;
+        if snapshot.bids.is_empty() || snapshot.asks.is_empty() {
+            return Err("完整簿记录缺少买/卖盘档位".to_string());
+        }
+        return Ok((instrument_id, instrument, snapshot));
+    }
     let normalized = key.trim().replace('-', "/").to_uppercase();
     let Some((base, quote)) = normalized.split_once('/') else {
         return Err(format!(
@@ -161,7 +193,9 @@ fn parse_line(
     if snapshot.bids.is_empty() || snapshot.asks.is_empty() {
         return Err("完整簿记录缺少买/卖盘档位".to_string());
     }
-    Ok((mode.instrument(&normalized), snapshot))
+    let instrument = mode.instrument(&normalized);
+    let instrument_id = instrument.legacy_routing_id();
+    Ok((instrument_id, instrument, snapshot))
 }
 
 #[cfg(test)]
@@ -204,14 +238,14 @@ mod tests {
 
         let first = replay.poll_batch();
         assert_eq!(first.len(), 2, "每批最多 2 条有效记录");
-        assert_eq!(first[0].0.base().as_str(), "BTC");
-        assert_eq!(first[1].0.base().as_str(), "ETH");
+        assert_eq!(first[0].1.base().as_str(), "BTC");
+        assert_eq!(first[1].1.base().as_str(), "ETH");
         assert_eq!(replay.skipped, 1);
         assert!(!replay.finished);
 
         let second = replay.poll_batch();
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].1.sequence, Some(3));
+        assert_eq!(second[0].2.sequence, Some(3));
         assert!(replay.finished, "读到 EOF 应标记结束");
         assert!(replay.poll_batch().is_empty(), "EOF 后不再产出");
         assert_eq!(replay.records, 3);
@@ -306,7 +340,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write_lines(dir.path(), &[&record_json("BTC/USDT", 1, 7)]);
         let mut replay = FileBookReplay::open(&path, InstrumentMode::Spot, 1).unwrap();
-        let (_, snapshot) = replay.poll_batch().remove(0);
+        let (_, _, snapshot) = replay.poll_batch().remove(0);
         assert_eq!(
             snapshot.bids[0],
             BookLevel {

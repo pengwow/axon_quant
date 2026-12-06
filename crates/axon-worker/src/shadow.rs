@@ -69,7 +69,7 @@ const MICRO_TOL: i64 = 2;
 /// Shadow 双跑的外部输入
 ///
 /// 字段与 `BacktestRunner::run()` 的四个入参一一对应。注意
-/// `funding_by_symbol` / `capital_budget` 只有**旧路径**从这里读：新内核的
+/// `funding_by_instrument_id` / `capital_budget` 只有**旧路径**从这里读：新内核的
 /// 配置在构造 [`Kernel`] 时固化（`KernelConfig`），调用方必须给两套装配传
 /// **同一份**值，否则差异会被如实计入报告而不是被这里悄悄抹平。
 #[derive(Debug, Clone, Default)]
@@ -78,8 +78,8 @@ pub struct ShadowInput {
     pub bars_by_symbol: BTreeMap<String, Vec<Option<Bar>>>,
     /// 逐 bar state（下标与 bars 对齐；缺项按 `Value::Null` 处理）
     pub states_by_symbol: BTreeMap<String, Vec<serde_json::Value>>,
-    /// 资金费查找表（`symbol -> (纳秒时间戳 -> (rate, mark))`）
-    pub funding_by_symbol: BTreeMap<String, BTreeMap<i64, (f64, f64)>>,
+    /// 资金费查找表（统一 ID 或旧 Rust legacy 键 -> 时间戳表）。
+    pub funding_by_instrument_id: BTreeMap<String, BTreeMap<i64, (f64, f64)>>,
     /// 组合资金预算（调用方传 `initial_cash × leverage`）
     pub capital_budget: Option<f64>,
 }
@@ -163,7 +163,7 @@ pub fn run_shadow(
     let old = runtime.block_on(runner.run(
         &input.bars_by_symbol,
         &input.states_by_symbol,
-        &input.funding_by_symbol,
+        &input.funding_by_instrument_id,
         input.capital_budget,
     ));
 

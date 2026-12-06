@@ -142,6 +142,8 @@ impl OrderStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Order {
     pub id: OrderId,
+    /// 统一合约身份；旧 OMS 快照中的 `symbol` 仅在反序列化时恢复。
+    #[serde(alias = "symbol")]
     pub instrument_id: String,
     /// 0.6.0 新增:结构化 instrument 标识(spot / swap),与 `instrument_id` 并存。
     /// 老 snapshot / 老调用方不传时 = `None`,运行期用 `instrument_id` 字符串作为 fallback;
@@ -276,3 +278,30 @@ pub const OMS_SNAPSHOT_VERSION_LEGACY: u64 = 1;
 
 // Stage B-MVP 新增 — Portfolio 子结构导出
 pub use crate::portfolio::{PortfolioSnapshot, Position};
+
+#[cfg(test)]
+mod identity_serde_tests {
+    use super::*;
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn order_uses_instrument_id_and_restores_legacy_symbol() {
+        let order = Order::new(
+            "BTCUSDT-PERP.BINANCE".to_string(),
+            Side::Buy,
+            OrderType::Market,
+            Decimal::ONE,
+            Decimal::ZERO,
+        );
+        let value = serde_json::to_value(&order).expect("序列化 Order");
+        assert_eq!(value["instrument_id"], "BTCUSDT-PERP.BINANCE");
+        assert!(value.get("symbol").is_none());
+
+        let mut legacy = value;
+        let object = legacy.as_object_mut().expect("Order JSON 对象");
+        object.remove("instrument_id");
+        object.insert("symbol".to_string(), "BTC/USDT".into());
+        let restored: Order = serde_json::from_value(legacy).expect("恢复旧 Order");
+        assert_eq!(restored.instrument_id, "BTC/USDT");
+    }
+}

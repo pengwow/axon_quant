@@ -45,8 +45,10 @@ pub struct RLStrategyHost {
     backend: Box<dyn InferenceBackend>,
     /// 观测组装规格（与训练侧共用）
     spec: ObservationSpec,
-    /// 本 Host 负责的品种
+    /// 本 Host 负责的撮合规格。
     symbol: Instrument,
+    /// 本 Host 负责的完整统一身份。
+    instrument_id: String,
     /// 已收市窗口，最多 `spec.required_history_depth()` 根，按时间升序存放
     ///
     /// 深度是 `window_size + 最大聚合窗口`，不是 `window_size`：观测窗口里最旧的
@@ -71,11 +73,24 @@ impl RLStrategyHost {
         symbol: Instrument,
         action_space: ActionSpace,
     ) -> EnvResult<Self> {
-        let decoder = ActionDecoder::from_space(&action_space, &crate::core::symbol_key(&symbol))?;
+        let instrument_id = crate::core::symbol_key(&symbol);
+        Self::with_instrument_id(backend, spec, instrument_id, symbol, action_space)
+    }
+
+    /// 使用完整统一 ID 构造 Host；新 Python/驱动入口必须走这里。
+    pub fn with_instrument_id(
+        backend: Box<dyn InferenceBackend>,
+        spec: ObservationSpec,
+        instrument_id: String,
+        symbol: Instrument,
+        action_space: ActionSpace,
+    ) -> EnvResult<Self> {
+        let decoder = ActionDecoder::from_space(&action_space, &instrument_id)?;
         Ok(Self {
             backend,
             spec,
             symbol,
+            instrument_id,
             history: Vec::new(),
             decoder,
         })
@@ -112,8 +127,8 @@ impl StrategyHost for RLStrategyHost {
     }
 
     fn on_event(&mut self, ev: &BarClosedEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent> {
-        // 多 Host 共用主回路时按品种自行过滤
-        if ev.instrument != &self.symbol {
+        // 多 Host 共用主回路时按完整身份过滤，不能只比较 base/quote 规格。
+        if ev.instrument_id != self.instrument_id {
             return Vec::new();
         }
 
@@ -126,10 +141,10 @@ impl StrategyHost for RLStrategyHost {
         }
 
         // 2) 组合视图：HostCtx 只有持仓 / 权益 / 盯市价，现金按权益反推
-        let position = ctx.positions.get(&self.symbol).copied().unwrap_or(0.0);
+        let position = ctx.positions.get(ev.instrument_id).copied().unwrap_or(0.0);
         let last_price = ctx
             .last_price
-            .get(&self.symbol)
+            .get(ev.instrument_id)
             .copied()
             .filter(|price| *price > 0.0)
             .unwrap_or(bar.close);
@@ -181,7 +196,8 @@ impl StrategyHost for RLStrategyHost {
             }
         };
         vec![OrderIntent::SetTarget {
-            instrument: self.symbol.clone(),
+            instrument_id: ev.instrument_id.to_string(),
+            instrument: ev.instrument.clone(),
             target_ratio: self.decoder.decode_target_ratio(&action),
         }]
     }
@@ -301,9 +317,9 @@ mod tests {
 
     fn ctx(equity: f64, position: f64, price: f64) -> HostCtx {
         HostCtx {
-            positions: [(btc(), position)].into_iter().collect(),
+            positions: [("BTC/USDT".to_string(), position)].into_iter().collect(),
             equity,
-            last_price: [(btc(), price)].into_iter().collect(),
+            last_price: [("BTC/USDT".to_string(), price)].into_iter().collect(),
             ..HostCtx::default()
         }
     }
@@ -313,6 +329,7 @@ mod tests {
         let null = serde_json::Value::Null;
         let ev = BarClosedEvent {
             instrument: &btc(),
+            instrument_id: "BTC/USDT",
             interval: "1m",
             bar: &b,
             ts: Timestamp::from_nanos(b.timestamp.nanos + MIN),
@@ -439,6 +456,7 @@ mod tests {
         let b = bar(0, 100.0);
         let ev = BarClosedEvent {
             instrument: &eth(),
+            instrument_id: "ETH/USDT",
             interval: "1m",
             bar: &b,
             ts: Timestamp::from_nanos(MIN),
@@ -467,7 +485,7 @@ mod tests {
     fn test_host_runs_inside_kernel_main_loop() {
         let config = KernelConfig {
             initial_cash: 10_000.0,
-            expected_instruments: [btc()].into_iter().collect(),
+            expected_instruments: [btc().legacy_routing_id()].into_iter().collect(),
             seed: SeedLiquidity {
                 half_spread: 0.0005,
                 depth_levels: 5,
@@ -481,7 +499,11 @@ mod tests {
         let frames: Vec<GridFrame> = (0..3)
             .map(|idx| GridFrame {
                 ts: Timestamp::from_nanos(idx as i64 * MIN),
-                bars: vec![(btc(), bar(idx as i64 * MIN, 100.0))],
+                bars: vec![(
+                    btc().legacy_routing_id(),
+                    btc(),
+                    bar(idx as i64 * MIN, 100.0),
+                )],
                 states: Default::default(),
             })
             .collect();

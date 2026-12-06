@@ -106,8 +106,13 @@ pub struct KernelConfig {
     pub force_liquidate: bool,
     /// 每品种保证金规格(key = `"BTC/USDT"`);空 = 不启用保证金模拟
     pub margin_specs: HashMap<String, MarginSpec>,
-    /// 品种撮合口径(决定 symbol → Instrument 的构造)
+    /// 品种撮合口径(决定 legacy symbol → Instrument 的构造)
     pub instrument_mode: InstrumentMode,
+    /// 完整统一 ID ↔ Instrument 的显式注册表。
+    ///
+    /// 新 Python/驱动入口必须填充；为空只表示旧 Rust 测试/旧恢复路径，
+    /// 此时账务键回退 `"BASE/QUOTE"`，不能用于跨 venue 身份隔离。
+    pub instruments_by_id: crate::InstrumentRegistry,
     /// K 线周期(`"1m"` / `"15m"` / `"1h"`),用于推导收市时刻
     pub interval: String,
     /// 自动 rebalance 阈值(绝对数量);`BacktestRunner` 固定 0.001
@@ -117,13 +122,13 @@ pub struct KernelConfig {
     /// 组合资金约束(调用方传 `initial_cash × leverage`);
     /// 启用保证金(`margin_specs` 非空)时强制停用,口径见 `BacktestRunner::run`
     pub capital_budget: Option<f64>,
-    /// 资金费查找表(`symbol -> (纳秒时间戳 -> (rate, mark))`)
+    /// 资金费查找表（`instrument_id -> (纳秒时间戳 -> (rate, mark))`）。
     ///
-    /// 历史数据链路按交易所原始 symbol(如 `BTCUSDT`)建表,因此查找时同时
-    /// 尝试 `BTC/USDT` / `BTCUSDT` / `BTC-USDT` 三种写法。
-    pub funding_by_symbol: BTreeMap<String, BTreeMap<i64, (f64, f64)>>,
+    /// 旧 Rust 调用方和历史数据在空 registry 时仍可能使用 `BTC/USDT` 或 raw
+    /// `BTCUSDT` 作为 legacy 候选；registry 非空时只查完整 ID，避免跨 venue 串用。
+    pub funding_by_instrument_id: BTreeMap<String, BTreeMap<i64, (f64, f64)>>,
     /// 网格屏障的期望品种全集(回测可精确知道;为空时由 `load_frames` 推导)
-    pub expected_instruments: HashSet<Instrument>,
+    pub expected_instruments: HashSet<String>,
 }
 
 impl Default for KernelConfig {
@@ -135,20 +140,21 @@ impl Default for KernelConfig {
             force_liquidate: false,
             margin_specs: HashMap::new(),
             instrument_mode: InstrumentMode::Spot,
+            instruments_by_id: crate::InstrumentRegistry::new(),
             interval: "1m".to_string(),
             rebalance_threshold: 0.001,
             seed: SeedLiquidity::default(),
             capital_budget: None,
-            funding_by_symbol: BTreeMap::new(),
+            funding_by_instrument_id: BTreeMap::new(),
             expected_instruments: HashSet::new(),
         }
     }
 }
 
-/// instrument → 账务 key(`"BASE/QUOTE"`)
+/// 未注册完整 ID 时的 legacy 账务键。
 ///
-/// 与 `axon-backtest` 内部 `instrument_key` 同一口径,保证金 / 强平快照都用它,
-/// 内核必须逐字对齐否则 `liquidated_before` 永远命中不了。
+/// 仅用于旧 Rust 测试和旧 journal/snapshot 恢复。新 Python/驱动路径必须先
+/// 注册 `InstrumentId -> Instrument`，不能把这个 `"BASE/QUOTE"` 当作统一身份。
 pub(crate) fn symbol_key(instrument: &Instrument) -> String {
     format!(
         "{}/{}",
@@ -163,10 +169,12 @@ pub(crate) fn symbol_key(instrument: &Instrument) -> String {
 /// 以及编排层需要的状态映射。所有方法都是同步的,不做异步包装。
 pub struct KernelCore {
     engine: BacktestEngine,
-    /// 各品种最近一次真实 bar 的 close(前向填充,用于盯市与名义价值折算)
+    /// 完整 instrument_id（旧路径为 `"BASE/QUOTE"`）→ 最近 bar close。
     last_price: BTreeMap<String, f64>,
-    /// 已知品种(key = `"BASE/QUOTE"`),`last_price` 与目标位都要靠它回指
+    /// instrument_id → 撮合规格；`last_price` 与目标位据此回指。
     instruments: BTreeMap<String, Instrument>,
+    /// 统一 ID ↔ 结构化规格注册表。
+    registry: crate::InstrumentRegistry,
     /// 本轮最终生效的目标数量(绝对数量,含预算缩放结果)
     effective_targets: BTreeMap<String, f64>,
     /// 上一根 bar 被强平的品种 key 快照
@@ -195,6 +203,10 @@ impl KernelCore {
             },
             EventQueue::new(),
         );
+        if !config.instruments_by_id.is_empty() {
+            // 只有显式完整 ID 路径改变保证金键与排序；旧 Rust/journal 路径保持 canonical parity。
+            engine = engine.with_full_instrument_ids();
+        }
         // 与 `BacktestRunner::run()` 一致的撮合配置(parity 常量)
         engine.with_auto_rebalance(config.rebalance_threshold);
         engine.with_seed_liquidity(
@@ -204,6 +216,7 @@ impl KernelCore {
         );
         Self {
             engine,
+            registry: config.instruments_by_id.clone(),
             last_price: BTreeMap::new(),
             instruments: BTreeMap::new(),
             effective_targets: BTreeMap::new(),
@@ -235,16 +248,37 @@ impl KernelCore {
         self.engine.nav(self.frame_ts)
     }
 
-    /// 当前持仓快照(只含非零仓位,正多负空)
-    ///
-    /// 引擎不暴露整张 `position_states`,这里按已知品种逐个查询拼出快照,
-    /// 开销 O(品种数),每 bar 一次可忽略。
-    pub fn positions(&self) -> HashMap<Instrument, f64> {
+    /// 完整 ID 对应的合约规格；禁止以规格反查身份。
+    pub fn instrument_spec(&self, instrument_id: &str) -> Option<&Instrument> {
+        self.instruments.get(instrument_id)
+    }
+
+    /// 供 HostCtx 填充 ID→规格表。
+    pub fn instruments_map(&self) -> HashMap<String, Instrument> {
         self.instruments
-            .values()
-            .filter_map(|inst| {
-                let qty = self.engine.get_position(inst);
-                (qty.abs() > 1e-12).then(|| (inst.clone(), qty))
+            .iter()
+            .map(|(id, instrument)| (id.clone(), instrument.clone()))
+            .collect()
+    }
+
+    /// 保存 ID 对应的合约规格，不改变行情/持仓状态。
+    pub fn register_instrument_spec(&mut self, instrument_id: &str, instrument: Instrument) {
+        self.instruments
+            .insert(instrument_id.to_string(), instrument);
+    }
+
+    /// 完整 ID 对应的交易所原始代码；未注册时返回 None，禁止猜测拼接。
+    pub fn raw_symbol(&self, instrument_id: &str) -> Option<&str> {
+        self.registry.raw_symbol(instrument_id)
+    }
+
+    /// 当前持仓快照，键为完整 instrument_id（旧路径为 legacy label）。
+    pub fn positions(&self) -> HashMap<String, f64> {
+        self.instruments
+            .keys()
+            .filter_map(|id| {
+                let qty = self.engine.get_position_for_id(id);
+                (qty.abs() > 1e-12).then(|| (id.clone(), qty))
             })
             .collect()
     }
@@ -274,16 +308,26 @@ impl KernelCore {
         self.engine.trades_since(cursor)
     }
 
-    /// 更新某品种的最新价(前向填充的写入点)
-    pub fn update_last_price(&mut self, instrument: &Instrument, price: f64) {
-        let key = symbol_key(instrument);
-        self.instruments.insert(key.clone(), instrument.clone());
-        self.last_price.insert(key, price);
+    /// 显式 ID 更新最新价；Instrument 仅保存规格。
+    pub fn update_last_price_for_id(
+        &mut self,
+        instrument_id: &str,
+        instrument: &Instrument,
+        price: f64,
+    ) {
+        self.instruments
+            .insert(instrument_id.to_string(), instrument.clone());
+        self.last_price.insert(instrument_id.to_string(), price);
     }
 
-    /// 某品种的最新价
+    /// 旧 Rust 入口的 latest-price 包装。
+    pub fn update_last_price(&mut self, instrument: &Instrument, price: f64) {
+        self.update_last_price_for_id(&instrument.legacy_routing_id(), instrument, price);
+    }
+
+    /// 某品种的最新价（旧 Rust 便捷查询）。
     pub fn last_price(&self, instrument: &Instrument) -> Option<f64> {
-        self.last_price.get(&symbol_key(instrument)).copied()
+        self.last_price_by_key(&instrument.legacy_routing_id())
     }
 
     /// 按账务 key 查最新价(预算缩放 / 资金费兜底用)
@@ -291,22 +335,23 @@ impl KernelCore {
         self.last_price.get(key).copied()
     }
 
-    /// 全部已知品种的最新价(`Instrument -> price`,供 `HostCtx` 回填)
-    pub fn last_price_map(&self) -> HashMap<Instrument, f64> {
-        self.instruments
-            .iter()
-            .filter_map(|(key, inst)| self.last_price.get(key).map(|p| (inst.clone(), *p)))
-            .collect()
+    /// 全部已知品种的最新价（instrument_id -> price，供 `HostCtx` 回填）。
+    pub fn last_price_map(&self) -> HashMap<String, f64> {
+        self.last_price.clone().into_iter().collect()
     }
 
     /// `begin_bar_multi` 的 legs:所有已有最新价的品种
     ///
     /// 尚未出现真实 bar(未上市 / 数据缺口)的品种不参与 seed 与盯市,与
     /// `BacktestRunner` 的 `legs` 过滤条件一致。
-    pub fn legs(&self) -> Vec<(Instrument, f64)> {
+    pub fn legs(&self) -> Vec<(String, Instrument, f64)> {
         self.instruments
             .iter()
-            .filter_map(|(key, inst)| self.last_price.get(key).map(|p| (inst.clone(), *p)))
+            .filter_map(|(key, inst)| {
+                self.last_price
+                    .get(key)
+                    .map(|p| (key.clone(), inst.clone(), *p))
+            })
             .collect()
     }
 
@@ -316,7 +361,12 @@ impl KernelCore {
     /// `begin_bar_multi` 的自动 rebalance 之前取,否则本 bar 的强平信息会被
     /// 上一 bar 的清空覆盖。
     pub fn snapshot_liquidated(&mut self) {
-        self.liquidated_before = self.engine.liquidated_symbols().clone();
+        let mut ids = HashSet::new();
+        for liquidation_key in self.engine.liquidated_symbols() {
+            // 引擎现在直接记录账户 ID；旧 Rust 与完整 ID 均无需规格反查。
+            ids.insert(liquidation_key.clone());
+        }
+        self.liquidated_before = ids;
     }
 
     /// 上一根 bar 被强平的品种 key 集合
@@ -329,17 +379,28 @@ impl KernelCore {
     /// 全部复用引擎实现;`sample_bar_nav` 在引擎内部完成,内核不要再调一次。
     pub fn begin_bar_multi(&mut self) {
         let legs = self.legs();
-        self.engine.begin_bar_multi(legs);
+        self.engine.begin_bar_multi_for_id(legs);
     }
 
     /// 登记某品种本轮生效的目标数量(由 sink 的换算点写入)
-    pub fn set_effective_target(&mut self, instrument: &Instrument, quantity: f64) {
-        let key = symbol_key(instrument);
-        self.instruments.insert(key.clone(), instrument.clone());
-        self.effective_targets.insert(key, quantity);
+    pub fn set_effective_target_for_id(
+        &mut self,
+        instrument_id: &str,
+        instrument: &Instrument,
+        quantity: f64,
+    ) {
+        self.instruments
+            .insert(instrument_id.to_string(), instrument.clone());
+        self.effective_targets
+            .insert(instrument_id.to_string(), quantity);
     }
 
-    /// 本轮生效目标数量(`"BASE/QUOTE" -> qty`)
+    /// 旧 Rust 策略的目标登记包装。
+    pub fn set_effective_target(&mut self, instrument: &Instrument, quantity: f64) {
+        self.set_effective_target_for_id(&instrument.legacy_routing_id(), instrument, quantity);
+    }
+
+    /// 本轮生效目标数量（instrument_id -> qty）
     pub fn effective_targets(&self) -> &BTreeMap<String, f64> {
         &self.effective_targets
     }
@@ -355,11 +416,15 @@ impl KernelCore {
     ///
     /// - 未命中 `liquidated_before`:什么都不做,沿用上一轮生效目标;
     /// - 命中(刚被强平):目标清零,避免 Hold 把旧目标原样写回去复活仓位。
-    pub fn resolve_hold(&mut self, instrument: &Instrument) {
-        let key = symbol_key(instrument);
-        if self.liquidated_before.contains(&key) {
-            self.set_effective_target(instrument, 0.0);
+    pub fn resolve_hold_for_id(&mut self, instrument_id: &str, instrument: &Instrument) {
+        if self.liquidated_before.contains(instrument_id) {
+            self.set_effective_target_for_id(instrument_id, instrument, 0.0);
         }
+    }
+
+    /// 旧 Rust 策略的 Hold 包装。
+    pub fn resolve_hold(&mut self, instrument: &Instrument) {
+        self.resolve_hold_for_id(&instrument.legacy_routing_id(), instrument);
     }
 
     /// 把本轮全部生效目标写入引擎并触发一次 rebalance
@@ -368,18 +433,36 @@ impl KernelCore {
     /// 才真正撮合。bar_id guard 会让同 bar 的第二次 rebalance 变成 no-op,
     /// 这是「目标下一根 bar 生效」时序的一部分,不要绕过。
     pub fn apply_effective_targets(&mut self) {
-        let targets: Vec<(Instrument, f64)> = self
+        let targets: Vec<(String, Instrument, f64)> = self
             .effective_targets
             .iter()
-            .filter_map(|(key, qty)| self.instruments.get(key).map(|inst| (inst.clone(), *qty)))
+            .filter_map(|(key, qty)| {
+                self.instruments
+                    .get(key)
+                    .map(|inst| (key.clone(), inst.clone(), *qty))
+            })
             .collect();
-        for (instrument, qty) in targets {
-            self.engine.set_target_position(instrument, qty);
+        for (instrument_id, instrument, qty) in targets {
+            self.engine
+                .set_target_position_for_id(&instrument_id, instrument, qty);
         }
         self.engine.rebalance_to_target(None);
     }
 
     /// 推入资金费结算事件
+    pub fn push_funding_for_id(
+        &mut self,
+        instrument_id: &str,
+        instrument: Instrument,
+        rate: f64,
+        mark_price: f64,
+        ts: Timestamp,
+    ) {
+        self.engine
+            .push_funding_for_id(instrument_id, instrument, rate, mark_price, ts);
+    }
+
+    /// 旧 Rust funding 入口。
     pub fn push_funding(
         &mut self,
         instrument: Instrument,
@@ -387,7 +470,13 @@ impl KernelCore {
         mark_price: f64,
         ts: Timestamp,
     ) {
-        self.engine.push_funding(instrument, rate, mark_price, ts);
+        self.push_funding_for_id(
+            &instrument.legacy_routing_id(),
+            instrument,
+            rate,
+            mark_price,
+            ts,
+        );
     }
 
     /// 保证金检查与强平(未启用保证金时引擎侧 no-op)

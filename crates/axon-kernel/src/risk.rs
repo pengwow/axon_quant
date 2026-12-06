@@ -47,8 +47,10 @@ mod tests {
     }
 
     fn submit_intent() -> OrderIntent {
+        let instrument = btc();
         OrderIntent::Submit(OrderSpec {
-            instrument: btc(),
+            instrument_id: instrument.legacy_routing_id(),
+            instrument,
             side: Side::Buy,
             quantity: Quantity::from_f64(1.0),
             price: None,

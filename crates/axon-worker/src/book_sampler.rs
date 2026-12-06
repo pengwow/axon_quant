@@ -125,7 +125,11 @@ impl BookRecorder {
 /// payload 携带同一快照，但 kernel 不会用它覆盖 `ctx.books`，也不会据此更新
 /// 最新价（depth 增量可能只是变动档，不是完整簿）。实时主订阅的 depth 事件
 /// 与文件回放都走这里的语义；调用方需先 `Kernel::set_book_snapshot`。
-pub fn quote_trigger_event(instrument: axon_core::Instrument, snapshot: &BookSnapshot) -> Event {
+pub fn quote_trigger_event(
+    instrument_id: String,
+    instrument: axon_core::Instrument,
+    snapshot: &BookSnapshot,
+) -> Event {
     let ts = Timestamp::from_nanos(snapshot.timestamp);
     let to_levels = |levels: &[BookLevel]| {
         levels
@@ -138,9 +142,10 @@ pub fn quote_trigger_event(instrument: axon_core::Instrument, snapshot: &BookSna
             })
             .collect()
     };
-    Event::MarketData(MarketDataEvent::with_instrument(
+    Event::MarketData(MarketDataEvent::with_instrument_id(
         0,
         ts,
+        instrument_id,
         instrument,
         MarketDataPayload::OrderBookSnapshot(OrderBookSnapshot {
             timestamp: ts,
@@ -261,30 +266,32 @@ impl BookSampler {
     pub fn sync_to_kernel(
         &mut self,
         kernel: &mut axon_kernel::Kernel,
-        books: &HashMap<axon_core::Instrument, SharedBook>,
+        books: &HashMap<String, SharedBook>,
         now: Instant,
-        mut key_of: impl FnMut(&axon_core::Instrument) -> String,
         mut recorder: Option<&mut BookRecorder>,
     ) {
-        for (instrument, book) in books {
-            let key = key_of(instrument);
-            let before_seq = self.last_progress.get(&key).map(|(seq, _)| *seq);
-            let Some(snapshot) = self.sample(&key, book, now) else {
+        for (key, book) in books {
+            let before_seq = self.last_progress.get(key).map(|(seq, _)| *seq);
+            let Some(snapshot) = self.sample(key, book, now) else {
                 continue;
             };
             let progressed = before_seq != snapshot.sequence;
             if progressed && let Some(recorder) = recorder.as_deref_mut() {
-                let record = BookRecordV1::from_snapshot(&key, &snapshot);
+                let record = BookRecordV1::from_snapshot(key, &snapshot);
                 if !recorder.record(&record) && !recorder.failure_reported {
                     recorder.failure_reported = true;
                     tracing::warn!(instrument = %key, "簿录制写盘失败，已停止录制（不影响交易）");
                 }
             }
-            kernel.set_book_snapshot(instrument.clone(), snapshot);
+            let Some(instrument) = kernel.instrument_spec_for_id(key).cloned() else {
+                tracing::warn!(instrument_id = %key, "簿快照缺少合约规格，跳过注入");
+                continue;
+            };
+            kernel.set_book_snapshot_for_id(key.clone(), instrument, snapshot);
         }
         for key in self.expired_keys(now) {
-            if let Some((instrument, _)) = books.iter().find(|(inst, _)| key_of(inst) == key) {
-                kernel.remove_book(instrument);
+            if books.contains_key(&key) {
+                kernel.remove_book_for_id(&key);
             }
             // 不 forget：保留 tombstone，直至 seq 前进（见 sample）。
         }
@@ -379,7 +386,7 @@ mod tests {
         let mut recorder = BookRecorder::open(&path).expect("录制");
         let instrument =
             axon_core::Instrument::from_symbol(&axon_core::types::Symbol::from("BTC/USDT"));
-        let books = HashMap::from([(instrument.clone(), shared.clone())]);
+        let books = HashMap::from([(instrument.legacy_routing_id(), shared.clone())]);
         let mut kernel = axon_kernel::Kernel::new(
             axon_kernel::KernelConfig::default(),
             Box::new(axon_kernel::NullSink),
@@ -389,18 +396,11 @@ mod tests {
         let t0 = Instant::now();
 
         // 走生产接线 sync_to_kernel：首次写、同 seq 重复不写、推进再写。
-        sampler.sync_to_kernel(
-            &mut kernel,
-            &books,
-            t0,
-            |_| "BTC/USDT".into(),
-            Some(&mut recorder),
-        );
+        sampler.sync_to_kernel(&mut kernel, &books, t0, Some(&mut recorder));
         sampler.sync_to_kernel(
             &mut kernel,
             &books,
             t0 + Duration::from_secs(1),
-            |_| "BTC/USDT".into(),
             Some(&mut recorder),
         );
         assert_eq!(recorder.written, 1, "同 seq 不得重复录制");
@@ -409,7 +409,6 @@ mod tests {
             &mut kernel,
             &books,
             t0 + Duration::from_secs(2),
-            |_| "BTC/USDT".into(),
             Some(&mut recorder),
         );
         assert_eq!(recorder.written, 2);
@@ -421,13 +420,13 @@ mod tests {
         let batch = replay.poll_batch();
         assert_eq!(batch.len(), 2);
         // 第一行是 seq=42，第二行是 seq=43；价格/档数/时间戳逐字段可还原。
-        assert_eq!(batch[0].1.sequence, Some(42));
-        assert_eq!(batch[1].1.sequence, Some(43));
-        assert_eq!(batch[0].1.bids.len(), 2);
-        assert_eq!(batch[0].1.best_bid(), Some(100.0));
-        assert_eq!(batch[1].1.best_ask(), Some(101.0));
-        assert_eq!(batch[0].0.base().as_str(), "BTC");
-        assert_eq!(batch[0].0.quote().as_str(), "USDT");
+        assert_eq!(batch[0].2.sequence, Some(42));
+        assert_eq!(batch[1].2.sequence, Some(43));
+        assert_eq!(batch[0].2.bids.len(), 2);
+        assert_eq!(batch[0].2.best_bid(), Some(100.0));
+        assert_eq!(batch[1].2.best_ask(), Some(101.0));
+        assert_eq!(batch[0].1.base().as_str(), "BTC");
+        assert_eq!(batch[0].1.quote().as_str(), "USDT");
         assert!(replay.finished);
     }
 
@@ -478,7 +477,7 @@ mod tests {
         let shared = book();
         let instrument =
             axon_core::Instrument::from_symbol(&axon_core::types::Symbol::from("BTC/USDT"));
-        let books = HashMap::from([(instrument, shared.clone())]);
+        let books = HashMap::from([(instrument.legacy_routing_id(), shared.clone())]);
         let mut kernel = axon_kernel::Kernel::new(
             axon_kernel::KernelConfig::default(),
             Box::new(axon_kernel::NullSink),
@@ -499,7 +498,6 @@ mod tests {
                 &mut kernel,
                 &books,
                 t0 + Duration::from_secs(step),
-                |_| "BTC/USDT".into(),
                 Some(&mut recorder),
             );
         }

@@ -28,8 +28,10 @@ use axon_strategy::trait_::{BarContext, Strategy, StrategyError};
 /// `BacktestRunner::run()` 里「每个策略只吃自己 symbol 的 bar」一致。
 pub struct BarContextSim {
     inner: Arc<dyn Strategy>,
-    /// 本 Host 负责的品种：内核按帧广播所有品种的 `BarClosed`，必须过滤
+    /// 本 Host 负责的撮合规格；与 `instrument_id` 分开保存。
     instrument: Instrument,
+    /// 本 Host 负责的完整统一身份；新路径过滤和 BarContext 都使用它。
+    instrument_id: String,
     /// 调用方（`PyKernel` / 测试）持有的 runtime 句柄
     ///
     /// 选择 `Handle` 而不是自带 `Runtime`：runtime 生命周期由调用方统一管理，
@@ -69,10 +71,43 @@ impl BarContextSim {
         runtime: tokio::runtime::Handle,
         fatal: Arc<Mutex<Option<String>>>,
     ) -> Self {
+        let instrument_id = format!(
+            "{}/{}",
+            instrument.base().as_str(),
+            instrument.quote().as_str()
+        );
+        Self::with_instrument_id_and_fatal(inner, instrument_id, instrument, runtime, fatal)
+    }
+
+    /// 使用完整统一 ID 创建 Host；新 Python/驱动入口必须走这里。
+    pub fn with_instrument_id(
+        inner: Arc<dyn Strategy>,
+        instrument_id: String,
+        instrument: Instrument,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        Self::with_instrument_id_and_fatal(
+            inner,
+            instrument_id,
+            instrument,
+            runtime,
+            Arc::new(Mutex::new(None)),
+        )
+    }
+
+    /// 完整 ID + 共享 fatal 槽（回测路径）。
+    pub fn with_instrument_id_and_fatal(
+        inner: Arc<dyn Strategy>,
+        instrument_id: String,
+        instrument: Instrument,
+        runtime: tokio::runtime::Handle,
+        fatal: Arc<Mutex<Option<String>>>,
+    ) -> Self {
         Self {
             name: inner.name().to_string(),
             inner,
             instrument,
+            instrument_id,
             runtime,
             bar_index: 0,
             fatal,
@@ -86,19 +121,14 @@ impl StrategyHost for BarContextSim {
     }
 
     fn on_event(&mut self, ev: &BarClosedEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent> {
-        if ev.instrument != &self.instrument {
-            // 内核把本帧所有品种的收市事件都广播给全部 Host；别的品种不归本策略管，
-            // 返回空 vec（Hold），不能决策。
+        if ev.instrument_id != self.instrument_id {
+            // 内核把本帧所有品种的收市事件都广播给全部 Host；按完整 ID 过滤，
+            // 不能只比较 base/quote，否则跨 venue 同规格会互相串策略。
             return Vec::new();
         }
 
-        let symbol = format!(
-            "{}/{}",
-            ev.instrument.base().as_str(),
-            ev.instrument.quote().as_str()
-        );
         let bar_ctx = BarContext {
-            symbol: &symbol,
+            instrument_id: ev.instrument_id,
             bar_index: self.bar_index,
             timestamp_ns: ev.bar.timestamp.nanos as u64,
             bar: ev.bar,
@@ -148,7 +178,8 @@ impl StrategyHost for BarContextSim {
         }
         let quantity = decision.target_position.unwrap_or(0.0);
 
-        let Some(price) = ctx.last_price.get(&self.instrument).copied() else {
+        let instrument_id = ev.instrument_id.to_string();
+        let Some(price) = ctx.last_price.get(&instrument_id).copied() else {
             tracing::debug!(
                 host = %self.name,
                 instrument = %ev.instrument,
@@ -177,6 +208,7 @@ impl StrategyHost for BarContextSim {
         // **不要**改成 `initial_cash`：权益随回测漂移后会产生系统性偏差，宿主
         // 与 sink 的换算就不再互逆，parity 立刻失败。
         vec![OrderIntent::SetTarget {
+            instrument_id,
             instrument: self.instrument.clone(),
             target_ratio: quantity * price / ctx.equity,
         }]
@@ -205,7 +237,7 @@ mod tests {
         fn name(&self) -> &str {
             "fail"
         }
-        fn symbol(&self) -> &str {
+        fn instrument_id(&self) -> &str {
             "BTC/USDT"
         }
         async fn decide(&self, _: &BarContext<'_>) -> Result<StrategyDecision, StrategyError> {
@@ -241,7 +273,8 @@ mod tests {
         HostCtx {
             positions: HashMap::new(),
             equity: 100_000.0,
-            last_price: HashMap::from([(inst.clone(), 100.0)]),
+            last_price: HashMap::from([(inst.legacy_routing_id(), 100.0)]),
+            instrument_specs: HashMap::from([(inst.legacy_routing_id(), inst.clone())]),
             ..HostCtx::default()
         }
     }
@@ -251,6 +284,7 @@ mod tests {
         let (bar, inst, state) = bar_event();
         let ev = BarClosedEvent {
             instrument: &inst,
+            instrument_id: "BTC/USDT",
             interval: "1m",
             bar: &bar,
             ts: Timestamp::from_nanos(1_700_000_060_000_000_000),

@@ -16,10 +16,13 @@ use crate::types::{Instrument, Quantity, SpotInstrument, SwapInstrument, SwapSet
 pub struct Order {
     /// 订单 ID
     pub id: OrderId,
-    /// 交易品种(spot / swap)
+    /// 统一合约身份；旧 Rust 构造路径使用确定性的 legacy 路由键。
+    #[serde(default, alias = "symbol")]
+    pub instrument_id: String,
+    /// 合约规格(spot / swap)，不承担跨 venue 唯一身份。
     ///
     /// 自 0.5.0 起从 `Symbol` 升级为 `Instrument`,以支持 spot+perp 双 leg
-    /// 套利场景下的类型安全路由。详见 spec §4.2。
+    /// 套利场景；具体订单簿由 `instrument_id` 选择。
     pub instrument: Instrument,
     /// 买卖方向
     pub side: Side,
@@ -60,12 +63,14 @@ impl Order {
         quantity: Quantity,
         time_in_force: TimeInForce,
     ) -> Self {
+        let instrument = Instrument::Spot(SpotInstrument {
+            base: base.into(),
+            quote: quote.into(),
+        });
         Self {
             id,
-            instrument: Instrument::Spot(SpotInstrument {
-                base: base.into(),
-                quote: quote.into(),
-            }),
+            instrument_id: instrument.legacy_routing_id(),
+            instrument,
             side,
             order_type,
             quantity,
@@ -95,14 +100,16 @@ impl Order {
         quantity: Quantity,
         time_in_force: TimeInForce,
     ) -> Self {
+        let instrument = Instrument::Swap(SwapInstrument {
+            base: base.into(),
+            quote: quote.into(),
+            settle,
+            contract_size,
+        });
         Self {
             id,
-            instrument: Instrument::Swap(SwapInstrument {
-                base: base.into(),
-                quote: quote.into(),
-                settle,
-                contract_size,
-            }),
+            instrument_id: instrument.legacy_routing_id(),
+            instrument,
             side,
             order_type,
             quantity,

@@ -64,9 +64,9 @@ pub struct PaperSnapshot {
 
 /// 回放簿过期品种：超过 [`crate::book_sampler::BOOK_TTL`] 没有新记录注入。
 fn stale_replay_instruments(
-    progress: &HashMap<Instrument, std::time::Instant>,
+    progress: &HashMap<String, std::time::Instant>,
     now: std::time::Instant,
-) -> Vec<Instrument> {
+) -> Vec<String> {
     progress
         .iter()
         .filter(|(_, last)| now.duration_since(**last) > crate::book_sampler::BOOK_TTL)
@@ -80,10 +80,10 @@ fn stale_replay_instruments(
 pub struct PaperDriver {
     /// 内核配置（含栅栏品种全集兜底）
     config: KernelConfig,
-    /// 品种口径表（key = `"BASE/QUOTE"`），`feed_bar` 归一化后回指
+    /// 品种口径表（key = 完整 instrument_id；旧 Rust 路径为 `"BASE/QUOTE"`）。
     instruments: BTreeMap<String, Instrument>,
     /// instrument → 交易所 symbol 反查表，缺口补灌按 `gap.instrument` 找 fetch 入参
-    by_instrument: Vec<(Instrument, ExchangeSymbol)>,
+    by_instrument: Vec<(String, Instrument, ExchangeSymbol)>,
     /// 订阅品种（gateway 模式 connect 用）
     symbols: Vec<ExchangeSymbol>,
     /// 交易所网关；PaperSink 不下单，无需 move 进 sink，常驻 self 即可
@@ -100,15 +100,18 @@ pub struct PaperDriver {
     /// 事件驱动额外限制（频率/价格带）；仅在注入 risk 时生效
     event_risk_limits: Option<EventRiskLimits>,
     /// 各品种完整簿句柄（gateway 模式订阅；失败的品种不在表中）
-    books: HashMap<Instrument, SharedBook>,
+    books: HashMap<String, SharedBook>,
     /// 簿取样与 TTL
     book_sampler: BookSampler,
     /// 可选 JSONL 录制器
     book_recorder: Option<BookRecorder>,
+    /// true = REST feed_bar 是唯一 K 线来源，pump 忽略 WS Kline/缺口；
+    /// 默认 false，保留 Rust gateway 调用方原有的 WS K 线主源语义。
+    rest_bar_source: bool,
     /// 可选文件簿回放（与 gateway 互斥；feed_bar 模式可同时使用）
     book_replay: Option<crate::book_replay::FileBookReplay>,
     /// 回放各品种最后一次注入的墙钟时刻，用于 EOF/停滞后的 TTL 清理
-    replay_last_progress: HashMap<Instrument, std::time::Instant>,
+    replay_last_progress: HashMap<String, std::time::Instant>,
     /// start 成功后的引擎句柄，上层经它回灌当日盈亏（联动熔断）/ 跨日清零
     risk_handle: Option<RiskHandle>,
 }
@@ -119,33 +122,89 @@ impl PaperDriver {
     /// session 传 `None` 进入 feed_bar 驱动模式（`connect` 直接 Ok）。
     pub fn new(
         session: Option<Arc<tokio::sync::Mutex<Box<dyn ExchangeSession>>>>,
-        mut config: KernelConfig,
+        config: KernelConfig,
         symbols: Vec<String>,
     ) -> Result<Self, String> {
-        if symbols.is_empty() {
+        let resolved = symbols
+            .into_iter()
+            .map(|raw| {
+                let key = instrument_key_for(&raw);
+                let instrument = config.instrument_mode.instrument(&key);
+                let id = key.clone();
+                (id, instrument, raw)
+            })
+            .collect();
+        Self::from_resolved(session, config, resolved)
+    }
+
+    /// 新 Python 入口：完整 instrument_id + 显式 raw 交易所代码。
+    pub fn new_with_instrument_ids(
+        session: Option<Arc<tokio::sync::Mutex<Box<dyn ExchangeSession>>>>,
+        config: KernelConfig,
+        instrument_ids: Vec<String>,
+        raw_symbols: Option<Vec<String>>,
+    ) -> Result<Self, String> {
+        if instrument_ids.is_empty() {
+            return Err("至少需要一个 instrument_id".to_string());
+        }
+        let mut resolved = Vec::with_capacity(instrument_ids.len());
+        for (index, id) in instrument_ids.into_iter().enumerate() {
+            let instrument = config
+                .instruments_by_id
+                .instrument(&id)
+                .cloned()
+                .ok_or_else(|| {
+                    format!("缺少市场适配器/Instrument 规格：instrument_id {id} 未注册")
+                })?;
+            let raw = match raw_symbols.as_ref() {
+                Some(raws) => raws
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| "raw_symbols 数量必须与 instrument_ids 一致".to_string())?,
+                None => config
+                    .instruments_by_id
+                    .raw_symbol(&id)
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("instrument_id {id} 缺少 raw symbol 映射"))?,
+            };
+            resolved.push((id, instrument, raw));
+        }
+        Self::from_resolved(session, config, resolved)
+    }
+
+    fn from_resolved(
+        session: Option<Arc<tokio::sync::Mutex<Box<dyn ExchangeSession>>>>,
+        mut config: KernelConfig,
+        resolved: Vec<(String, Instrument, String)>,
+    ) -> Result<Self, String> {
+        if resolved.is_empty() {
             return Err("至少需要一个交易品种".to_string());
         }
         // 品种口径表 + 栅栏全局兜底（feed_bar 手工灌事件时依赖它放行步进）
         let mut instruments = BTreeMap::new();
         let mut expected = HashSet::new();
-        let mut exchange_symbols = Vec::with_capacity(symbols.len());
-        let mut by_instrument = Vec::with_capacity(symbols.len());
-        for sym in &symbols {
-            let key = instrument_key_for(sym);
-            let instrument = config.instrument_mode.instrument(&key);
-            expected.insert(instrument.clone());
-            by_instrument.push((instrument.clone(), ExchangeSymbol(sym.clone())));
-            instruments.insert(key, instrument);
-            exchange_symbols.push(ExchangeSymbol(sym.clone()));
+        let mut exchange_symbols = Vec::with_capacity(resolved.len());
+        let mut by_instrument = Vec::with_capacity(resolved.len());
+        for (id, instrument, raw) in resolved {
+            expected.insert(id.clone());
+            by_instrument.push((id.clone(), instrument.clone(), ExchangeSymbol(raw.clone())));
+            instruments.insert(id, instrument);
+            exchange_symbols.push(ExchangeSymbol(raw));
         }
         config.expected_instruments = expected;
 
+        let pump_routes = by_instrument
+            .iter()
+            .map(|(instrument_id, instrument, raw)| {
+                (instrument_id.clone(), instrument.clone(), raw.0.clone())
+            });
         let (gateway, pump) = match session {
             Some(session) => {
                 // fan-out 接收端交给 pump，发送端交给网关（与 LiveDriver 同构）
                 let (fanout_tx, fanout_rx) = mpsc::channel(FANOUT_CHANNEL_CAPACITY);
                 let gateway = ExchangeGateway::shared(session)?.with_market_data_fanout(fanout_tx);
-                let pump = KernelPump::with_instrument_mode(fanout_rx, config.instrument_mode);
+                let pump = KernelPump::with_instrument_mode(fanout_rx, config.instrument_mode)
+                    .with_instrument_routes(pump_routes);
                 (Some(gateway), Some(pump))
             }
             None => (None, None),
@@ -165,6 +224,7 @@ impl PaperDriver {
             books: HashMap::new(),
             book_sampler: BookSampler::default(),
             book_recorder: None,
+            rest_bar_source: false,
             book_replay: None,
             replay_last_progress: HashMap::new(),
         })
@@ -211,11 +271,12 @@ impl PaperDriver {
             for symbol in &self.symbols {
                 match gateway.subscribe_book(symbol) {
                     Ok(book) => {
-                        let instrument = self
-                            .config
-                            .instrument_mode
-                            .instrument(&instrument_key_for(&symbol.0));
-                        self.books.insert(instrument, book);
+                        let Some((instrument_id, _, _)) =
+                            self.by_instrument.iter().find(|(_, _, raw)| raw == symbol)
+                        else {
+                            continue;
+                        };
+                        self.books.insert(instrument_id.clone(), book);
                     }
                     Err(err) => tracing::warn!(
                         %err, symbol = %symbol.0,
@@ -225,6 +286,15 @@ impl PaperDriver {
             }
         }
         outcome
+    }
+
+    /// 声明 REST `feed_bar` 是唯一 K 线来源；仅 gateway + REST 混合模式使用。
+    /// 必须在 start 前调用，避免运行中切换泵的输入语义。
+    pub fn set_rest_bar_source(&mut self, enabled: bool) {
+        self.rest_bar_source = enabled;
+        if let Some(pump) = self.pump.as_mut() {
+            pump.set_accept_klines(!enabled);
+        }
     }
 
     /// 启用盘口 JSONL 录制（追加写；仅 seq 推进时记录）。
@@ -247,11 +317,20 @@ impl PaperDriver {
         if self.gateway.is_some() {
             return Err("簿文件回放不能与 gateway 实时行情同时使用".to_string());
         }
-        let replay = crate::book_replay::FileBookReplay::open(
-            path,
-            self.config.instrument_mode,
-            rows_per_tick,
-        )?;
+        let replay = if self.config.instruments_by_id.is_empty() {
+            crate::book_replay::FileBookReplay::open(
+                path,
+                self.config.instrument_mode,
+                rows_per_tick,
+            )?
+        } else {
+            crate::book_replay::FileBookReplay::open_with_registry(
+                path,
+                self.config.instrument_mode,
+                self.config.instruments_by_id.clone(),
+                rows_per_tick,
+            )?
+        };
         self.book_replay = Some(replay);
         Ok(self)
     }
@@ -287,12 +366,12 @@ impl PaperDriver {
     /// 手工灌一根收市 bar（feed_bar 驱动模式）
     ///
     /// 事件时间戳 = 收市时刻（`bar.timestamp + interval`，防前视）；
-    /// `symbol` 必须是 `new` 时声明过的品种，未知品种直接报错（避免
-    /// 与栅栏品种全集脱节）。
+    /// `instrument_id` 必须是 `new` 时声明过的统一身份，未知 ID 直接报错。
+    /// 旧 Rust 测试仍可传 raw/legacy symbol；完整 ID 不会被当作交易所代码。
     #[allow(clippy::too_many_arguments)]
     pub fn feed_bar(
         &mut self,
-        symbol: &str,
+        instrument_id: &str,
         start_ts_nanos: i64,
         open: f64,
         high: f64,
@@ -304,16 +383,22 @@ impl PaperDriver {
             .kernel
             .as_mut()
             .ok_or_else(|| "内核未启动，请先 start".to_string())?;
-        let key = instrument_key_for(symbol);
-        let instrument = self
-            .instruments
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| format!("品种 {symbol} 未在 new 时声明，无法灌 bar"))?;
+        let resolved_id = if self.instruments.contains_key(instrument_id) {
+            instrument_id.to_string()
+        } else if !instrument_id.contains('.') {
+            // 仅无 '.' 的旧 raw/legacy 输入允许归一化回退。
+            instrument_key_for(instrument_id)
+        } else {
+            instrument_id.to_string()
+        };
+        let instrument =
+            self.instruments.get(&resolved_id).cloned().ok_or_else(|| {
+                format!("instrument_id {instrument_id} 未在 new 时声明，无法灌 bar")
+            })?;
         let bar_ts = Timestamp::from_nanos(start_ts_nanos);
         let close_ts = close_time(bar_ts, &self.config.interval)
             .ok_or_else(|| format!("无效的 K 线周期: {}", self.config.interval))?;
-        let event = Event::MarketData(MarketDataEvent::new(
+        let mut market_event = MarketDataEvent::new(
             self.next_seq,
             close_ts,
             MarketDataPayload::BarClosed {
@@ -328,9 +413,12 @@ impl PaperDriver {
                     volume: Quantity::from_f64(volume),
                 },
             },
-        ));
+        );
+        market_event.instrument_id = Some(resolved_id);
         self.next_seq += 1;
-        kernel.enqueue_external(event, None).map_err(kerr)
+        kernel
+            .enqueue_external(Event::MarketData(market_event), None)
+            .map_err(kerr)
     }
 
     /// 推进一拍：排空交易所回报 → 泵行情 → 断线补齐 → 步进消化
@@ -358,7 +446,9 @@ impl PaperDriver {
             kernel.set_quality_report(pump.quality());
         }
         // 3. 断线补齐：缺口快照 → 反查品种 → fetch 历史 bar → 灌回同一条管道
-        if let (Some(pump), Some(gateway)) = (self.pump.as_mut(), self.gateway.as_ref()) {
+        if !self.rest_bar_source
+            && let (Some(pump), Some(gateway)) = (self.pump.as_mut(), self.gateway.as_ref())
+        {
             for gap in pump.gaps().to_vec() {
                 backfill_gap(pump, gateway, kernel, &self.by_instrument, &gap)?;
             }
@@ -366,27 +456,31 @@ impl PaperDriver {
         // 4. 步进消化（补灌事件按收市时刻入队，EventQueue 天然把它们插到正确
         //    历史位置；多品种时栅栏未齐则本轮空转，等待后续 bar）
         // 3.5 先取样完整簿注入（live/paper 共用逻辑），再步进。
-        self.book_sampler.sync_to_kernel(
-            kernel,
-            &self.books,
-            now,
-            |inst| format!("{}/{}", inst.base(), inst.quote()),
-            self.book_recorder.as_mut(),
-        );
+        self.book_sampler
+            .sync_to_kernel(kernel, &self.books, now, self.book_recorder.as_mut());
         // 3.6 文件回放：每拍推进 N 条，注入完整簿并构造 quote 触发事件。
         // TTL 与实时路径同值（30s 墙钟）：EOF/暂停后不再有新记录，簿到期移除；
         // 持续快进时每拍都有注入，视为鲜活。
         if let Some(replay) = self.book_replay.as_mut() {
             // 先清理过期簿，避免本拍回调还能读到已停滞的品种。
-            for instrument in stale_replay_instruments(&self.replay_last_progress, now) {
-                kernel.remove_book(&instrument);
-                self.replay_last_progress.remove(&instrument);
+            for instrument_id in stale_replay_instruments(&self.replay_last_progress, now) {
+                kernel.remove_book_for_id(&instrument_id);
+                self.replay_last_progress.remove(&instrument_id);
             }
             let batch = replay.poll_batch();
-            for (instrument, snapshot) in batch {
-                self.replay_last_progress.insert(instrument.clone(), now);
-                kernel.set_book_snapshot(instrument.clone(), snapshot.clone());
-                let event = crate::book_sampler::quote_trigger_event(instrument, &snapshot);
+            for (instrument_id, instrument, snapshot) in batch {
+                self.replay_last_progress.insert(instrument_id.clone(), now);
+                if !self.instruments.contains_key(&instrument_id) {
+                    self.instruments
+                        .insert(instrument_id.clone(), instrument.clone());
+                }
+                kernel.set_book_snapshot_for_id(
+                    instrument_id.clone(),
+                    instrument.clone(),
+                    snapshot.clone(),
+                );
+                let event =
+                    crate::book_sampler::quote_trigger_event(instrument_id, instrument, &snapshot);
                 // 回放事件可由文件重建，不写 journal，避免污染崩溃恢复输入。
                 kernel.enqueue_in_memory(event);
                 // 必须立即消化到队列空：kernel 的 quote 视图取自 ctx.books，
@@ -442,6 +536,11 @@ impl PaperDriver {
     /// 收尾：paper 账纯内存、无外部挂起资源；停机时把泵的末拍质量计数收进
     /// 内核并落观测（paper 不挂 journal → 计数仅落 `info` 日志，不发明新路径）。
     pub fn shutdown(&mut self) -> Result<(), String> {
+        // gateway 持有行情 WS/簿维护任务；paper 停止时必须显式断开。
+        // feed_bar/replay 模式为 None，保持原 no-op；重复 disconnect 由会话保证幂等。
+        if let Some(gateway) = self.gateway.as_mut() {
+            gateway.disconnect()?;
+        }
         if let Some(kernel) = self.kernel.as_mut() {
             if let Some(pump) = self.pump.as_ref() {
                 kernel.set_quality_report(pump.quality());
@@ -466,12 +565,12 @@ fn backfill_gap(
     pump: &mut KernelPump,
     gateway: &ExchangeGateway,
     kernel: &mut Kernel,
-    by_instrument: &[(Instrument, ExchangeSymbol)],
+    by_instrument: &[(String, Instrument, ExchangeSymbol)],
     gap: &Gap,
 ) -> Result<(), String> {
-    let Some((_, symbol)) = by_instrument
+    let Some((_, _, symbol)) = by_instrument
         .iter()
-        .find(|(instrument, _)| *instrument == gap.instrument)
+        .find(|(id, _, _)| *id == gap.instrument_id)
     else {
         tracing::warn!(instrument = ?gap.instrument, "kernel paper: 缺口品种不在声明表里，跳过补灌");
         return Ok(());
@@ -502,7 +601,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use axon_core::types::SwapSettle;
+    use axon_exchange::types::{ExchangeId, Kline, WsMessage};
     use axon_kernel::{BarClosedEvent, HostCtx, InstrumentMode, OrderIntent, SeedLiquidity};
+    use rust_decimal::Decimal;
 
     const START: i64 = 1_700_000_000_000_000_000;
     const ONE_MIN: i64 = 60_000_000_000;
@@ -544,6 +645,7 @@ mod tests {
             let ratio = self.ratios[self.idx.min(self.ratios.len() - 1)];
             self.idx += 1;
             vec![OrderIntent::SetTarget {
+                instrument_id: ev.instrument_id.to_string(),
                 instrument: ev.instrument.clone(),
                 target_ratio: ratio,
             }]
@@ -656,6 +758,7 @@ mod tests {
         fn on_event(&mut self, ev: &BarClosedEvent<'_>, _ctx: &HostCtx) -> Vec<OrderIntent> {
             if ev.instrument.base().as_str() == "BTC" {
                 vec![OrderIntent::SetTarget {
+                    instrument_id: ev.instrument_id.to_string(),
                     instrument: ev.instrument.clone(),
                     target_ratio: 0.3,
                 }]
@@ -758,6 +861,7 @@ mod tests {
                 // 首根建仓 0.3、随后全平：固定数字让滑点损耗可手算
                 let ratios = [0.3, 0.0, 0.0, 0.0];
                 vec![OrderIntent::SetTarget {
+                    instrument_id: ev.instrument_id.to_string(),
                     instrument: ev.instrument.clone(),
                     target_ratio: ratios[idx.min(ratios.len() - 1)],
                 }]
@@ -839,6 +943,208 @@ mod tests {
             4,
             "重复 bar 不得触发第二次决策"
         );
+    }
+
+    #[test]
+    fn rest_bar_source_ignores_ws_klines_but_keeps_trades() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct EventCountHost {
+            bars: Arc<AtomicUsize>,
+            trades: Arc<Mutex<Vec<f64>>>,
+        }
+
+        impl StrategyHost for EventCountHost {
+            fn name(&self) -> &str {
+                "rest-source-count"
+            }
+
+            fn on_event(&mut self, _ev: &BarClosedEvent<'_>, _ctx: &HostCtx) -> Vec<OrderIntent> {
+                self.bars.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            }
+
+            fn on_trade(
+                &mut self,
+                ev: &axon_kernel::TradeEvent<'_>,
+                ctx: &HostCtx,
+            ) -> Vec<OrderIntent> {
+                assert_eq!(ctx.price(ev.instrument_id), Some(101.0));
+                self.trades.lock().unwrap().push(ev.price);
+                Vec::new()
+            }
+        }
+
+        let (session, handle) = crate::test_support::mock_session(ExchangeId::Binance);
+        let mut driver = PaperDriver::new(Some(session), paper_config(), vec!["BTCUSDT".into()])
+            .expect("构造成功");
+        driver.set_rest_bar_source(true);
+        driver.connect().expect("mock connect 成功");
+        let host = EventCountHost::default();
+        let bars = Arc::clone(&host.bars);
+        let trades = Arc::clone(&host.trades);
+        driver.start(vec![Box::new(host)]).expect("start 成功");
+
+        handle.push_message(ws_kline_for_rest_test(START));
+        handle.push_message(WsMessage::Trade(axon_exchange::types::Trade {
+            symbol: ExchangeSymbol("BTCUSDT".into()),
+            price: Decimal::from(101),
+            quantity: Decimal::from(2),
+            side: axon_exchange::types::Side::Buy,
+            timestamp_ms: START / 1_000_000,
+        }));
+        driver.tick().expect("tick 应成功");
+        assert_eq!(bars.load(Ordering::SeqCst), 0, "WS Kline 不得触发 on_bar");
+        assert_eq!(*trades.lock().unwrap(), vec![101.0]);
+
+        feed_flat(&mut driver, "BTCUSDT", 0, 100.0);
+        driver.tick().expect("REST bar tick 应成功");
+        assert_eq!(bars.load(Ordering::SeqCst), 1, "只有 REST bar 触发一次决策");
+        driver.shutdown().expect("gateway shutdown 应断连");
+    }
+
+    fn ws_kline_for_rest_test(start_ns: i64) -> WsMessage {
+        WsMessage::Kline(Kline {
+            symbol: ExchangeSymbol("BTCUSDT".to_string()),
+            interval: "1m".to_string(),
+            open: Decimal::from(100),
+            high: Decimal::from(100),
+            low: Decimal::from(100),
+            close: Decimal::from(100),
+            volume: Decimal::from(10),
+            timestamp_ms: start_ns / 1_000_000,
+            is_closed: true,
+        })
+    }
+
+    #[test]
+    fn trade_events_are_isolated_by_instrument_and_update_ctx_prices() {
+        #[derive(Debug, PartialEq)]
+        struct ObservedTrade {
+            instrument: String,
+            ts: i64,
+            price: f64,
+            quantity: f64,
+            is_buy: bool,
+            own_last_price: Option<f64>,
+            other_last_price: Option<f64>,
+            ctx_event_time_ns: i64,
+        }
+
+        struct SymbolTradeHost {
+            instrument: Instrument,
+            other: Instrument,
+            observed: Arc<Mutex<Vec<ObservedTrade>>>,
+        }
+
+        impl StrategyHost for SymbolTradeHost {
+            fn name(&self) -> &str {
+                "symbol-trade-probe"
+            }
+
+            fn on_event(&mut self, _ev: &BarClosedEvent<'_>, _ctx: &HostCtx) -> Vec<OrderIntent> {
+                Vec::new()
+            }
+
+            fn on_trade(
+                &mut self,
+                ev: &axon_kernel::TradeEvent<'_>,
+                ctx: &HostCtx,
+            ) -> Vec<OrderIntent> {
+                // 与 PythonEventHost 相同的按品种过滤：策略不得收到其他品种成交。
+                if ev.instrument != &self.instrument {
+                    return Vec::new();
+                }
+                self.observed.lock().unwrap().push(ObservedTrade {
+                    instrument: ev.instrument.label(),
+                    ts: ev.ts,
+                    price: ev.price,
+                    quantity: ev.quantity,
+                    is_buy: ev.is_buy,
+                    own_last_price: ctx.price_for(&self.instrument),
+                    other_last_price: ctx.price_for(&self.other),
+                    ctx_event_time_ns: ctx.event_time_ns,
+                });
+                Vec::new()
+            }
+        }
+
+        fn ws_trade(symbol: &str, price: i64, quantity: i64, timestamp_ms: i64) -> WsMessage {
+            WsMessage::Trade(axon_exchange::types::Trade {
+                symbol: ExchangeSymbol(symbol.to_string()),
+                price: Decimal::from(price),
+                quantity: Decimal::from(quantity),
+                side: axon_exchange::types::Side::Buy,
+                timestamp_ms,
+            })
+        }
+
+        let (session, handle) = crate::test_support::mock_session(ExchangeId::Binance);
+        let mut driver = PaperDriver::new(
+            Some(session),
+            paper_config(),
+            vec!["BTCUSDT".into(), "ETHUSDT".into()],
+        )
+        .expect("构造成功");
+        let btc = driver.config.instrument_mode.instrument("BTC/USDT");
+        let eth = driver.config.instrument_mode.instrument("ETH/USDT");
+        driver.connect().expect("mock connect 成功");
+
+        let btc_trades = Arc::new(Mutex::new(Vec::new()));
+        let eth_trades = Arc::new(Mutex::new(Vec::new()));
+        driver
+            .start(vec![
+                Box::new(SymbolTradeHost {
+                    instrument: btc.clone(),
+                    other: eth.clone(),
+                    observed: Arc::clone(&btc_trades),
+                }),
+                Box::new(SymbolTradeHost {
+                    instrument: eth.clone(),
+                    other: btc.clone(),
+                    observed: Arc::clone(&eth_trades),
+                }),
+            ])
+            .expect("start 成功");
+
+        let btc_ts_ms = 1_700_000_000_123_i64;
+        handle.push_message(ws_trade("BTCUSDT", 101, 2, btc_ts_ms));
+        driver.tick().expect("BTC trade tick 应成功");
+
+        let eth_ts_ms = 1_700_000_000_456_i64;
+        handle.push_message(ws_trade("ETHUSDT", 2_001, 3, eth_ts_ms));
+        driver.tick().expect("ETH trade tick 应成功");
+
+        assert_eq!(
+            *btc_trades.lock().unwrap(),
+            vec![ObservedTrade {
+                instrument: "BTC/USDT".into(),
+                ts: btc_ts_ms * 1_000_000,
+                price: 101.0,
+                quantity: 2.0,
+                is_buy: true,
+                own_last_price: Some(101.0),
+                // BTC 先于 ETH 到达：第一拍不能被尚未注入的 ETH 价格污染。
+                other_last_price: None,
+                ctx_event_time_ns: btc_ts_ms * 1_000_000,
+            }]
+        );
+        assert_eq!(
+            *eth_trades.lock().unwrap(),
+            vec![ObservedTrade {
+                instrument: "ETH/USDT".into(),
+                ts: eth_ts_ms * 1_000_000,
+                price: 2_001.0,
+                quantity: 3.0,
+                is_buy: true,
+                own_last_price: Some(2_001.0),
+                // ETH 不得覆盖 BTC 的最新价；第二拍仍能读到 BTC 上一笔价格。
+                other_last_price: Some(101.0),
+                ctx_event_time_ns: eth_ts_ms * 1_000_000,
+            }]
+        );
+        driver.shutdown().expect("gateway shutdown 应断连");
     }
 
     /// T5（B3）：风控注入全链路——扩仓超名义额被拒（拒单 = tick 报 risk rejected
@@ -935,9 +1241,10 @@ mod tests {
     #[test]
     fn replay_ttl_uses_last_injection_time() {
         let instrument = Instrument::from_symbol(&axon_core::types::Symbol::from("BTC/USDT"));
+        let instrument_id = instrument.legacy_routing_id();
         let t0 = std::time::Instant::now();
         let mut progress = HashMap::new();
-        progress.insert(instrument.clone(), t0);
+        progress.insert(instrument_id.clone(), t0);
         assert!(
             stale_replay_instruments(&progress, t0 + crate::book_sampler::BOOK_TTL).is_empty(),
             "恰好在 TTL 边界内仍有效"
@@ -946,7 +1253,7 @@ mod tests {
             &progress,
             t0 + crate::book_sampler::BOOK_TTL + std::time::Duration::from_nanos(1),
         );
-        assert_eq!(expired, vec![instrument]);
+        assert_eq!(expired, vec![instrument_id]);
     }
 
     /// 簿订阅失败只告警：paper 仍能连接并处理 bar，策略只是没有簿视图。
@@ -986,7 +1293,7 @@ mod tests {
             ) -> Vec<OrderIntent> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(ev.book.best_bid(), Some(99.0));
-                assert!(ctx.books.contains_key(ev.instrument));
+                assert!(ctx.book(ev.instrument_id).is_some());
                 Vec::new()
             }
         }
@@ -1039,10 +1346,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(ev.book.best_bid().unwrap_or(f64::NAN));
-                let ctx_bid = ctx
-                    .books
-                    .get(ev.instrument)
-                    .and_then(|book| book.best_bid());
+                let ctx_bid = ctx.book(ev.instrument_id).and_then(|book| book.best_bid());
                 assert_eq!(ctx_bid, ev.book.best_bid(), "ctx 与事件必须是同一快照");
                 Vec::new()
             }
@@ -1103,7 +1407,7 @@ mod tests {
                 ctx: &HostCtx,
             ) -> Vec<OrderIntent> {
                 self.quotes.fetch_add(1, Ordering::SeqCst);
-                *self.book_present.lock().unwrap() = Some(ctx.books.contains_key(ev.instrument));
+                *self.book_present.lock().unwrap() = Some(ctx.book(ev.instrument_id).is_some());
                 Vec::new()
             }
         }

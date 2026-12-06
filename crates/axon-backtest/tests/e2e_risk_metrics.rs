@@ -81,7 +81,10 @@ fn new_engine_seeded() -> BacktestEngine {
     let mut engine = BacktestEngine::new(config, EventQueue::new());
     // seed spot + perp 各 5 档 × 1.0 size
     engine.with_seed_liquidity(50.0, 5, 1.0);
-    engine.begin_bar_multi(vec![(spot, 50_000.0), (perp, 50_000.0)]);
+    engine.begin_bar_for_id("BTC/USDT:SPOT", 50_000.0, spot.clone());
+    engine.begin_bar_for_id("BTC/USDT:SWAP", 50_000.0, perp.clone());
+    // 其余旧 API 单腿/聚合测试仍使用 BASE/QUOTE label。
+    engine.begin_bar(50_000.0, spot);
     engine
 }
 
@@ -153,11 +156,12 @@ fn spot_perp_delta_neutral_total_zero() {
     let ts1 = Timestamp::from_nanos(1_000);
     let ts2 = Timestamp::from_nanos(2_000);
 
-    // spot buy 1 BTC
-    let o1 = make_market(1, &spot, Side::Buy, 1.0);
+    // 同 label 的 spot/perp 用显式账户 ID，避免持仓合并后只留下后一笔。
+    let mut o1 = make_market(1, &spot, Side::Buy, 1.0);
+    o1.instrument_id = "BTC/USDT:SPOT".to_string();
     engine.push_event(b.order(ts1, 1, OrderAction::Submitted(o1)));
-    // perp sell 1 BTC
-    let o2 = make_market(2, &perp, Side::Sell, 1.0);
+    let mut o2 = make_market(2, &perp, Side::Sell, 1.0);
+    o2.instrument_id = "BTC/USDT:SWAP".to_string();
     engine.push_event(b.order(ts2, 2, OrderAction::Submitted(o2)));
 
     let result = engine.run();

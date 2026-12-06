@@ -21,6 +21,9 @@ pub struct MarketDataEvent {
     /// `BarClosed` 的品种仍以 payload 内字段为准；旧 journal 无此键时为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument: Option<Instrument>,
+    /// 统一合约身份；实时/新回放路径必填，旧 journal 缺省时由 Kernel 用规格 legacy ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_id: Option<String>,
     /// 事件载荷
     pub payload: MarketDataPayload,
 }
@@ -43,7 +46,7 @@ pub enum MarketDataPayload {
     ///
     /// `interval` 与 `axon-exchange` 的 `Kline.interval` 同一表示（`"1m"` / `"15m"` / `"1h"`）。
     BarClosed {
-        /// 交易品种
+        /// 合约规格
         instrument: Instrument,
         /// K 线周期（`"1m"` / `"15m"` / `"1h"`）
         interval: String,
@@ -59,6 +62,7 @@ impl MarketDataEvent {
             seq,
             timestamp,
             instrument: None,
+            instrument_id: None,
             payload,
         }
     }
@@ -70,10 +74,29 @@ impl MarketDataEvent {
         instrument: Instrument,
         payload: MarketDataPayload,
     ) -> Self {
+        let instrument_id = instrument.legacy_routing_id();
         Self {
             seq,
             timestamp,
             instrument: Some(instrument),
+            instrument_id: Some(instrument_id),
+            payload,
+        }
+    }
+
+    /// 显式附带统一 ID 与合约规格（实时/新回放路径）。
+    pub fn with_instrument_id(
+        seq: u64,
+        timestamp: Timestamp,
+        instrument_id: impl Into<String>,
+        instrument: Instrument,
+        payload: MarketDataPayload,
+    ) -> Self {
+        Self {
+            seq,
+            timestamp,
+            instrument: Some(instrument),
+            instrument_id: Some(instrument_id.into()),
             payload,
         }
     }

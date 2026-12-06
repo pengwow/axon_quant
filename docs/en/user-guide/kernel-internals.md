@@ -101,7 +101,7 @@ These three are backed by layered guards: the kernel unit tests named above, the
 
 ### A Minimal Python Example: An Intent-Style Host
 
-The host contract on the Python side is thin: a custom strategy **needs no base class** — implement `decide(bar)` or `on_bar(bar)` returning a dict with `action_type` (`"buy"` / `"sell"` / `"hold"`) / `confidence` / `target_position`; the registration entry point is `kernel.add_strategy(strategy, name=None, symbol=None)`. The complete, runnable shape of that contract:
+The host contract on the Python side is thin: a custom strategy **needs no base class** — implement `decide(bar)` or `on_bar(bar)` returning a dict with `action_type` (`"buy"` / `"sell"` / `"hold"`) / `confidence` / `target_position`; the registration entry point is `kernel.add_strategy(strategy, name=None, instrument_id=None)`. The complete, runnable shape of that contract:
 
 ```python
 from axon_quant import worker
@@ -126,9 +126,9 @@ class DualMAStrategy:
         return {"action_type": "sell", "confidence": 0.8, "target_position": 0.0}
 
 kernel = worker.Kernel(initial_cash=100_000.0)
-kernel.add_strategy(DualMAStrategy(), name="dual_ma", symbol="BTC/USDT")
-# For a bars_by_symbol construction example see the axon-worker section of modules.md; states_by_symbol is injected the same way
-result = kernel.run(bars_by_symbol={"BTC/USDT": bars})
+kernel.add_strategy(DualMAStrategy(), name="dual_ma", instrument_id="BTCUSDT.BINANCE")
+# For a bars_by_instrument_id example see modules.md; states_by_instrument_id uses the same keys
+result = kernel.run(bars_by_instrument_id={"BTCUSDT.BINANCE": bars})
 # This example does not implement on_fill: on the next on_bar, the bar plus the kernel-backfilled book (positions / equity) is the latest truth
 ```
 

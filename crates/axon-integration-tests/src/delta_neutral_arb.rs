@@ -75,6 +75,7 @@ fn push_order_submitted(
     order: Order,
     ts_ns: i64,
 ) {
+    let order = explicit_order_id(order);
     let order_id = order.id;
     let event = builder.order(
         Timestamp::from_nanos(ts_ns),
@@ -86,7 +87,7 @@ fn push_order_submitted(
 
 /// 推一条 `Mark` 事件到队列(测试 helper)
 fn push_mark(builder: &mut EventBuilder, queue: &mut EventQueue, mark: MarkEvent) {
-    let event = builder.mark(mark);
+    let event = builder.mark(explicit_mark_id(mark));
     queue.push(event);
 }
 
@@ -116,7 +117,7 @@ fn make_backtest_engine<F: FnOnce(&mut EventBuilder, &mut EventQueue)>(
     let mut queue = EventQueue::new();
     let mut builder = EventBuilder::new(0);
     seed_events(&mut builder, &mut queue);
-    BacktestEngine::new(config, queue)
+    BacktestEngine::new(config, queue).with_full_instrument_ids()
 }
 
 fn btc_spot() -> Instrument {
@@ -133,6 +134,38 @@ fn btc_perp() -> Instrument {
         settle: SwapSettle::UsdMargin,
         contract_size: 1.0,
     })
+}
+
+// 本模块专门验证同 raw 的 spot/perp 隔离，统一走显式完整 ID。
+const SPOT_ID: &str = "BTCUSDT.BINANCE";
+const PERP_ID: &str = "BTCUSDT-PERP.BINANCE";
+
+fn instrument_id(instrument: &Instrument) -> &'static str {
+    match instrument {
+        Instrument::Spot(_) => SPOT_ID,
+        Instrument::Swap(_) => PERP_ID,
+    }
+}
+
+fn explicit_order_id(mut order: Order) -> Order {
+    order.instrument_id = instrument_id(&order.instrument).to_string();
+    order
+}
+
+fn explicit_mark_id(mut mark: MarkEvent) -> MarkEvent {
+    mark.instrument_id = instrument_id(&mark.instrument).to_string();
+    mark
+}
+
+fn explicit_funding_id(mut funding: FundingEvent) -> FundingEvent {
+    funding.instrument_id = instrument_id(&funding.instrument).to_string();
+    funding
+}
+
+fn fixed_8h_schedule(instrument: Instrument, rate: f64) -> FundingSchedule {
+    let mut schedule = FundingSchedule::fixed_8h(instrument.clone(), rate);
+    schedule.instrument_id = instrument_id(&instrument).to_string();
+    schedule
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -181,12 +214,12 @@ fn two_legs_spot_match_only_spot_fills() {
     assert_eq!(result.fills, 1, "仅 buy taker 产生 fill");
     // spot taker 端 position = +0.1(buy)
     assert!(
-        (engine.get_position(&btc_spot()) - 0.1).abs() < 1e-9,
+        (engine.get_position_for_id(SPOT_ID) - 0.1).abs() < 1e-9,
         "spot taker buy 端仓位应为 +0.1,实际 {}",
-        engine.get_position(&btc_spot())
+        engine.get_position_for_id(SPOT_ID)
     );
     // perp 无 fill,position 仍为 0(挂单 0.5 不计入仓)
-    let perp_pos = engine.get_position(&btc_perp());
+    let perp_pos = engine.get_position_for_id(PERP_ID);
     assert!(perp_pos.abs() < 1e-9, "perp 仓位应仍为 0,实际 {perp_pos}");
 }
 
@@ -222,8 +255,8 @@ fn two_legs_orders_route_to_independent_books() {
     // 两 leg 仓位都为 0(挂单不计入仓,position_states 为空)
     assert!(
         result
-            .positions
-            .get(&btc_spot())
+            .positions_by_instrument_id
+            .get(SPOT_ID)
             .copied()
             .unwrap_or(0.0)
             .abs()
@@ -231,8 +264,8 @@ fn two_legs_orders_route_to_independent_books() {
     );
     assert!(
         result
-            .positions
-            .get(&btc_perp())
+            .positions_by_instrument_id
+            .get(PERP_ID)
             .copied()
             .unwrap_or(0.0)
             .abs()
@@ -240,8 +273,8 @@ fn two_legs_orders_route_to_independent_books() {
     );
     // 由于仓位都 0,positions 字典可能为空(默认过滤 abs > 1e-9)
     // → 验证方法:get_position() 返回 0.0
-    assert!(engine.get_position(&btc_spot()).abs() < 1e-9);
-    assert!(engine.get_position(&btc_perp()).abs() < 1e-9);
+    assert!(engine.get_position_for_id(SPOT_ID).abs() < 1e-9);
+    assert!(engine.get_position_for_id(PERP_ID).abs() < 1e-9);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -254,22 +287,22 @@ fn leg_target_position_independent_per_instrument() {
     let mut engine = make_backtest_engine(100_000.0, |_b, _q| {});
 
     // 初始:两 leg 都没设过目标
-    assert!(engine.get_target_position(&btc_spot()).is_none());
-    assert!(engine.get_target_position(&btc_perp()).is_none());
+    assert!(engine.get_target_position_for_id(SPOT_ID).is_none());
+    assert!(engine.get_target_position_for_id(PERP_ID).is_none());
 
     // 设置 spot long +1,perp short -1(delta-neutral,吃 funding > 0)
-    engine.set_target_position(btc_spot(), 1.0);
-    engine.set_target_position(btc_perp(), -1.0);
+    engine.set_target_position_for_id(SPOT_ID, btc_spot(), 1.0);
+    engine.set_target_position_for_id(PERP_ID, btc_perp(), -1.0);
 
     // 读回
-    assert_eq!(engine.get_target_position(&btc_spot()), Some(1.0));
-    assert_eq!(engine.get_target_position(&btc_perp()), Some(-1.0));
+    assert_eq!(engine.get_target_position_for_id(SPOT_ID), Some(1.0));
+    assert_eq!(engine.get_target_position_for_id(PERP_ID), Some(-1.0));
 
     // 重复设置 spot 为 2.5,覆盖前值
-    engine.set_target_position(btc_spot(), 2.5);
-    assert_eq!(engine.get_target_position(&btc_spot()), Some(2.5));
+    engine.set_target_position_for_id(SPOT_ID, btc_spot(), 2.5);
+    assert_eq!(engine.get_target_position_for_id(SPOT_ID), Some(2.5));
     // perp 不变
-    assert_eq!(engine.get_target_position(&btc_perp()), Some(-1.0));
+    assert_eq!(engine.get_target_position_for_id(PERP_ID), Some(-1.0));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -282,16 +315,19 @@ fn leg_marks_independent_and_last_wins() {
     let mut engine = make_backtest_engine(100_000.0, |b, q| {
         // spot 推两次(50_000 / 50_500),perp 推一次(50_100)
         let mark1 = MarkEvent {
+            instrument_id: SPOT_ID.to_string(),
             instrument: btc_spot(),
             mark_price: Price::from_f64(50_000.0),
             timestamp: Timestamp::from_nanos(1_000_000),
         };
         let mark2 = MarkEvent {
+            instrument_id: SPOT_ID.to_string(),
             instrument: btc_spot(),
             mark_price: Price::from_f64(50_500.0),
             timestamp: Timestamp::from_nanos(2_000_000),
         };
         let mark3 = MarkEvent {
+            instrument_id: PERP_ID.to_string(),
             instrument: btc_perp(),
             mark_price: Price::from_f64(50_100.0),
             timestamp: Timestamp::from_nanos(1_500_000),
@@ -304,14 +340,14 @@ fn leg_marks_independent_and_last_wins() {
     let result = engine.run();
     // spot mark 应为 50_500.0(后到覆盖),perp 为 50_100.0
     assert!(
-        (result.marks[&btc_spot()] - 50_500.0).abs() < 1e-9,
+        (result.marks_by_instrument_id[SPOT_ID] - 50_500.0).abs() < 1e-9,
         "spot mark 应覆盖为 50_500.0,实际 {}",
-        result.marks[&btc_spot()]
+        result.marks_by_instrument_id[SPOT_ID]
     );
     assert!(
-        (result.marks[&btc_perp()] - 50_100.0).abs() < 1e-9,
+        (result.marks_by_instrument_id[PERP_ID] - 50_100.0).abs() < 1e-9,
         "perp mark 应为 50_100.0,实际 {}",
-        result.marks[&btc_perp()]
+        result.marks_by_instrument_id[PERP_ID]
     );
 }
 
@@ -373,8 +409,8 @@ fn delta_neutral_entry_orders_isolated() {
     assert_eq!(result.orders_accepted, 4);
     assert_eq!(result.fills, 2);
     // 关键断言:两 leg 仓位方向相反、数值相等(delta 中性)
-    let spot_qty = result.positions[&btc_spot()];
-    let perp_qty = result.positions[&btc_perp()];
+    let spot_qty = result.positions_by_instrument_id[SPOT_ID];
+    let perp_qty = result.positions_by_instrument_id[PERP_ID];
     assert!(
         (spot_qty - 0.1).abs() < 1e-9,
         "spot long 应为 +0.1,实际 {spot_qty}"
@@ -396,7 +432,7 @@ fn delta_neutral_entry_orders_isolated() {
 
 /// 推 funding 事件到队列的 helper
 fn push_funding(builder: &mut EventBuilder, queue: &mut EventQueue, funding: FundingEvent) {
-    let event = builder.funding(funding);
+    let event = builder.funding(explicit_funding_id(funding));
     queue.push(event);
 }
 
@@ -469,11 +505,11 @@ fn funding_settle_end_to_end_delta_neutral() {
     );
     // 终态:spot long +0.1,perp short -0.1(净额 0,delta 中性)
     assert!(
-        (result.positions[&btc_spot()] - 0.1).abs() < 1e-9,
+        (result.positions_by_instrument_id[SPOT_ID] - 0.1).abs() < 1e-9,
         "spot long 应=+0.1"
     );
     assert!(
-        (result.positions[&btc_perp()] - (-0.1)).abs() < 1e-9,
+        (result.positions_by_instrument_id[PERP_ID] - (-0.1)).abs() < 1e-9,
         "perp short 应=-0.1"
     );
 }
@@ -540,6 +576,7 @@ fn mark_funding_combined_unrealized_pnl() {
         );
         // 推 mark 50_100(入场后价格变动,未实现 PnL = (50100 - 50001) * 1 = +99)
         let mark = MarkEvent {
+            instrument_id: PERP_ID.to_string(),
             instrument: btc_perp(),
             mark_price: Price::from_f64(50_100.0),
             timestamp: Timestamp::from_nanos(3_000),
@@ -569,9 +606,9 @@ fn mark_funding_combined_unrealized_pnl() {
     );
     // mark 已写入(后到的 mark 50_100 生效)
     assert!(
-        (result.marks[&btc_perp()] - 50_100.0).abs() < 1e-9,
+        (result.marks_by_instrument_id[PERP_ID] - 50_100.0).abs() < 1e-9,
         "mark 应=50_100.0,got {}",
-        result.marks[&btc_perp()]
+        result.marks_by_instrument_id[PERP_ID]
     );
 }
 
@@ -599,10 +636,10 @@ fn rebalance_end_to_end_pnl_aware() {
     engine.run();
     // 0.6.0 改:启用自动 rebalance + 设 target + 调 begin_bar 收尾触发
     engine.with_auto_rebalance(1e-6);
-    engine.set_target_position(btc_spot(), 0.1);
-    engine.begin_bar(50_000.0, btc_spot());
+    engine.set_target_position_for_id(SPOT_ID, btc_spot(), 0.1);
+    engine.begin_bar_for_id(SPOT_ID, 50_000.0, btc_spot());
     assert!(
-        (engine.get_position(&btc_spot()) - 0.1).abs() < 1e-9,
+        (engine.get_position_for_id(SPOT_ID) - 0.1).abs() < 1e-9,
         "begin_bar 收尾 rebalance 后 spot 应=+0.1"
     );
 
@@ -640,12 +677,12 @@ fn rebalance_two_legs_delta_neutral() {
     // 0.6.0 改:启用 auto_rebalance,设两个 leg target,单次 begin_bar 触发
     // (rebalance 内部遍历所有 legs,与 begin_bar 的 instrument 参数无关)
     engine.with_auto_rebalance(1e-6);
-    engine.set_target_position(btc_spot(), 1.0);
-    engine.set_target_position(btc_perp(), -1.0);
-    engine.begin_bar(50_000.0, btc_spot());
+    engine.set_target_position_for_id(SPOT_ID, btc_spot(), 1.0);
+    engine.set_target_position_for_id(PERP_ID, btc_perp(), -1.0);
+    engine.begin_bar_for_id(SPOT_ID, 50_000.0, btc_spot());
     // 验证 delta-neutral
-    let spot_q = engine.get_position(&btc_spot());
-    let perp_q = engine.get_position(&btc_perp());
+    let spot_q = engine.get_position_for_id(SPOT_ID);
+    let perp_q = engine.get_position_for_id(PERP_ID);
     assert!((spot_q - 1.0).abs() < 1e-9, "spot 应=+1.0,got {spot_q}");
     assert!((perp_q - (-1.0)).abs() < 1e-9, "perp 应=-1.0,got {perp_q}");
     // 净额 0
@@ -684,14 +721,20 @@ fn delta_neutral_full_lifecycle_funding_and_rebalance() {
 
     // 2) 0.6.0 改:auto_rebalance + set_targets + begin_bar 一次性入场
     engine.with_auto_rebalance(1e-6);
-    engine.set_target_position(btc_spot(), 1.0);
-    engine.set_target_position(btc_perp(), -1.0);
-    engine.begin_bar(50_000.0, btc_spot());
-    assert!((engine.get_position(&btc_spot()) - 1.0).abs() < 1e-9);
-    assert!((engine.get_position(&btc_perp()) - (-1.0)).abs() < 1e-9);
+    engine.set_target_position_for_id(SPOT_ID, btc_spot(), 1.0);
+    engine.set_target_position_for_id(PERP_ID, btc_perp(), -1.0);
+    engine.begin_bar_for_id(SPOT_ID, 50_000.0, btc_spot());
+    assert!((engine.get_position_for_id(SPOT_ID) - 1.0).abs() < 1e-9);
+    assert!((engine.get_position_for_id(PERP_ID) - (-1.0)).abs() < 1e-9);
 
     // 3) 推 funding(perp short 收 funding)
-    engine.push_funding(btc_perp(), 0.0001, 50_000.0, Timestamp::from_nanos(3_000));
+    engine.push_funding_for_id(
+        PERP_ID,
+        btc_perp(),
+        0.0001,
+        50_000.0,
+        Timestamp::from_nanos(3_000),
+    );
 
     let result = engine.run();
     // 关键断言 1:2 笔 rebalance fill
@@ -703,8 +746,8 @@ fn delta_neutral_full_lifecycle_funding_and_rebalance() {
         result.total_funding_pnl
     );
     // 关键断言 3:delta-neutral 仍保持(spot long 1.0 + perp short 1.0 = 0)
-    let spot_q = result.positions[&btc_spot()];
-    let perp_q = result.positions[&btc_perp()];
+    let spot_q = result.positions_by_instrument_id[SPOT_ID];
+    let perp_q = result.positions_by_instrument_id[PERP_ID];
     assert!(
         (spot_q + perp_q).abs() < 1e-9,
         "delta 中性仍保持(spot {spot_q} + perp {perp_q} = 0)"
@@ -736,6 +779,7 @@ fn auto_funding_delta_neutral_8h_schedule() {
     let mut engine = make_backtest_engine(100_000.0, |b, q| {
         // 推 perp mark 50_000(让 mark_cache 有值,schedule 触发时用)
         let mark = MarkEvent {
+            instrument_id: PERP_ID.to_string(),
             instrument: btc_perp(),
             mark_price: Price::from_f64(50_000.0),
             timestamp: Timestamp::from_nanos(2_000),
@@ -761,36 +805,36 @@ fn auto_funding_delta_neutral_8h_schedule() {
 
     // 3) 启用 auto_rebalance + 设 delta-neutral 目标
     engine.with_auto_rebalance(1e-6);
-    engine.set_target_position(btc_spot(), 1.0);
-    engine.set_target_position(btc_perp(), -1.0);
+    engine.set_target_position_for_id(SPOT_ID, btc_spot(), 1.0);
+    engine.set_target_position_for_id(PERP_ID, btc_perp(), -1.0);
 
     // 4) 启用 8h funding schedule(perp 端,rate=0.0001)
-    engine.with_funding_schedule(FundingSchedule::fixed_8h(btc_perp(), 0.0001));
+    engine.with_funding_schedule_for_id(PERP_ID, fixed_8h_schedule(btc_perp(), 0.0001));
 
     // 5) 第一次 begin_bar(bar_ts=0):rebalance 入场,funding 暂不触发
     //    (last_funding_ts=0, next_funding_ts=8h > bar_ts=0)
-    engine.begin_bar(50_000.0, btc_spot());
+    engine.begin_bar_for_id(SPOT_ID, 50_000.0, btc_spot());
 
     // 6) 消费 rebalance fill → spot long +1, perp short -1
     engine.run();
     assert!(
-        (engine.get_position(&btc_spot()) - 1.0).abs() < 1e-9,
+        (engine.get_position_for_id(SPOT_ID) - 1.0).abs() < 1e-9,
         "rebalance 入场后 spot 应=+1.0"
     );
     assert!(
-        (engine.get_position(&btc_perp()) - (-1.0)).abs() < 1e-9,
+        (engine.get_position_for_id(PERP_ID) - (-1.0)).abs() < 1e-9,
         "rebalance 入场后 perp 应=-1.0"
     );
 
     // 7) 第二次 begin_bar(bar_ts=8h):funding 触发 1 次
     //    last_funding_ts=0, next_funding_ts=8h <= 8h,触发 1 次,last=8h
     engine.set_clock(Timestamp::from_nanos(EIGHT_HOURS_NS));
-    engine.begin_bar(50_000.0, btc_spot());
+    engine.begin_bar_for_id(SPOT_ID, 50_000.0, btc_spot());
 
     // 8) 第三次 begin_bar(bar_ts=24h):funding 触发 2 次
     //    last=8h, next=16h <= 24h 触发;next=24h <= 24h 触发;next=32h > 24h 停
     engine.set_clock(Timestamp::from_nanos(ONE_DAY_NS));
-    engine.begin_bar(50_000.0, btc_spot());
+    engine.begin_bar_for_id(SPOT_ID, 50_000.0, btc_spot());
 
     // 9) run 收尾,验证总 funding PnL 与 delta 中性
     let result = engine.run();
@@ -801,8 +845,8 @@ fn auto_funding_delta_neutral_8h_schedule() {
         result.total_funding_pnl
     );
     // delta-neutral 仍保持
-    let spot_q = result.positions[&btc_spot()];
-    let perp_q = result.positions[&btc_perp()];
+    let spot_q = result.positions_by_instrument_id[SPOT_ID];
+    let perp_q = result.positions_by_instrument_id[PERP_ID];
     assert!((spot_q - 1.0).abs() < 1e-9, "spot 仍应=+1.0,got {spot_q}");
     assert!(
         (perp_q - (-1.0)).abs() < 1e-9,
@@ -823,6 +867,7 @@ fn auto_funding_disabled_after_enable_no_more_settlement() {
 
     let mut engine = make_backtest_engine(100_000.0, |b, q| {
         let mark = MarkEvent {
+            instrument_id: PERP_ID.to_string(),
             instrument: btc_perp(),
             mark_price: Price::from_f64(50_000.0),
             timestamp: Timestamp::from_nanos(2_000),
@@ -838,21 +883,21 @@ fn auto_funding_disabled_after_enable_no_more_settlement() {
 
     engine.run();
     engine.with_auto_rebalance(1e-6);
-    engine.set_target_position(btc_perp(), -0.1);
-    engine.begin_bar(50_000.0, btc_spot());
+    engine.set_target_position_for_id(PERP_ID, btc_perp(), -0.1);
+    engine.begin_bar_for_id(SPOT_ID, 50_000.0, btc_spot());
     engine.run();
-    assert!((engine.get_position(&btc_perp()) - (-0.1)).abs() < 1e-9);
+    assert!((engine.get_position_for_id(PERP_ID) - (-0.1)).abs() < 1e-9);
 
     // 启用 8h schedule
-    engine.with_funding_schedule(FundingSchedule::fixed_8h(btc_perp(), 0.0001));
+    engine.with_funding_schedule_for_id(PERP_ID, fixed_8h_schedule(btc_perp(), 0.0001));
     // 跨 8h → 触发 1 次 funding → perp short 收 0.0001 × 50000 × 0.1 = +0.5
     engine.set_clock(Timestamp::from_nanos(EIGHT_HOURS_NS));
-    engine.begin_bar(50_000.0, btc_spot());
+    engine.begin_bar_for_id(SPOT_ID, 50_000.0, btc_spot());
     // 禁用 schedule
-    engine.with_funding_schedule_disable(&btc_perp());
+    engine.with_funding_schedule_disable_for_id(PERP_ID);
     // 再跨 8h → 不再触发 funding(last_funding_ts 保留,但 schedule 已无)
     engine.set_clock(Timestamp::from_nanos(2 * EIGHT_HOURS_NS));
-    engine.begin_bar(50_000.0, btc_spot());
+    engine.begin_bar_for_id(SPOT_ID, 50_000.0, btc_spot());
 
     let result = engine.run();
     // 只 1 次 funding 累计 +0.5(禁用后无新 funding)
@@ -879,6 +924,7 @@ fn auto_funding_cross_legs_spot_schedule_ignored() {
     let mut engine = make_backtest_engine(100_000.0, |b, q| {
         // perp mark + perp bid
         let mark = MarkEvent {
+            instrument_id: PERP_ID.to_string(),
             instrument: btc_perp(),
             mark_price: Price::from_f64(50_000.0),
             timestamp: Timestamp::from_nanos(2_000),
@@ -895,19 +941,19 @@ fn auto_funding_cross_legs_spot_schedule_ignored() {
 
     engine.run();
     engine.with_auto_rebalance(1e-6);
-    engine.set_target_position(btc_perp(), -0.1);
-    engine.begin_bar(50_000.0, btc_spot());
+    engine.set_target_position_for_id(PERP_ID, btc_perp(), -0.1);
+    engine.begin_bar_for_id(SPOT_ID, 50_000.0, btc_spot());
     engine.run();
-    assert!((engine.get_position(&btc_perp()) - (-0.1)).abs() < 1e-9);
+    assert!((engine.get_position_for_id(PERP_ID) - (-0.1)).abs() < 1e-9);
 
     // 同时给 spot + perp 都设 8h schedule
     // (spot 端 schedule 在 handle_funding 里被忽略,但 last_funding_ts 仍更新)
-    engine.with_funding_schedule(FundingSchedule::fixed_8h(btc_spot(), 0.0001));
-    engine.with_funding_schedule(FundingSchedule::fixed_8h(btc_perp(), 0.0001));
+    engine.with_funding_schedule_for_id(SPOT_ID, fixed_8h_schedule(btc_spot(), 0.0001));
+    engine.with_funding_schedule_for_id(PERP_ID, fixed_8h_schedule(btc_perp(), 0.0001));
 
     // 跨 8h → 两 leg 都触发 schedule
     engine.set_clock(Timestamp::from_nanos(EIGHT_HOURS_NS));
-    engine.begin_bar(50_000.0, btc_spot());
+    engine.begin_bar_for_id(SPOT_ID, 50_000.0, btc_spot());
 
     let result = engine.run();
     // 只有 perp 端 funding 入账(+0.5),spot 端被 handle_funding 忽略

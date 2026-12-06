@@ -146,7 +146,7 @@ impl Strategy for AbsoluteStrategy {
         &self.name
     }
 
-    fn symbol(&self) -> &str {
+    fn instrument_id(&self) -> &str {
         &self.symbol
     }
 
@@ -186,11 +186,12 @@ impl StrategyHost for RatioHost {
             // 空 vec = Hold（维持上次生效目标），不是平仓
             return Vec::new();
         };
-        let price = ctx.last_price.get(&self.instrument).copied().unwrap_or(0.0);
+        let price = ctx.price(ev.instrument_id).unwrap_or(0.0);
         if price <= 0.0 || ctx.equity <= 0.0 {
             return Vec::new();
         }
         vec![OrderIntent::SetTarget {
+            instrument_id: ev.instrument_id.to_string(),
             instrument: self.instrument.clone(),
             // `BacktestSink` 的换算基准是 `core.equity()`，决策前内核刚把
             // `ctx.equity` 回填成同一个值，因此这里逆运算能无损回推数量。
@@ -274,7 +275,7 @@ fn run_case(
         force_liquidate: cfg.force_liquidate,
         margin_specs: cfg.margin_specs.clone(),
         instrument_mode: mode,
-        funding_by_symbol: cfg.funding.clone(),
+        funding_by_instrument_id: cfg.funding.clone(),
         capital_budget: cfg.capital_budget,
         ..KernelConfig::default()
     };
@@ -290,7 +291,7 @@ fn run_case(
         bars_by_symbol: bars.clone(),
         // 本文件的判据只看 bar 形状，state 一律为 Null（与缺省口径一致）
         states_by_symbol: BTreeMap::new(),
-        funding_by_symbol: cfg.funding.clone(),
+        funding_by_instrument_id: cfg.funding.clone(),
         capital_budget: cfg.capital_budget,
     };
 

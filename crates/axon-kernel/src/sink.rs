@@ -63,12 +63,20 @@ pub trait ExecutionSink: Send {
     /// 多品种同一帧只允许一次 rebalance，否则资金约束与 NAV 采样会重复。
     fn finish_bar(&mut self, core: &mut KernelCore) -> Result<Vec<Event>, KernelError>;
 
+    /// 查询内核订单号对应的品种与方向（可选）。
+    ///
+    /// 主回路只对 Python 等外部宿主做精确路由；默认 None 表示无法归因，
+    /// 不得用当前 active 品种猜测。live sink 保留订单元数据实现此查询。
+    fn order_metadata(&self, _order_id: u64) -> Option<(String, Instrument, axon_core::Side)> {
+        None
+    }
+
     /// 策略/风控可见的持仓覆盖（可选）。
     ///
     /// 回测/paper 的账务在 `KernelCore`，返回 None 即可；live 的真实成交只进入
     /// OMS，core 是影子账，若仍用 core 持仓会让"减仓"被误判为"开仓"。
     /// LiveSink 返回按内核 Instrument 归一的 OMS 净仓。
-    fn strategy_positions(&self) -> Option<HashMap<Instrument, f64>> {
+    fn strategy_positions(&self) -> Option<HashMap<String, f64>> {
         None
     }
 
@@ -76,7 +84,7 @@ pub trait ExecutionSink: Send {
     ///
     /// `KernelCore` 的最新价主要由 bar 收盘更新；paper/live 的实时 tick 只
     /// 先进 sink。若不覆盖，回调与价格带风控会继续看到上一根 bar 的收盘价。
-    fn strategy_last_prices(&self) -> Option<HashMap<Instrument, f64>> {
+    fn strategy_last_prices(&self) -> Option<HashMap<String, f64>> {
         None
     }
 
@@ -211,10 +219,11 @@ impl ExecutionSink for BacktestSink {
             // 唯一换算点：权益占比 → 绝对数量。只登记，不立即 rebalance；
             // 同一帧多个品种的目标在 finish_bar 里一次性落地。
             OrderIntent::SetTarget {
+                instrument_id,
                 instrument,
                 target_ratio,
             } => {
-                let Some(price) = core.last_price(&instrument) else {
+                let Some(price) = core.last_price_by_key(&instrument_id) else {
                     tracing::debug!(
                         instrument = ?instrument,
                         "backtest sink: 无最新价，跳过目标登记"
@@ -230,7 +239,7 @@ impl ExecutionSink for BacktestSink {
                     return Ok(Vec::new());
                 }
                 let quantity = target_ratio * core.equity() / price;
-                core.set_effective_target(&instrument, quantity);
+                core.set_effective_target_for_id(&instrument_id, &instrument, quantity);
                 Ok(Vec::new())
             }
             // 指定数量下单：直接进引擎队列并排空，账务/统计口径与
@@ -264,6 +273,8 @@ impl ExecutionSink for BacktestSink {
                         tif,
                     ),
                 };
+                let mut order = order;
+                order.instrument_id = spec.instrument_id;
                 let event = Event::Order(OrderEvent {
                     seq: 0,
                     // 用网格时间戳而不是收市时刻：引擎 dispatch 会把时钟设为
@@ -323,9 +334,9 @@ pub struct PaperSink {
     /// L1 撮合 + 全量账务（与回测同一实现）
     inner: BacktestSink,
     /// 各品种最新报价（BarClosed 的 close / Tick 的价 / 盘口 mid）
-    last_price: HashMap<Instrument, f64>,
-    /// 最近一根收市 bar 的品种——Tick / Depth 载荷不带 instrument，用它归因
-    active: Option<Instrument>,
+    last_price: HashMap<String, f64>,
+    /// 最近一根收市 bar 的 `(instrument_id, spec)`；仅用于无显式 ID 的旧事件。
+    active: Option<(String, Instrument)>,
     /// pre-trade 风控（宿主应用接线点；无配置时 [`AllowAllRisk`] 放行）
     risk: Box<dyn RiskCheck>,
 }
@@ -366,13 +377,15 @@ impl PaperSink {
 
     /// 记录一条报价；`instrument` 优先使用事件自带的可靠归因，None 时退回
     /// `active`（最近 BarClosed 品种，兼容旧格式/单品种手工事件）。
-    fn record(&mut self, instrument: Option<&Instrument>, price: f64) {
+    fn record(&mut self, instrument_id: Option<&str>, price: f64) {
         if !price.is_finite() || price <= 0.0 {
             return;
         }
-        let target = instrument.or(self.active.as_ref());
-        if let Some(instrument) = target {
-            self.last_price.insert(instrument.clone(), price);
+        let target = instrument_id
+            .map(str::to_string)
+            .or_else(|| self.active.as_ref().map(|(id, _)| id.clone()));
+        if let Some(instrument_id) = target {
+            self.last_price.insert(instrument_id, price);
         }
     }
 }
@@ -390,10 +403,14 @@ impl ExecutionSink for PaperSink {
             .map_err(|reason| KernelError::Sink(format!("risk rejected: {reason}")))?;
         // 目标换算点仍是 BacktestSink；先把 paper 记到的最新报价写进账务核心，
         // 换算与盯市都用它，而不是回测路径的前向填充价。
-        if let OrderIntent::SetTarget { instrument, .. } = &intent
-            && let Some(price) = self.last_price.get(instrument).copied()
+        if let OrderIntent::SetTarget {
+            instrument_id,
+            instrument,
+            ..
+        } = &intent
+            && let Some(price) = self.last_price.get(instrument_id).copied()
         {
-            core.update_last_price(instrument, price);
+            core.update_last_price_for_id(instrument_id, instrument, price);
         }
         self.inner.submit(intent, core, ctx)
     }
@@ -404,13 +421,19 @@ impl ExecutionSink for PaperSink {
                 MarketDataPayload::BarClosed {
                     instrument, bar, ..
                 } => {
-                    self.active = Some(instrument.clone());
-                    self.record(Some(instrument), bar.close.as_f64());
+                    let instrument_id = md
+                        .instrument_id
+                        .clone()
+                        .unwrap_or_else(|| instrument.legacy_routing_id());
+                    self.active = Some((instrument_id.clone(), instrument.clone()));
+                    self.record(Some(&instrument_id), bar.close.as_f64());
                 }
                 // Tick/Depth 的 instrument 由 pump 从 WS symbol 填入；多品种
                 // 交错时不得再用 active 猜测，否则 ETH 行情会改写 BTC 报价。
                 MarketDataPayload::Tick(tick) => {
-                    self.record(md.instrument.as_ref(), tick.price.as_f64())
+                    let active_id = self.active.as_ref().map(|(id, _)| id.clone());
+                    let instrument_id = md.instrument_id.clone().or(active_id);
+                    self.record(instrument_id.as_deref(), tick.price.as_f64());
                 }
                 MarketDataPayload::OrderBookSnapshot(_) => {
                     // 增量 depth 不代表完整盘口，不能用其局部档位计算 mid；
@@ -440,7 +463,7 @@ impl ExecutionSink for PaperSink {
         self
     }
 
-    fn strategy_last_prices(&self) -> Option<HashMap<Instrument, f64>> {
+    fn strategy_last_prices(&self) -> Option<HashMap<String, f64>> {
         Some(self.last_price.clone())
     }
 }
@@ -473,6 +496,7 @@ mod tests {
         let mut sink = BacktestSink::new();
         sink.submit(
             OrderIntent::SetTarget {
+                instrument_id: btc().legacy_routing_id(),
                 instrument: btc(),
                 target_ratio: 0.5,
             },
@@ -495,6 +519,7 @@ mod tests {
         let mut sink = BacktestSink::new();
         sink.submit(
             OrderIntent::SetTarget {
+                instrument_id: btc().legacy_routing_id(),
                 instrument: btc(),
                 target_ratio: 1.0,
             },
@@ -591,6 +616,7 @@ mod tests {
 
         sink.submit(
             OrderIntent::SetTarget {
+                instrument_id: btc().legacy_routing_id(),
                 instrument: btc(),
                 target_ratio: 0.5,
             },
@@ -655,9 +681,9 @@ mod tests {
         ));
         sink.on_market(&eth_tick).unwrap();
 
-        assert_eq!(sink.last_price.get(&eth), Some(&2000.0));
+        assert_eq!(sink.last_price.get(&eth.legacy_routing_id()), Some(&2000.0));
         assert_eq!(
-            sink.last_price.get(&btc()),
+            sink.last_price.get(&btc().legacy_routing_id()),
             Some(&100.0),
             "ETH tick 不得改写 BTC 报价"
         );

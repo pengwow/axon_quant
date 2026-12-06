@@ -28,7 +28,10 @@ use crate::types::{Instrument, Price};
 /// Funding rate 结算事件(永续合约资金费率)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FundingEvent {
-    /// 永续合约品种(只对 swap 生效,spot 收到会忽略)
+    /// 统一合约身份（旧 Rust 构造路径为确定性 legacy ID）
+    #[serde(default)]
+    pub instrument_id: String,
+    /// 永续合约规格(只对 swap 生效,spot 收到会忽略)
     pub instrument: Instrument,
     /// 资金费率(正数 = long 付 short,负数 = short 付 long)
     ///
@@ -52,6 +55,7 @@ impl FundingEvent {
         timestamp: Timestamp,
     ) -> Self {
         Self {
+            instrument_id: instrument.legacy_routing_id(),
             instrument,
             funding_rate,
             mark_price,
@@ -210,7 +214,10 @@ mod tests {
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FundingSchedule {
-    /// 永续合约品种(只对 swap 生效;spot 收到会被引擎忽略)
+    /// 统一合约身份；由新驱动/注册表显式覆盖，旧构造器使用 legacy ID。
+    #[serde(default)]
+    pub instrument_id: String,
+    /// 永续合约规格(只对 swap 生效;spot 收到会被引擎忽略)
     pub instrument: Instrument,
     /// 结算间隔(ns)。典型 8h = 28_800_000_000_000
     pub interval_ns: i64,
@@ -229,6 +236,7 @@ impl FundingSchedule {
     /// 默认 `mark_aware = true`,依赖引擎 mark cache。
     pub fn fixed_8h(instrument: Instrument, rate: f64) -> Self {
         Self {
+            instrument_id: instrument.legacy_routing_id(),
             instrument,
             interval_ns: 8 * 3600 * 1_000_000_000,
             fixed_rate: rate,

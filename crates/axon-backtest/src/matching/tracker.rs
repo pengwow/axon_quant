@@ -86,7 +86,7 @@ pub struct PartialFillTracker {
     /// 在 [`Self::track_fill`] 中同步记录:taker_order_id 和
     /// maker_order_id 都登记到该 hashmap,确保 `clear_for_instrument`
     /// 能正确清空整个 instrument 的所有 fill 链(包括纯 maker 链)。
-    order_instrument: HashMap<OrderId, Instrument>,
+    order_instrument: HashMap<OrderId, String>,
 }
 
 impl PartialFillTracker {
@@ -112,6 +112,11 @@ impl PartialFillTracker {
     ///   多次 fill 写同一个 instrument,no-op 效果)
     /// - `order_instrument[maker_id] = instrument`(同上)
     pub fn track_fill(&mut self, fill: &MatchFill, instrument: &Instrument) {
+        self.track_fill_for_id(fill, &instrument.legacy_routing_id());
+    }
+
+    /// 按统一合约 ID 记录成交链归属。
+    pub fn track_fill_for_id(&mut self, fill: &MatchFill, instrument_id: &str) {
         let record = FillRecord::new(
             fill.fill_id,
             fill.taker_order_id,
@@ -132,9 +137,9 @@ impl PartialFillTracker {
             .push(record);
         // 记录 taker + maker 所属 instrument(供 per-instrument 清空用)
         self.order_instrument
-            .insert(fill.taker_order_id, instrument.clone());
+            .insert(fill.taker_order_id, instrument_id.to_string());
         self.order_instrument
-            .insert(fill.maker_order_id, instrument.clone());
+            .insert(fill.maker_order_id, instrument_id.to_string());
     }
 
     /// 标记某 order 全部成交 — 升级其最后一条 fill 为 `Filled`
@@ -249,11 +254,15 @@ impl PartialFillTracker {
     /// 既清 taker 链,也清 maker 链(因为 `order_instrument` 在
     /// [`Self::track_fill`] 时同时记录 taker 和 maker)。
     pub fn clear_for_instrument(&mut self, instrument: &Instrument) {
-        // 收集要保留的 order_id(非该 instrument)
+        self.clear_for_instrument_id(&instrument.legacy_routing_id());
+    }
+
+    /// 按统一 ID 清理成交链，避免同规格不同 venue 互相删除。
+    pub fn clear_for_instrument_id(&mut self, instrument_id: &str) {
         let to_remove: Vec<OrderId> = self
             .order_instrument
             .iter()
-            .filter_map(|(id, inst)| (inst == instrument).then_some(*id))
+            .filter_map(|(id, tracked_id)| (tracked_id == instrument_id).then_some(*id))
             .collect();
         for id in to_remove {
             self.chain.remove(&id);

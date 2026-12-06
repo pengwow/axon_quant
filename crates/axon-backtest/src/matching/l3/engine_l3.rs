@@ -65,20 +65,22 @@ pub struct ArbitrageOpportunity {
 #[derive(Default)]
 pub struct MultiAssetMatchingEngine {
     /// 各资产独立的 L2 撮合引擎(0.6.0 改:键类型 `Symbol` → `Instrument`)
-    engines: HashMap<Instrument, crate::matching::L2MatchingEngine>,
+    engines: HashMap<String, crate::matching::L2MatchingEngine>,
+    /// ID 对应的合约规格，仅用于快照/事件构造，不参与路由。
+    instrument_specs: HashMap<String, Instrument>,
     /// 跨资产交易对配置
     cross_pairs: Vec<CrossPair>,
     /// 当前批量模式
     batch_mode: BatchMode,
     /// 暗池订单簿(按 Instrument 索引,0.6.0 改)
-    dark_orders: HashMap<Instrument, Vec<DarkOrder>>,
+    dark_orders: HashMap<String, Vec<DarkOrder>>,
     /// 批量待撮合订单(Auction / DarkPool 模式暂存)
     pending_batch: Vec<Order>,
     /// 下一个 fill id(暗池成交使用)
     next_fill_id: u64,
     /// Phase 3.1.3 新增:`MatchingEngine` trait 路由用的 primary instrument
     /// (`best_bid` / `best_ask` 等无 instrument 参数的方法走 primary 路由)
-    primary_instrument: Option<Instrument>,
+    primary_instrument_id: Option<String>,
     /// 统计
     stats: L3Stats,
 }
@@ -94,14 +96,27 @@ impl MultiAssetMatchingEngine {
     /// 注册新资产(幂等)。`order.instrument` 首次 submit 时也会隐式注册,
     /// 故一般无需显式调;但预注册可让 `engine()` 查询不返回 `None`。
     pub fn register_instrument(&mut self, instrument: Instrument) {
-        self.engines.entry(instrument.clone()).or_default();
-        self.dark_orders.entry(instrument).or_default();
+        self.register_instrument_for_id(instrument.legacy_routing_id(), instrument);
+    }
+
+    /// 按统一 ID 注册资产簿与规格；同规格不同 venue 各自独立。
+    pub fn register_instrument_for_id(
+        &mut self,
+        instrument_id: impl Into<String>,
+        instrument: Instrument,
+    ) {
+        let instrument_id = instrument_id.into();
+        self.engines.entry(instrument_id.clone()).or_default();
+        self.instrument_specs
+            .insert(instrument_id.clone(), instrument);
+        self.dark_orders.entry(instrument_id).or_default();
         self.stats.total_assets = self.engines.len();
     }
 
     /// 注册跨资产交易对(自动注册两个 leg 资产)
-    pub fn register_cross_pair(&mut self, pair: CrossPair) -> MatchingL3Result<()> {
-        if pair.pair.spot == pair.pair.perp {
+    pub fn register_cross_pair(&mut self, mut pair: CrossPair) -> MatchingL3Result<()> {
+        pair.ensure_instrument_ids();
+        if pair.spot_instrument_id == pair.perp_instrument_id && pair.pair.spot == pair.pair.perp {
             return Err(MatchingL3Error::InvalidCrossPair {
                 leg1: Box::new(pair.pair.spot.clone()),
                 leg2: Box::new(pair.pair.perp.clone()),
@@ -115,10 +130,22 @@ impl MultiAssetMatchingEngine {
                 ratio: pair.ratio,
             });
         }
-        self.register_instrument(pair.pair.spot.clone());
-        self.register_instrument(pair.pair.perp.clone());
+        self.register_instrument_for_id(pair.spot_instrument_id.clone(), pair.pair.spot.clone());
+        self.register_instrument_for_id(pair.perp_instrument_id.clone(), pair.pair.perp.clone());
         self.cross_pairs.push(pair);
         Ok(())
+    }
+
+    /// 使用显式统一 ID 注册跨资产交易对；适用于同 raw 的 spot/perp。
+    pub fn register_cross_pair_for_id(
+        &mut self,
+        mut pair: CrossPair,
+        spot_id: impl Into<String>,
+        perp_id: impl Into<String>,
+    ) -> MatchingL3Result<()> {
+        pair.spot_instrument_id = spot_id.into();
+        pair.perp_instrument_id = perp_id.into();
+        self.register_cross_pair(pair)
     }
 
     /// 设置批量模式
@@ -136,7 +163,12 @@ impl MultiAssetMatchingEngine {
     /// 0.6.0 改(BREAKING):`engine(&Symbol)` → `engine(&Instrument)`
     #[inline]
     pub fn engine(&self, instrument: &Instrument) -> Option<&crate::matching::L2MatchingEngine> {
-        self.engines.get(instrument)
+        self.engine_for_id(&instrument.legacy_routing_id())
+    }
+
+    /// 按统一 instrument_id 获取已注册的 L2 子簿。
+    pub fn engine_for_id(&self, instrument_id: &str) -> Option<&crate::matching::L2MatchingEngine> {
+        self.engines.get(instrument_id)
     }
 
     /// 0.6.0 改(BREAKING):`engine_mut(&Symbol)` → `engine_mut(&Instrument)`
@@ -145,7 +177,15 @@ impl MultiAssetMatchingEngine {
         &mut self,
         instrument: &Instrument,
     ) -> Option<&mut crate::matching::L2MatchingEngine> {
-        self.engines.get_mut(instrument)
+        self.engines.get_mut(&instrument.legacy_routing_id())
+    }
+
+    /// 按统一 instrument_id 获取可变的 L2 子簿。
+    pub fn engine_mut_for_id(
+        &mut self,
+        instrument_id: &str,
+    ) -> Option<&mut crate::matching::L2MatchingEngine> {
+        self.engines.get_mut(instrument_id)
     }
 
     /// 注册资产数量
@@ -172,9 +212,13 @@ impl MultiAssetMatchingEngine {
     /// `instrument_to_key` 字符串桥接。
     pub fn submit(&mut self, order: Order) -> MatchingL3Result<Vec<MatchFill>> {
         let instrument = order.instrument.clone();
+        let instrument_id = order.instrument_id.clone();
+        self.instrument_specs
+            .entry(instrument_id.clone())
+            .or_insert_with(|| instrument.clone());
         match self.batch_mode {
             BatchMode::Continuous => {
-                let engine = self.engines.get_mut(&instrument).ok_or_else(|| {
+                let engine = self.engines.get_mut(&instrument_id).ok_or_else(|| {
                     MatchingL3Error::AssetNotFound {
                         instrument: instrument.clone(),
                     }
@@ -196,7 +240,7 @@ impl MultiAssetMatchingEngine {
                     hidden_quantity: order.remaining_quantity(),
                     order: order.clone(),
                 };
-                self.try_dark_and_store(&instrument, dark)
+                self.try_dark_and_store(&instrument_id, dark)
             }
         }
     }
@@ -213,19 +257,22 @@ impl MultiAssetMatchingEngine {
 
     /// 提交暗池订单
     pub fn submit_dark_order(&mut self, dark: DarkOrder) -> MatchingL3Result<Vec<MatchFill>> {
-        let instrument = dark.order.instrument.clone();
-        self.try_dark_and_store(&instrument, dark)
+        let instrument_id = dark.order.instrument_id.clone();
+        self.try_dark_and_store(&instrument_id, dark)
     }
 
     /// 暗池撮合 + 暂存辅助方法
     fn try_dark_and_store(
         &mut self,
-        instrument: &Instrument,
+        instrument_id: &str,
         dark: DarkOrder,
     ) -> MatchingL3Result<Vec<MatchFill>> {
         // 借用 dark_orders 的可变引用到一个临时块内
         let fills = {
-            let dark_book = self.dark_orders.entry(instrument.clone()).or_default();
+            let dark_book = self
+                .dark_orders
+                .entry(instrument_id.to_string())
+                .or_default();
             let fills = try_dark_match(dark_book, &dark, self.next_fill_id)?;
             self.next_fill_id = self.next_fill_id.saturating_add(fills.len() as u64);
             fills
@@ -236,7 +283,7 @@ impl MultiAssetMatchingEngine {
         }
         // 暗池无匹配 → 暂存到暗池簿
         self.dark_orders
-            .entry(instrument.clone())
+            .entry(instrument_id.to_string())
             .or_default()
             .push(dark);
         Ok(Vec::new())
@@ -244,6 +291,15 @@ impl MultiAssetMatchingEngine {
 
     /// 执行批量拍卖(0.6.0 改:参数 `&Symbol` → `&Instrument`)
     pub fn run_auction(&mut self, instrument: &Instrument) -> MatchingL3Result<AuctionResult> {
+        self.run_auction_for_id(&instrument.legacy_routing_id(), instrument)
+    }
+
+    /// 按统一 ID 运行集合竞价。
+    pub fn run_auction_for_id(
+        &mut self,
+        instrument_id: &str,
+        instrument: &Instrument,
+    ) -> MatchingL3Result<AuctionResult> {
         if self.pending_batch.is_empty() {
             return Ok(AuctionResult::empty());
         }
@@ -252,7 +308,7 @@ impl MultiAssetMatchingEngine {
         let mut to_auction: Vec<Order> = Vec::new();
         let mut kept: Vec<Order> = Vec::new();
         for order in self.pending_batch.drain(..) {
-            if order.instrument == *instrument {
+            if order.instrument_id == instrument_id {
                 to_auction.push(order);
             } else {
                 kept.push(order);
@@ -271,7 +327,7 @@ impl MultiAssetMatchingEngine {
 
         let engine =
             self.engines
-                .get_mut(instrument)
+                .get_mut(instrument_id)
                 .ok_or_else(|| MatchingL3Error::AssetNotFound {
                     instrument: instrument.clone(),
                 })?;
@@ -308,11 +364,11 @@ impl MultiAssetMatchingEngine {
     fn compute_arbitrage(&self, pair: &CrossPair) -> ArbitrageOpportunity {
         let leg1_mid = self
             .engines
-            .get(&pair.pair.spot)
+            .get(&pair.spot_instrument_id)
             .and_then(mid_price_from_engine);
         let leg2_mid = self
             .engines
-            .get(&pair.pair.perp)
+            .get(&pair.perp_instrument_id)
             .and_then(mid_price_from_engine);
 
         let implied_ratio = match (leg1_mid, leg2_mid) {
@@ -361,7 +417,7 @@ impl MultiAssetMatchingEngine {
         // 提前取价避免双重可变借用
         let leg1_price = self
             .engines
-            .get(&pair.pair.spot)
+            .get(&pair.spot_instrument_id)
             .and_then(|e| match side_leg1 {
                 Side::Buy => e.best_ask(),
                 Side::Sell => e.best_bid(),
@@ -370,7 +426,7 @@ impl MultiAssetMatchingEngine {
         let leg2_side = side_leg1.opposite();
         let leg2_price = self
             .engines
-            .get(&pair.pair.perp)
+            .get(&pair.perp_instrument_id)
             .and_then(|e| match leg2_side {
                 Side::Buy => e.best_ask(),
                 Side::Sell => e.best_bid(),
@@ -378,7 +434,7 @@ impl MultiAssetMatchingEngine {
             .unwrap_or_default();
 
         // 0.6.0:pair.pair.spot / pair.pair.perp 已是 Instrument,直接分派 spot/swap 工厂
-        let leg1_order = build_leg_order(
+        let mut leg1_order = build_leg_order(
             0,
             &pair.pair.spot,
             side_leg1,
@@ -386,7 +442,8 @@ impl MultiAssetMatchingEngine {
             quantity,
             TimeInForce::GTC,
         );
-        let leg2_order = build_leg_order(
+        leg1_order.instrument_id = pair.spot_instrument_id.clone();
+        let mut leg2_order = build_leg_order(
             0,
             &pair.pair.perp,
             leg2_side,
@@ -394,6 +451,7 @@ impl MultiAssetMatchingEngine {
             quantity,
             TimeInForce::GTC,
         );
+        leg2_order.instrument_id = pair.perp_instrument_id.clone();
 
         let mut fills = self.submit(leg1_order)?;
         fills.extend(self.submit(leg2_order)?);
@@ -404,23 +462,28 @@ impl MultiAssetMatchingEngine {
     /// 创建快照(0.6.0 改:`engines: HashMap<Instrument, L2Snapshot>`)
     pub fn snapshot(&self) -> MatchingEngineSnapshot {
         let mut engines = HashMap::new();
-        for (instrument, engine) in &self.engines {
+        let mut engines_by_instrument_id = HashMap::new();
+        for (instrument_id, engine) in &self.engines {
             let (bids, asks) = engine.depth(20);
-            engines.insert(
-                instrument.clone(),
-                L2Snapshot {
-                    instrument: instrument.clone(),
-                    best_bid: engine.best_bid(),
-                    best_ask: engine.best_ask(),
-                    bid_depth: bids.iter().map(PriceLevel::from_book_level).collect(),
-                    ask_depth: asks.iter().map(PriceLevel::from_book_level).collect(),
-                    trade_count: engine.stats().total_fills,
-                },
-            );
+            let Some(instrument) = self.instrument_specs.get(instrument_id).cloned() else {
+                continue;
+            };
+            let snapshot = L2Snapshot {
+                instrument_id: instrument_id.clone(),
+                instrument: instrument.clone(),
+                best_bid: engine.best_bid(),
+                best_ask: engine.best_ask(),
+                bid_depth: bids.iter().map(PriceLevel::from_book_level).collect(),
+                ask_depth: asks.iter().map(PriceLevel::from_book_level).collect(),
+                trade_count: engine.stats().total_fills,
+            };
+            engines.insert(instrument, snapshot.clone());
+            engines_by_instrument_id.insert(instrument_id.clone(), snapshot);
         }
 
         MatchingEngineSnapshot {
             engines,
+            engines_by_instrument_id,
             cross_pairs: self.cross_pairs.clone(),
             batch_mode: self.batch_mode,
             timestamp_ns: 0,
@@ -431,14 +494,25 @@ impl MultiAssetMatchingEngine {
     /// 价格级别因需重建挂单,不自动恢复)。
     pub fn restore(&mut self, snapshot: MatchingEngineSnapshot) -> MatchingL3Result<()> {
         self.engines.clear();
+        self.instrument_specs.clear();
         self.dark_orders.clear();
         self.pending_batch.clear();
 
-        for instrument in snapshot.engines.keys() {
-            self.register_instrument(instrument.clone());
+        if !snapshot.engines_by_instrument_id.is_empty() {
+            for (instrument_id, engine) in &snapshot.engines_by_instrument_id {
+                self.register_instrument_for_id(instrument_id, engine.instrument.clone());
+            }
+        } else {
+            // 旧快照只有 Instrument 键，恢复为确定性 legacy ID。
+            for instrument in snapshot.engines.keys() {
+                self.register_instrument(instrument.clone());
+            }
         }
 
         self.cross_pairs = snapshot.cross_pairs;
+        for pair in &mut self.cross_pairs {
+            pair.ensure_instrument_ids();
+        }
         self.batch_mode = snapshot.batch_mode;
         self.stats.total_assets = self.engines.len();
 
@@ -455,8 +529,21 @@ impl MultiAssetMatchingEngine {
     /// 副作用:顺带 `register_instrument(primary)`,保证 `submit(primary)` /
     /// `seed_liquidity(primary)` 不报 `AssetNotFound`。
     pub fn with_primary(mut self, primary: Instrument) -> Self {
-        self.register_instrument(primary.clone());
-        self.primary_instrument = Some(primary);
+        let primary_id = primary.legacy_routing_id();
+        self.register_instrument(primary);
+        self.primary_instrument_id = Some(primary_id);
+        self
+    }
+
+    /// 设置完整 ID 的主簿（无 ID 参数的聚合查询使用）。
+    pub fn with_primary_id(
+        mut self,
+        instrument_id: impl Into<String>,
+        instrument: Instrument,
+    ) -> Self {
+        let instrument_id = instrument_id.into();
+        self.register_instrument_for_id(instrument_id.clone(), instrument);
+        self.primary_instrument_id = Some(instrument_id);
         self
     }
 
@@ -469,9 +556,9 @@ impl MultiAssetMatchingEngine {
     /// [`Self::tracker_for`] 逐个取,或遍历 `instruments()` 自己聚合。
     #[inline]
     pub fn tracker(&self) -> Option<&crate::matching::PartialFillTracker> {
-        self.primary_instrument
+        self.primary_instrument_id
             .as_ref()
-            .and_then(|p| self.engines.get(p).map(|e| e.tracker()))
+            .and_then(|id| self.engines.get(id).map(|e| e.tracker()))
     }
 
     /// Phase 3.3 (A1.2) 新增:取**指定 instrument** 的 fill 链追踪器(只读)
@@ -491,7 +578,9 @@ impl MultiAssetMatchingEngine {
         &self,
         instrument: &Instrument,
     ) -> Option<&crate::matching::PartialFillTracker> {
-        self.engines.get(instrument).map(|e| e.tracker())
+        self.engines
+            .get(&instrument.legacy_routing_id())
+            .map(|e| e.tracker())
     }
 
     /// Phase 3.3 (A1.2) 新增:列出已注册的所有 instrument(无序)
@@ -499,6 +588,11 @@ impl MultiAssetMatchingEngine {
     /// 给策略层遍历跨 leg fill 链用,避免暴露内部 `engines` HashMap。
     #[inline]
     pub fn instruments(&self) -> Vec<Instrument> {
+        self.instrument_specs.values().cloned().collect()
+    }
+
+    /// 列出已注册的统一 ID（无序）。
+    pub fn instrument_ids(&self) -> Vec<String> {
         self.engines.keys().cloned().collect()
     }
 }
@@ -557,14 +651,14 @@ impl MatchingEngine for MultiAssetMatchingEngine {
 
     /// primary instrument 路由
     fn best_bid(&self) -> Option<Price> {
-        let primary = self.primary_instrument.as_ref()?;
-        self.engine(primary).and_then(|e| e.best_bid())
+        let primary = self.primary_instrument_id.as_ref()?;
+        self.engine_for_id(primary).and_then(|e| e.best_bid())
     }
 
     /// primary instrument 路由
     fn best_ask(&self) -> Option<Price> {
-        let primary = self.primary_instrument.as_ref()?;
-        self.engine(primary).and_then(|e| e.best_ask())
+        let primary = self.primary_instrument_id.as_ref()?;
+        self.engine_for_id(primary).and_then(|e| e.best_ask())
     }
 
     /// primary instrument spread
@@ -583,9 +677,9 @@ impl MatchingEngine for MultiAssetMatchingEngine {
         Vec<crate::matching::types::OrderBookLevel>,
     ) {
         match self
-            .primary_instrument
+            .primary_instrument_id
             .as_ref()
-            .and_then(|p| self.engine(p))
+            .and_then(|id| self.engine_for_id(id))
         {
             Some(e) => e.depth(levels),
             None => (Vec::new(), Vec::new()),
@@ -606,9 +700,14 @@ impl MatchingEngine for MultiAssetMatchingEngine {
 
     /// 清空指定 instrument 的 book
     fn clear_book_for(&mut self, instrument: &Instrument) {
-        if let Some(engine) = self.engines.get_mut(instrument) {
+        self.clear_book_for_id(&instrument.legacy_routing_id());
+    }
+
+    fn clear_book_for_id(&mut self, instrument_id: &str) {
+        if let Some(engine) = self.engines.get_mut(instrument_id) {
             engine.clear_book();
         }
+        self.dark_orders.remove(instrument_id);
     }
 
     /// primary instrument 注入种子
@@ -624,11 +723,41 @@ impl MatchingEngine for MultiAssetMatchingEngine {
         instrument: Instrument,
         next_id: u64,
     ) -> u64 {
-        if !self.engines.contains_key(&instrument) {
+        let instrument_id = instrument.legacy_routing_id();
+        if !self.engines.contains_key(&instrument_id) {
             self.register_instrument(instrument.clone());
         }
-        if let Some(engine) = self.engines.get_mut(&instrument) {
+        if let Some(engine) = self.engines.get_mut(&instrument_id) {
             engine.seed_liquidity(
+                mid_price,
+                half_spread,
+                depth_levels,
+                size_per_level,
+                instrument,
+                next_id,
+            )
+        } else {
+            next_id
+        }
+    }
+
+    fn seed_liquidity_for_id(
+        &mut self,
+        instrument_id: &str,
+        mid_price: f64,
+        half_spread: f64,
+        depth_levels: usize,
+        size_per_level: f64,
+        instrument: Instrument,
+        next_id: u64,
+    ) -> u64 {
+        if !self.engines.contains_key(instrument_id) {
+            self.register_instrument_for_id(instrument_id, instrument.clone());
+        }
+        if let Some(engine) = self.engines.get_mut(instrument_id) {
+            MatchingEngine::seed_liquidity_for_id(
+                engine,
+                instrument_id,
                 mid_price,
                 half_spread,
                 depth_levels,
@@ -732,6 +861,9 @@ mod tests {
         })
     }
 
+    const SPOT_ID: &str = "BTCUSDT.BINANCE";
+    const PERP_ID: &str = "BTCUSDT-PERP.BINANCE";
+
     fn make_limit(id: u64, instrument: Instrument, side: Side, price: f64, qty: f64) -> Order {
         let order = build_leg_order(
             id,
@@ -747,6 +879,19 @@ mod tests {
         let mut o = order;
         o.created_at = Timestamp::from_nanos(0);
         o
+    }
+
+    fn make_limit_for_id(
+        instrument_id: &str,
+        id: u64,
+        instrument: Instrument,
+        side: Side,
+        price: f64,
+        qty: f64,
+    ) -> Order {
+        let mut order = make_limit(id, instrument, side, price, qty);
+        order.instrument_id = instrument_id.to_string();
+        order
     }
 
     // ─── 多资产路由 ──────────────────────────────────────
@@ -830,8 +975,11 @@ mod tests {
     fn test_register_cross_pair_spot_vs_perp() {
         let mut m = MultiAssetMatchingEngine::new();
         let pair = CrossPair::new(btc_spot(), btc_perp(), 1.0, Quantity::from_f64(0.5));
-        m.register_cross_pair(pair).expect("ok");
+        m.register_cross_pair_for_id(pair, SPOT_ID, PERP_ID)
+            .expect("ok");
         assert_eq!(m.asset_count(), 2);
+        assert!(m.engine_for_id(SPOT_ID).is_some());
+        assert!(m.engine_for_id(PERP_ID).is_some());
     }
 
     // ─── 批量模式 ──────────────────────────────────────
@@ -900,7 +1048,12 @@ mod tests {
         };
         let fills = m.submit_dark_order(dark).expect("ok");
         assert!(fills.is_empty());
-        assert_eq!(m.dark_orders.get(&btc_spot()).map(|v| v.len()), Some(1));
+        assert_eq!(
+            m.dark_orders
+                .get(&btc_spot().legacy_routing_id())
+                .map(|v| v.len()),
+            Some(1)
+        );
     }
 
     #[test]
@@ -995,16 +1148,31 @@ mod tests {
     #[test]
     fn test_execute_arbitrage_spot_vs_perp() {
         let mut m = MultiAssetMatchingEngine::new();
-        m.register_instrument(btc_spot());
-        m.register_instrument(btc_perp());
+        m.register_instrument_for_id(SPOT_ID, btc_spot());
+        m.register_instrument_for_id(PERP_ID, btc_perp());
         // 给 spot book 挂 1 笔 buy(让 spot sell 有对手),给 perp book 挂 1 笔 sell
         // (让 perp buy 有对手)
-        m.submit(make_limit(1, btc_spot(), Side::Buy, 50_001.0, 1.0))
-            .unwrap();
-        m.submit(make_limit(2, btc_perp(), Side::Sell, 50_001.0, 1.0))
-            .unwrap();
+        m.submit(make_limit_for_id(
+            SPOT_ID,
+            1,
+            btc_spot(),
+            Side::Buy,
+            50_001.0,
+            1.0,
+        ))
+        .unwrap();
+        m.submit(make_limit_for_id(
+            PERP_ID,
+            2,
+            btc_perp(),
+            Side::Sell,
+            50_001.0,
+            1.0,
+        ))
+        .unwrap();
 
-        let pair = CrossPair::new(btc_spot(), btc_perp(), 1.0, Quantity::from_f64(1.0));
+        let pair = CrossPair::new(btc_spot(), btc_perp(), 1.0, Quantity::from_f64(1.0))
+            .with_instrument_ids(SPOT_ID, PERP_ID);
         m.register_cross_pair(pair.clone()).expect("ok");
         // leg1 (spot) sell 吃 spot bid 50001,leg2 (perp) buy 吃 perp ask 50001
         let fills = m
@@ -1088,22 +1256,51 @@ mod tests {
     /// → 验证双 leg fill + tracker 链完整
     #[test]
     fn test_cross_asset_arbitrage_full_lifecycle() {
-        let mut m = MultiAssetMatchingEngine::new().with_primary(btc_spot());
-        m.register_instrument(btc_perp());
+        let mut m = MultiAssetMatchingEngine::new().with_primary_id(SPOT_ID, btc_spot());
+        m.register_instrument_for_id(PERP_ID, btc_perp());
 
         // spot: bid 50_000, ask 50_100 (mid 50_050)
-        m.submit(make_limit(10, btc_spot(), Side::Buy, 50_000.0, 1.0))
-            .unwrap();
-        m.submit(make_limit(11, btc_spot(), Side::Sell, 50_100.0, 1.0))
-            .unwrap();
+        m.submit(make_limit_for_id(
+            SPOT_ID,
+            10,
+            btc_spot(),
+            Side::Buy,
+            50_000.0,
+            1.0,
+        ))
+        .unwrap();
+        m.submit(make_limit_for_id(
+            SPOT_ID,
+            11,
+            btc_spot(),
+            Side::Sell,
+            50_100.0,
+            1.0,
+        ))
+        .unwrap();
         // perp: bid 50_200, ask 50_300 (mid 50_250) — 隐含 perp 溢价比 spot 高 ~0.4%
-        m.submit(make_limit(20, btc_perp(), Side::Buy, 50_200.0, 1.0))
-            .unwrap();
-        m.submit(make_limit(21, btc_perp(), Side::Sell, 50_300.0, 1.0))
-            .unwrap();
+        m.submit(make_limit_for_id(
+            PERP_ID,
+            20,
+            btc_perp(),
+            Side::Buy,
+            50_200.0,
+            1.0,
+        ))
+        .unwrap();
+        m.submit(make_limit_for_id(
+            PERP_ID,
+            21,
+            btc_perp(),
+            Side::Sell,
+            50_300.0,
+            1.0,
+        ))
+        .unwrap();
 
         // 注册 cross pair:spot vs perp,ratio 1.0(应是平价)
-        let pair = CrossPair::new(btc_spot(), btc_perp(), 1.0, Quantity::from_f64(1.0));
+        let pair = CrossPair::new(btc_spot(), btc_perp(), 1.0, Quantity::from_f64(1.0))
+            .with_instrument_ids(SPOT_ID, PERP_ID);
         m.register_cross_pair(pair.clone()).expect("ok");
 
         // 1) detect: 应报 deviation ≈ |50050/50250 - 1.0| ≈ 0.4%
@@ -1124,12 +1321,8 @@ mod tests {
         assert_eq!(fills.len(), 2, "spot + perp 各 1 笔 fill");
 
         // 3) tracker 验证:leg1 卖单和 leg2 买单的 fill 链都正确记录
-        let spot_tracker = m
-            .tracker_for(&btc_spot())
-            .expect("spot tracker must exist after fill");
-        let perp_tracker = m
-            .tracker_for(&btc_perp())
-            .expect("perp tracker must exist after fill");
+        let spot_tracker = m.engine_for_id(SPOT_ID).expect("spot book").tracker();
+        let perp_tracker = m.engine_for_id(PERP_ID).expect("perp book").tracker();
 
         // fill_id 升序:spot taker(leg1_sell) 链至少有 1 条(spot 吃 buy 10)
         // 因 fill 链路是单次 fill,每笔 fill 在 taker 链 + maker 链都记录 → 2 records / fill
@@ -1157,7 +1350,8 @@ mod tests {
     fn test_cross_asset_arbitrage_no_liquidity() {
         let mut m = MultiAssetMatchingEngine::new().with_primary(btc_spot());
         m.register_instrument(btc_perp());
-        let pair = CrossPair::new(btc_spot(), btc_perp(), 1.0, Quantity::from_f64(0.5));
+        let pair = CrossPair::new(btc_spot(), btc_perp(), 1.0, Quantity::from_f64(0.5))
+            .with_instrument_ids(SPOT_ID, PERP_ID);
         m.register_cross_pair(pair.clone()).expect("ok");
 
         // 无任何挂单 → detect 报 implied_ratio = None
@@ -1234,10 +1428,15 @@ mod tests {
     #[test]
     fn test_instruments_listing() {
         let mut m = MultiAssetMatchingEngine::new();
-        m.register_instrument(btc_spot());
+        m.register_instrument_for_id(SPOT_ID, btc_spot());
         m.register_instrument(eth_spot());
-        m.register_instrument(btc_perp());
+        m.register_instrument_for_id(PERP_ID, btc_perp());
 
+        let ids = m.instrument_ids();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains(&SPOT_ID.to_string()));
+        assert!(ids.contains(&PERP_ID.to_string()));
+        assert!(ids.contains(&eth_spot().legacy_routing_id()));
         let insts = m.instruments();
         assert_eq!(insts.len(), 3);
         assert!(insts.contains(&btc_spot()));
@@ -1279,7 +1478,10 @@ mod tests {
         assert_eq!(m.stats().total_dark_fills, 1);
 
         // 3) 暗池簿被清空(双方都全成)
-        let dark_book = m.dark_orders.get(&btc_spot()).expect("dark book for btc");
+        let dark_book = m
+            .dark_orders
+            .get(&btc_spot().legacy_routing_id())
+            .expect("dark book for btc");
         assert!(dark_book.is_empty());
     }
 

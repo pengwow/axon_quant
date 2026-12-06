@@ -49,6 +49,7 @@ impl StrategyHost for SubmitOnTradeHost {
 
     fn on_trade(&mut self, ev: &axon_kernel::TradeEvent<'_>, _ctx: &HostCtx) -> Vec<OrderIntent> {
         vec![OrderIntent::Submit(OrderSpec {
+            instrument_id: ev.instrument_id.to_string(),
             instrument: ev.instrument.clone(),
             side: Side::Buy,
             quantity: Quantity::from_f64(0.001),
@@ -99,7 +100,7 @@ fn bar_event(instrument: &Instrument, ts: i64) -> Event {
 fn kernel_with(host: Box<dyn StrategyHost>) -> Kernel {
     let mut kernel = Kernel::new(
         KernelConfig {
-            expected_instruments: [btc()].into_iter().collect(),
+            expected_instruments: [btc().legacy_routing_id()].into_iter().collect(),
             ..KernelConfig::default()
         },
         Box::new(axon_kernel::sink::PaperSink::new()),

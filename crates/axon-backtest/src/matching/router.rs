@@ -114,7 +114,7 @@ pub enum RoutingStrategy {
 /// - `strategy`:路由决策(严格 / 兜底)
 pub struct EngineRouter {
     /// per-instrument 路由表(同 instrument 重复注册时后写覆盖前写,与 `HashMap::insert` 一致)
-    routes: HashMap<Instrument, RoutedEngine>,
+    routes: HashMap<String, RoutedEngine>,
     /// primary 兜底
     primary: Option<RoutedEngine>,
     /// 路由策略
@@ -149,14 +149,24 @@ impl EngineRouter {
         self
     }
 
-    /// 注册 instrument → engine 路由(同 instrument 后写覆盖前写)
+    /// 旧 Rust 规格注册入口，使用确定性 legacy ID。
     pub fn register(&mut self, instrument: Instrument, engine: RoutedEngine) {
-        self.routes.insert(instrument, engine);
+        self.register_for_id(instrument.legacy_routing_id(), engine);
     }
 
-    /// 移除 instrument 路由(不影响 primary)
+    /// 按统一 ID 注册路由；同 ID 后写覆盖前写。
+    pub fn register_for_id(&mut self, instrument_id: impl Into<String>, engine: RoutedEngine) {
+        self.routes.insert(instrument_id.into(), engine);
+    }
+
+    /// 移除旧规格路由（不影响 primary）。
     pub fn unregister(&mut self, instrument: &Instrument) -> Option<RoutedEngine> {
-        self.routes.remove(instrument)
+        self.unregister_for_id(&instrument.legacy_routing_id())
+    }
+
+    /// 按统一 ID 移除路由。
+    pub fn unregister_for_id(&mut self, instrument_id: &str) -> Option<RoutedEngine> {
+        self.routes.remove(instrument_id)
     }
 
     /// 当前注册路由数
@@ -170,8 +180,8 @@ impl EngineRouter {
     }
 
     /// 查找 instrument 对应的 engine(优先 routes,fallback primary)
-    fn route_for(&mut self, instrument: &Instrument) -> Option<&mut RoutedEngine> {
-        if let Some(engine) = self.routes.get_mut(instrument) {
+    fn route_for(&mut self, instrument_id: &str) -> Option<&mut RoutedEngine> {
+        if let Some(engine) = self.routes.get_mut(instrument_id) {
             return Some(engine);
         }
         if self.strategy == RoutingStrategy::PerInstrumentWithFallback {
@@ -262,16 +272,6 @@ fn dispatch_clear_book(engine: &mut RoutedEngine) {
     }
 }
 
-/// `clear_book_for` dispatch(per-instrument)
-fn dispatch_clear_book_for(engine: &mut RoutedEngine, instrument: &Instrument) {
-    match engine {
-        RoutedEngine::L1(e) => e.clear_book_for(instrument),
-        RoutedEngine::L2(e) => e.clear_book_for(instrument),
-        RoutedEngine::L3(e) => e.clear_book_for(instrument),
-        RoutedEngine::Impacted(e) => e.clear_book_for(instrument),
-    }
-}
-
 /// `seed_liquidity` dispatch
 fn dispatch_seed_liquidity(
     engine: &mut RoutedEngine,
@@ -322,8 +322,8 @@ fn dispatch_seed_liquidity(
 
 impl MatchingEngine for EngineRouter {
     fn submit(&mut self, order: Order) -> SubmitResult {
-        let instrument = order.instrument.clone();
-        if let Some(engine) = self.route_for(&instrument) {
+        let instrument_id = order.instrument_id.clone();
+        if let Some(engine) = self.route_for(&instrument_id) {
             return dispatch_submit(engine, order);
         }
         // 无路由 + 无 primary(或 strict 模式)→ empty
@@ -444,8 +444,17 @@ impl MatchingEngine for EngineRouter {
     }
 
     fn clear_book_for(&mut self, instrument: &Instrument) {
-        if let Some(engine) = self.route_for(instrument) {
-            dispatch_clear_book_for(engine, instrument);
+        self.clear_book_for_id(&instrument.legacy_routing_id());
+    }
+
+    fn clear_book_for_id(&mut self, instrument_id: &str) {
+        if let Some(engine) = self.route_for(instrument_id) {
+            match engine {
+                RoutedEngine::L1(e) => e.clear_book_for_id(instrument_id),
+                RoutedEngine::L2(e) => e.clear_book_for_id(instrument_id),
+                RoutedEngine::L3(e) => e.clear_book_for_id(instrument_id),
+                RoutedEngine::Impacted(e) => e.clear_book_for_id(instrument_id),
+            }
         }
     }
 
@@ -458,7 +467,8 @@ impl MatchingEngine for EngineRouter {
         instrument: Instrument,
         next_id: u64,
     ) -> u64 {
-        if let Some(engine) = self.route_for(&instrument) {
+        let instrument_id = instrument.legacy_routing_id();
+        if let Some(engine) = self.route_for(&instrument_id) {
             return dispatch_seed_liquidity(
                 engine,
                 mid_price,
@@ -470,6 +480,63 @@ impl MatchingEngine for EngineRouter {
             );
         }
         // 严格模式 + 未注册 → no-op(返回原 next_id)
+        next_id
+    }
+
+    fn seed_liquidity_for_id(
+        &mut self,
+        instrument_id: &str,
+        mid_price: f64,
+        half_spread: f64,
+        depth_levels: usize,
+        size_per_level: f64,
+        instrument: Instrument,
+        next_id: u64,
+    ) -> u64 {
+        if let Some(engine) = self.route_for(instrument_id) {
+            return match engine {
+                RoutedEngine::L1(e) => MatchingEngine::seed_liquidity_for_id(
+                    e,
+                    instrument_id,
+                    mid_price,
+                    half_spread,
+                    depth_levels,
+                    size_per_level,
+                    instrument,
+                    next_id,
+                ),
+                RoutedEngine::L2(e) => MatchingEngine::seed_liquidity_for_id(
+                    e,
+                    instrument_id,
+                    mid_price,
+                    half_spread,
+                    depth_levels,
+                    size_per_level,
+                    instrument,
+                    next_id,
+                ),
+                RoutedEngine::L3(e) => MatchingEngine::seed_liquidity_for_id(
+                    e,
+                    instrument_id,
+                    mid_price,
+                    half_spread,
+                    depth_levels,
+                    size_per_level,
+                    instrument,
+                    next_id,
+                ),
+                RoutedEngine::Impacted(e) => MatchingEngine::seed_liquidity_for_id(
+                    e,
+                    instrument_id,
+                    mid_price,
+                    half_spread,
+                    depth_levels,
+                    size_per_level,
+                    instrument,
+                    next_id,
+                ),
+            };
+        }
         next_id
     }
 }
