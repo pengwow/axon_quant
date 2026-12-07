@@ -547,6 +547,15 @@ fn build_order(instrument: &Instrument, side: Side, qty: f64, ref_price: Option<
             quantity,
             tif,
         ),
+        Instrument::Equity(e) => Order::equity(
+            0,
+            e.symbol.clone(),
+            e.currency.clone(),
+            side,
+            order_type,
+            quantity,
+            tif,
+        ),
     }
 }
 

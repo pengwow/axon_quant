@@ -239,6 +239,15 @@ impl ExecutionSink for BacktestSink {
                     return Ok(Vec::new());
                 }
                 let quantity = target_ratio * core.equity() / price;
+                // A 股目标仓位向下取整到 100 股整手（不足一手则空仓）；
+                // 显式 Submit 订单的非整手数量由引擎 handle_submit 拒绝。
+                let quantity = match &instrument {
+                    axon_core::Instrument::Equity(e) => {
+                        let lot = e.lot_size.max(1.0);
+                        (quantity / lot).floor() * lot
+                    }
+                    _ => quantity,
+                };
                 core.set_effective_target_for_id(&instrument_id, &instrument, quantity);
                 Ok(Vec::new())
             }
@@ -267,6 +276,15 @@ impl ExecutionSink for BacktestSink {
                         s.quote.clone(),
                         s.settle,
                         s.contract_size,
+                        spec.side,
+                        order_type,
+                        spec.quantity,
+                        tif,
+                    ),
+                    axon_core::Instrument::Equity(e) => Order::equity(
+                        order_id,
+                        e.symbol.clone(),
+                        e.currency.clone(),
                         spec.side,
                         order_type,
                         spec.quantity,

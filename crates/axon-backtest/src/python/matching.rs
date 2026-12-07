@@ -12,7 +12,7 @@
 use std::sync::{Arc, Mutex};
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyList, PyTuple};
 
 use axon_core::dict_field;
 use axon_core::market::Side;
@@ -20,7 +20,7 @@ use axon_core::order::{Order, OrderId, OrderType, TimeInForce};
 use axon_core::types::{Instrument, Price, Quantity, SwapSettle};
 
 use crate::matching::engine::MatchingEngine;
-use crate::matching::types::{MatchFill, SubmitResult};
+use crate::matching::types::{MatchFill, OrderBookLevel, SubmitResult};
 
 /// Python 端撮合引擎的 Rust 桥接
 ///
@@ -57,6 +57,7 @@ impl PyMatchingEngine {
 pub fn order_to_dict<'py>(py: Python<'py>, order: &Order) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("id", order.id)?;
+    d.set_item("instrument_id", &order.instrument_id)?;
     d.set_item("instrument", instrument_to_dict(py, &order.instrument)?)?;
     d.set_item("side", side_str(order.side))?;
     d.set_item("quantity", order.quantity.as_f64())?;
@@ -95,6 +96,13 @@ pub fn instrument_to_dict<'py>(py: Python<'py>, inst: &Instrument) -> PyResult<B
             d.set_item("quote", s.quote.as_str())?;
             d.set_item("settle", settle_to_str(s.settle))?;
             d.set_item("contract_size", s.contract_size)?;
+        }
+        Instrument::Equity(e) => {
+            d.set_item("kind", "equity")?;
+            d.set_item("symbol", e.symbol.as_str())?;
+            d.set_item("currency", e.currency.as_str())?;
+            d.set_item("lot_size", e.lot_size)?;
+            d.set_item("t_plus_one", e.t_plus_one)?;
         }
     }
     Ok(d)
@@ -187,6 +195,75 @@ fn match_fill_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<MatchFill> {
     })
 }
 
+/// 剩余量必须是非负有限数；NaN/负数不能参与预留计算。
+fn normalize_remaining(remaining: f64) -> Option<f64> {
+    (remaining.is_finite() && remaining >= 0.0).then_some(remaining)
+}
+
+/// 解析 Python 撮合器盘口，兼容既有两种返回：
+/// - `{"bids": [{"price", "quantity", "order_count"}], "asks": [...]}`（L1/L2 绑定）
+/// - `([(price, quantity, order_count)], [(...)])`（自定义撮合器）
+fn parse_py_depth(
+    depth: &Bound<'_, PyAny>,
+) -> PyResult<(Vec<OrderBookLevel>, Vec<OrderBookLevel>)> {
+    if let Ok(dict) = depth.cast::<PyDict>() {
+        let empty = PyList::empty(depth.py()).into_any();
+        let bids = dict.get_item("bids")?.unwrap_or_else(|| empty.clone());
+        let asks = dict.get_item("asks")?.unwrap_or(empty);
+        return Ok((parse_depth_rows(&bids)?, parse_depth_rows(&asks)?));
+    }
+    if let Ok(tuple) = depth.cast::<PyTuple>() {
+        return Ok((
+            parse_depth_rows(&tuple.get_item(0)?)?,
+            parse_depth_rows(&tuple.get_item(1)?)?,
+        ));
+    }
+    Err(pyo3::exceptions::PyTypeError::new_err(
+        "depth must return dict with bids/asks or a (bids, asks) tuple",
+    ))
+}
+
+fn parse_depth_rows(rows: &Bound<'_, PyAny>) -> PyResult<Vec<OrderBookLevel>> {
+    if rows.is_none() {
+        return Ok(Vec::new());
+    }
+    let iterable = rows.try_iter()?;
+    let mut levels = Vec::new();
+    for row in iterable {
+        let row = row?;
+        let (price, quantity, order_count) = if let Ok(dict) = row.cast::<PyDict>() {
+            let price: f64 = dict_field!(dict, "price", f64);
+            let quantity: f64 = dict_field!(dict, "quantity", f64);
+            let count = dict
+                .get_item("order_count")?
+                .and_then(|value| value.extract::<usize>().ok())
+                .unwrap_or(1);
+            (price, quantity, count)
+        } else {
+            let tuple = row.cast::<PyTuple>()?;
+            let price: f64 = tuple.get_item(0)?.extract()?;
+            let quantity: f64 = tuple.get_item(1)?.extract()?;
+            let count = tuple
+                .get_item(2)
+                .ok()
+                .and_then(|value| value.extract::<usize>().ok())
+                .unwrap_or(1);
+            (price, quantity, count)
+        };
+        if !price.is_finite() || price <= 0.0 || !quantity.is_finite() || quantity < 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "depth row has invalid price/quantity",
+            ));
+        }
+        levels.push(OrderBookLevel::new(
+            Price::from_f64(price),
+            Quantity::from_f64(quantity),
+            order_count,
+        ));
+    }
+    Ok(levels)
+}
+
 fn parse_side(s: &str) -> PyResult<Side> {
     match s.to_lowercase().as_str() {
         "buy" => Ok(Side::Buy),
@@ -211,8 +288,18 @@ impl MatchingEngine for PyMatchingEngine {
         }
     }
 
-    fn cancel(&mut self, _order_id: OrderId) -> bool {
-        false
+    fn cancel(&mut self, order_id: OrderId) -> bool {
+        Python::attach(|py| {
+            let engine = match self.inner.lock() {
+                Ok(guard) => guard,
+                Err(_) => return false,
+            };
+            engine
+                .bind(py)
+                .call_method1("cancel", (order_id,))
+                .and_then(|result| result.extract::<bool>())
+                .unwrap_or(false)
+        })
     }
 
     fn best_bid(&self) -> Option<Price> {
@@ -235,6 +322,48 @@ impl MatchingEngine for PyMatchingEngine {
         Vec<crate::matching::types::OrderBookLevel>,
     ) {
         (Vec::new(), Vec::new())
+    }
+
+    fn active_order_remaining(&self, order_id: u64) -> Option<f64> {
+        Python::attach(|py| {
+            let engine = match self.inner.lock() {
+                Ok(guard) => guard,
+                Err(_) => return None,
+            };
+            let py_engine = engine.bind(py);
+            // 优先用 order_remaining(order_id)；没有该方法时回退到
+            // order_status(order_id) 的 remaining_quantity 字段。
+            if let Ok(method) = py_engine.getattr("order_remaining")
+                && let Ok(value) = method.call1((order_id,))
+                && let Ok(remaining) = value.extract::<f64>()
+            {
+                return normalize_remaining(remaining);
+            }
+            let status = py_engine.call_method1("order_status", (order_id,)).ok()?;
+            let remaining = status.get_item("remaining_quantity").ok()?;
+            normalize_remaining(remaining.extract::<f64>().ok()?)
+        })
+    }
+
+    fn depth_for_id(
+        &self,
+        instrument_id: &str,
+        levels: usize,
+    ) -> (
+        Vec<crate::matching::types::OrderBookLevel>,
+        Vec<crate::matching::types::OrderBookLevel>,
+    ) {
+        let result = Python::attach(|py| {
+            let engine = self.inner.lock().ok()?;
+            let py_engine = engine.bind(py);
+            // 自定义实现可能只有全局 depth；depth_for_id 不存在/抛错时回退。
+            let depth = py_engine
+                .call_method1("depth_for_id", (instrument_id, levels))
+                .or_else(|_| py_engine.call_method1("depth", (levels,)))
+                .ok()?;
+            parse_py_depth(&depth).ok()
+        });
+        result.unwrap_or_default()
     }
 
     fn active_order_count(&self) -> usize {
@@ -328,6 +457,13 @@ fn instrument_to_query_string(inst: &Instrument) -> String {
             settle_to_str(s.settle),
             s.contract_size
         ),
+        Instrument::Equity(e) => format!(
+            "equity|{}|{}|{}|{}",
+            e.symbol.as_str(),
+            e.currency.as_str(),
+            e.lot_size,
+            e.t_plus_one
+        ),
     }
 }
 
@@ -351,6 +487,42 @@ impl PyMatchingEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_depth_accepts_dict_and_tuple_contracts() {
+        Python::attach(|py| {
+            let dict = PyDict::new(py);
+            let asks = PyList::new(py, [PyDict::new(py)]).unwrap();
+            asks.get_item(0).unwrap().set_item("price", 10.5).unwrap();
+            asks.get_item(0)
+                .unwrap()
+                .set_item("quantity", 200.0)
+                .unwrap();
+            asks.get_item(0)
+                .unwrap()
+                .set_item("order_count", 2usize)
+                .unwrap();
+            dict.set_item("bids", PyList::empty(py)).unwrap();
+            dict.set_item("asks", asks).unwrap();
+            let (bids, parsed_asks) = parse_py_depth(dict.as_any()).unwrap();
+            assert!(bids.is_empty());
+            assert_eq!(parsed_asks.len(), 1);
+            assert_eq!(parsed_asks[0].price.as_f64(), 10.5);
+            assert_eq!(parsed_asks[0].order_count, 2);
+
+            let tuple = PyTuple::new(
+                py,
+                [
+                    PyList::empty(py).into_any(),
+                    PyList::new(py, [(11.0, 300.0, 3usize)]).unwrap().into_any(),
+                ],
+            )
+            .unwrap();
+            let (_, parsed_asks) = parse_py_depth(tuple.as_any()).unwrap();
+            assert_eq!(parsed_asks[0].quantity.as_f64(), 300.0);
+            assert_eq!(parsed_asks[0].order_count, 3);
+        });
+    }
 
     #[test]
     fn order_to_dict_contains_required_fields() {

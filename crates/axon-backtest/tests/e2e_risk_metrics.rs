@@ -62,6 +62,15 @@ fn make_market(id: u64, inst: &Instrument, side: Side, qty: f64) -> Order {
             Quantity::from_f64(qty),
             TimeInForce::IOC,
         ),
+        Instrument::Equity(e) => Order::equity(
+            id,
+            e.symbol.clone(),
+            e.currency.clone(),
+            side,
+            OrderType::Market,
+            Quantity::from_f64(qty),
+            TimeInForce::IOC,
+        ),
     }
 }
 

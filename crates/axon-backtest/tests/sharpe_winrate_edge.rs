@@ -64,7 +64,11 @@ fn base_config(initial_cash: f64, taker_rate: f64) -> BacktestEngineConfig {
         matching_engine: Box::new(L1MatchingEngine::new()),
         impact_model: None,
         initial_cash,
-        fee_config: FeeConfig { taker_rate },
+        fee_config: FeeConfig {
+            taker_rate,
+            sell_extra_rate: None,
+            buy_extra_rate: None,
+        },
         force_liquidate: false,
         margin_specs: std::collections::HashMap::new(),
     }

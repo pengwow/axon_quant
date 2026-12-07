@@ -9,7 +9,9 @@ use super::tif::TimeInForce;
 use super::types::OrderType;
 use crate::market::Side;
 use crate::time::Timestamp;
-use crate::types::{Instrument, Quantity, SpotInstrument, SwapInstrument, SwapSettle, Symbol};
+use crate::types::{
+    EquityInstrument, Instrument, Quantity, SpotInstrument, SwapInstrument, SwapSettle, Symbol,
+};
 
 /// 订单主体
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +107,42 @@ impl Order {
             quote: quote.into(),
             settle,
             contract_size,
+        });
+        Self {
+            id,
+            instrument_id: instrument.legacy_routing_id(),
+            instrument,
+            side,
+            order_type,
+            quantity,
+            filled_quantity: Quantity::default(),
+            time_in_force,
+            status: OrderStatus::Created,
+            created_at: Timestamp::now(),
+            updated_at: None,
+            reject_reason: None,
+            client_order_id: None,
+        }
+    }
+
+    /// 构造股票订单（A 股等按股数交易；无 base/quote 双币种）
+    ///
+    /// 初始状态语义同 [`Order::spot`]。`lot_size` / `t_plus_one` 由品种规格
+    /// 携带，整手与可卖数量校验在 Kernel/账务边界执行。
+    pub fn equity(
+        id: OrderId,
+        symbol: impl Into<Symbol>,
+        currency: impl Into<Symbol>,
+        side: Side,
+        order_type: OrderType,
+        quantity: Quantity,
+        time_in_force: TimeInForce,
+    ) -> Self {
+        let instrument = Instrument::Equity(EquityInstrument {
+            symbol: symbol.into(),
+            currency: currency.into(),
+            lot_size: 100.0,
+            t_plus_one: true,
         });
         Self {
             id,

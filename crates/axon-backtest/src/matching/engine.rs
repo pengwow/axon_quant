@@ -67,6 +67,31 @@ pub trait MatchingEngine: Send + Sync {
     /// 返回 `(bids, asks)`，买单按价格降序，卖单按价格升序。
     fn depth(&self, levels: usize) -> (Vec<OrderBookLevel>, Vec<OrderBookLevel>);
 
+    /// 按统一 instrument_id 查询单个合约的盘口深度。
+    ///
+    /// 全局 [`Self::depth`] 在多品种 L1 中会聚合所有 book，不能用来估算
+    /// 某只股票的买入成本。不支持按 ID 查询的实现返回空盘口，调用方回退
+    /// 到 bar 判定价；这不影响只使用全局深度的既有市场。
+    fn depth_for_id(
+        &self,
+        instrument_id: &str,
+        levels: usize,
+    ) -> (Vec<OrderBookLevel>, Vec<OrderBookLevel>) {
+        let _ = (instrument_id, levels);
+        (Vec::new(), Vec::new())
+    }
+
+    /// 查询活跃委托的剩余数量。
+    ///
+    /// - `Some(qty)`：撮合器明确给出剩余量；0 表示已成交/已撤销/不在簿中。
+    /// - `None`：实现无法查询（例如 Python 自定义撮合桥未提供状态方法）。
+    ///
+    /// A 股现金/持仓预留对 `None` 按订单原始数量保守保留，绝不能当成 0。
+    fn active_order_remaining(&self, order_id: u64) -> Option<f64> {
+        let _ = order_id;
+        None
+    }
+
     /// 当前活跃订单数
     fn active_order_count(&self) -> usize;
 
@@ -984,6 +1009,58 @@ impl MatchingEngine for L1MatchingEngine {
             ask_levels.extend(asks);
         }
         (bid_levels, ask_levels)
+    }
+
+    fn depth_for_id(
+        &self,
+        instrument_id: &str,
+        levels: usize,
+    ) -> (Vec<OrderBookLevel>, Vec<OrderBookLevel>) {
+        let Some(book) = self.books.get(instrument_id) else {
+            return (Vec::new(), Vec::new());
+        };
+        let bids = book
+            .bids
+            .iter()
+            .rev()
+            .take(levels)
+            .map(|(price, orders)| OrderBookLevel {
+                price: *price,
+                quantity: sum_remaining(orders),
+                order_count: orders.iter().filter(|o| !o.status.is_terminal()).count(),
+            })
+            .collect();
+        let asks = book
+            .asks
+            .iter()
+            .take(levels)
+            .map(|(price, orders)| OrderBookLevel {
+                price: *price,
+                quantity: sum_remaining(orders),
+                order_count: orders.iter().filter(|o| !o.status.is_terminal()).count(),
+            })
+            .collect();
+        (bids, asks)
+    }
+
+    fn active_order_remaining(&self, order_id: u64) -> Option<f64> {
+        for book in self.books.values() {
+            let Some((side, price)) = book.order_index.get(&order_id) else {
+                continue;
+            };
+            let orders = match side {
+                Side::Buy => book.bids.get(price),
+                Side::Sell => book.asks.get(price),
+            };
+            if let Some(orders) = orders
+                && let Some(order) = orders.iter().find(|order| order.id == order_id)
+                && !order.status.is_terminal()
+            {
+                return Some(order.remaining_quantity().as_f64());
+            }
+            return Some(0.0);
+        }
+        Some(0.0)
     }
 
     /// T3.2 改:跨 book 聚合 active_order_count

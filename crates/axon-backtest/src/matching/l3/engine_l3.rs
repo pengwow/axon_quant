@@ -809,6 +809,15 @@ pub(crate) fn build_leg_order(
             quantity,
             tif,
         ),
+        Instrument::Equity(e) => Order::equity(
+            id,
+            e.symbol.clone(),
+            e.currency.clone(),
+            side,
+            order_type,
+            quantity,
+            tif,
+        ),
     }
 }
 

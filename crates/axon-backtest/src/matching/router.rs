@@ -252,6 +252,28 @@ fn dispatch_depth(
     }
 }
 
+fn dispatch_depth_for_id(
+    engine: &RoutedEngine,
+    instrument_id: &str,
+    levels: usize,
+) -> (Vec<OrderBookLevel>, Vec<OrderBookLevel>) {
+    match engine {
+        RoutedEngine::L1(e) => MatchingEngine::depth_for_id(e, instrument_id, levels),
+        RoutedEngine::L2(e) => MatchingEngine::depth_for_id(e, instrument_id, levels),
+        RoutedEngine::L3(e) => MatchingEngine::depth_for_id(e, instrument_id, levels),
+        RoutedEngine::Impacted(e) => MatchingEngine::depth_for_id(e, instrument_id, levels),
+    }
+}
+
+fn dispatch_active_order_remaining(engine: &RoutedEngine, order_id: u64) -> Option<f64> {
+    match engine {
+        RoutedEngine::L1(e) => MatchingEngine::active_order_remaining(e, order_id),
+        RoutedEngine::L2(e) => MatchingEngine::active_order_remaining(e, order_id),
+        RoutedEngine::L3(e) => MatchingEngine::active_order_remaining(e, order_id),
+        RoutedEngine::Impacted(e) => MatchingEngine::active_order_remaining(e, order_id),
+    }
+}
+
 /// `active_order_count` dispatch
 fn dispatch_active_count(engine: &RoutedEngine) -> usize {
     match engine {
@@ -420,6 +442,40 @@ impl MatchingEngine for EngineRouter {
         all_asks.sort_by_key(|x| x.price);
         all_asks.truncate(levels);
         (all_bids, all_asks)
+    }
+
+    fn depth_for_id(
+        &self,
+        instrument_id: &str,
+        levels: usize,
+    ) -> (Vec<OrderBookLevel>, Vec<OrderBookLevel>) {
+        if let Some(engine) = self.routes.get(instrument_id) {
+            return dispatch_depth_for_id(engine, instrument_id, levels);
+        }
+        if self.strategy == RoutingStrategy::PerInstrumentWithFallback
+            && let Some(primary) = &self.primary
+        {
+            return dispatch_depth_for_id(primary, instrument_id, levels);
+        }
+        (Vec::new(), Vec::new())
+    }
+
+    fn active_order_remaining(&self, order_id: u64) -> Option<f64> {
+        let mut saw_unknown = false;
+        for engine in self.routes.values() {
+            match dispatch_active_order_remaining(engine, order_id) {
+                Some(remaining) if remaining > 0.0 => return Some(remaining),
+                Some(_) => {}
+                None => saw_unknown = true,
+            }
+        }
+        if let Some(primary) = &self.primary {
+            match dispatch_active_order_remaining(primary, order_id) {
+                Some(remaining) => return Some(remaining),
+                None => saw_unknown = true,
+            }
+        }
+        if saw_unknown { None } else { Some(0.0) }
     }
 
     fn active_order_count(&self) -> usize {

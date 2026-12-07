@@ -34,7 +34,8 @@ use axon_core::market::Side as CoreSide;
 use axon_core::order::{Order, OrderType, TimeInForce};
 use axon_core::parse_py_enum;
 use axon_core::types::{
-    Instrument, Price, Quantity, SpotInstrument, SwapInstrument, SwapSettle, Symbol,
+    EquityInstrument, Instrument, Price, Quantity, SpotInstrument, SwapInstrument, SwapSettle,
+    Symbol,
 };
 
 use crate::matching::types::{MatchFill, SubmitResult};
@@ -86,8 +87,34 @@ pub fn parse_instrument<'py>(dict: &Bound<'py, PyDict>) -> PyResult<Instrument> 
                 contract_size,
             }))
         }
+        "equity" => {
+            let symbol: String = dict_field!(dict, "symbol", String);
+            let currency: String = dict_field!(dict, "currency", String);
+            // 缺省值与 A 股主板规格一致；显式传入可用于其他现货市场。
+            let lot_size = dict
+                .get_item("lot_size")?
+                .map(|value| value.extract::<f64>())
+                .transpose()?
+                .unwrap_or(100.0);
+            let t_plus_one = dict
+                .get_item("t_plus_one")?
+                .map(|value| value.extract::<bool>())
+                .transpose()?
+                .unwrap_or(true);
+            if !lot_size.is_finite() || lot_size <= 0.0 {
+                return Err(PyValueError::new_err(
+                    "equity lot_size must be a finite positive number",
+                ));
+            }
+            Ok(Instrument::Equity(EquityInstrument {
+                symbol: Symbol::from(symbol),
+                currency: Symbol::from(currency),
+                lot_size,
+                t_plus_one,
+            }))
+        }
         other => Err(PyValueError::new_err(format!(
-            "invalid instrument kind: {other} (expected 'spot' / 'swap')"
+            "invalid instrument kind: {other} (expected 'spot' / 'swap' / 'equity')"
         ))),
     }
 }
@@ -144,7 +171,7 @@ pub fn dict_to_order<'py>(dict: &Bound<'py, PyDict>) -> PyResult<Order> {
 
     // 按 instrument 变体选构造器:spot → Order::spot;swap → Order::swap。
     // 同一个 instrument 一次解析,后续 handle_submit 路由会用同一份。
-    let order = match instrument {
+    let mut order = match instrument {
         Instrument::Spot(s) => Order::spot(
             id,
             s.base,
@@ -165,7 +192,26 @@ pub fn dict_to_order<'py>(dict: &Bound<'py, PyDict>) -> PyResult<Order> {
             Quantity::from_f64(quantity),
             tif,
         ),
+        Instrument::Equity(e) => Order::equity(
+            id,
+            e.symbol,
+            e.currency,
+            side,
+            order_type,
+            Quantity::from_f64(quantity),
+            tif,
+        ),
     };
+    // 完整 instrument_id 是跨 venue 的账务/路由主键；旧调用方不传时保留
+    // Order 构造器生成的 legacy ID，避免改变加密市场行为。
+    if let Some(instrument_id) = dict
+        .get_item("instrument_id")?
+        .map(|value| value.extract::<String>())
+        .transpose()?
+        && !instrument_id.is_empty()
+    {
+        order.instrument_id = instrument_id;
+    }
     Ok(order)
 }
 
@@ -329,6 +375,40 @@ mod tests {
                 assert_eq!(s.contract_size, 0.01);
                 assert_eq!(s.settle, SwapSettle::UsdMargin);
                 assert_eq!(s.base.as_str(), "ETH");
+            }
+        });
+    }
+
+    /// `dict_to_order` 保留完整 instrument_id，并解析 equity 规格。
+    #[test]
+    fn dict_to_order_equity_preserves_full_instrument_id() {
+        Python::attach(|py| {
+            let inst = PyDict::new(py);
+            inst.set_item("kind", "equity").unwrap();
+            inst.set_item("symbol", "600000").unwrap();
+            inst.set_item("currency", "CNY").unwrap();
+            inst.set_item("lot_size", 100.0_f64).unwrap();
+            inst.set_item("t_plus_one", true).unwrap();
+
+            let d = PyDict::new(py);
+            d.set_item("id", 8u64).unwrap();
+            d.set_item("instrument_id", "600000.XSHG").unwrap();
+            d.set_item("instrument", inst).unwrap();
+            d.set_item("side", "buy").unwrap();
+            d.set_item("type", "market").unwrap();
+            d.set_item("quantity", 100.0_f64).unwrap();
+            d.set_item("tif", "IOC").unwrap();
+
+            let order = dict_to_order(&d).unwrap();
+            assert_eq!(order.instrument_id, "600000.XSHG");
+            match &order.instrument {
+                Instrument::Equity(e) => {
+                    assert_eq!(e.symbol.as_str(), "600000");
+                    assert_eq!(e.currency.as_str(), "CNY");
+                    assert_eq!(e.lot_size, 100.0);
+                    assert!(e.t_plus_one);
+                }
+                other => panic!("expected equity, got {other:?}"),
             }
         });
     }

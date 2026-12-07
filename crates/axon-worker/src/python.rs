@@ -454,6 +454,19 @@ fn instrument_to_tuple<'py>(py: Python<'py>, inst: &Instrument) -> PyResult<Boun
                 ],
             )
         }
+        // 股票：`("equity", symbol, currency, lot_size, t_plus_one)`
+        Instrument::Equity(e) => PyTuple::new(
+            py,
+            [
+                "equity".into_pyobject(py)?.into_any(),
+                e.symbol.as_str().into_pyobject(py)?.into_any(),
+                e.currency.as_str().into_pyobject(py)?.into_any(),
+                e.lot_size.into_pyobject(py)?.into_any(),
+                pyo3::types::PyBool::new(py, e.t_plus_one)
+                    .to_owned()
+                    .into_any(),
+            ],
+        ),
     }
 }
 
@@ -852,6 +865,10 @@ pub struct PyKernel {
     interval: String,
     /// 手续费率(已解析默认值并校验,`None` 在构造时即折算为默认值)
     fee_rate: f64,
+    /// 卖出附加费率（A 股印花税）；None = 无附加
+    sell_extra_fee_rate: Option<f64>,
+    /// 买入附加费率（A 股过户费买入侧）；None = 无附加
+    buy_extra_fee_rate: Option<f64>,
     margin_specs: Mutex<HashMap<String, MarginSpec>>,
     /// 已注册策略及其交易 symbol（symbol 用于构造 Host 的品种过滤）
     strategies: Mutex<Vec<(String, Arc<dyn Strategy>)>>,
@@ -866,7 +883,9 @@ pub struct PyKernel {
 #[pymethods]
 impl PyKernel {
     #[new]
-    #[pyo3(signature = (initial_cash=100000.0, futures=false, force_liquidate=false, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None))]
+    // Python 构造参数是稳定 API，新增市场费用开关只能追加；允许参数数量多于 7。
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (initial_cash=100000.0, futures=false, force_liquidate=false, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, equity=false, sell_extra_fee_rate=None, buy_extra_fee_rate=None))]
     fn new(
         initial_cash: f64,
         futures: bool,
@@ -875,6 +894,9 @@ impl PyKernel {
         contract_size: f64,
         interval: String,
         fee_rate: Option<f64>,
+        equity: bool,
+        sell_extra_fee_rate: Option<f64>,
+        buy_extra_fee_rate: Option<f64>,
     ) -> PyResult<Self> {
         let runtime = tokio::runtime::Runtime::new().map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("创建 tokio runtime 失败: {e}"))
@@ -894,9 +916,16 @@ impl PyKernel {
             initial_cash,
             force_liquidate,
             // 与 `PyBacktestRunner::new` 同规则：futures 才谈结算方式与乘数
-            instrument_mode: build_instrument_mode(futures, settle.as_deref(), contract_size)?,
+            instrument_mode: build_instrument_mode(
+                futures,
+                settle.as_deref(),
+                contract_size,
+                equity,
+            )?,
             interval,
             fee_rate,
+            sell_extra_fee_rate,
+            buy_extra_fee_rate,
             margin_specs: Mutex::new(HashMap::new()),
             strategies: Mutex::new(Vec::new()),
             rl_strategies: Mutex::new(Vec::new()),
@@ -1080,6 +1109,8 @@ impl PyKernel {
         let config = KernelConfig {
             initial_cash: self.initial_cash,
             fee_rate: self.fee_rate,
+            sell_extra_fee_rate: self.sell_extra_fee_rate,
+            buy_extra_fee_rate: self.buy_extra_fee_rate,
             force_liquidate: self.force_liquidate,
             margin_specs,
             instrument_mode: self.instrument_mode,
@@ -1310,6 +1341,8 @@ pub struct PyLiveRecovery {
     accounting: AccountingMode,
     interval: String,
     fee_rate: f64,
+    sell_extra_fee_rate: Option<f64>,
+    buy_extra_fee_rate: Option<f64>,
     strategies: Mutex<Vec<(String, Arc<dyn Strategy>)>>,
     /// 驱动策略 `decide()` 的 runtime；`Kernel` 主回路本身是同步的
     runtime: tokio::runtime::Runtime,
@@ -1320,7 +1353,7 @@ impl PyLiveRecovery {
     /// `shadow_cash` 缺省取 `initial_cash`（首跑 LiveSink 以 initial_cash 入金）
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (initial_cash=100000.0, shadow_cash=None, accounting="cash".to_string(), futures=false, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None))]
+    #[pyo3(signature = (initial_cash=100000.0, shadow_cash=None, accounting="cash".to_string(), futures=false, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, equity=false, sell_extra_fee_rate=None, buy_extra_fee_rate=None))]
     fn new(
         initial_cash: f64,
         shadow_cash: Option<f64>,
@@ -1330,6 +1363,9 @@ impl PyLiveRecovery {
         contract_size: f64,
         interval: String,
         fee_rate: Option<f64>,
+        equity: bool,
+        sell_extra_fee_rate: Option<f64>,
+        buy_extra_fee_rate: Option<f64>,
     ) -> PyResult<Self> {
         if !initial_cash.is_finite() || initial_cash <= 0.0 {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -1374,10 +1410,17 @@ impl PyLiveRecovery {
             shadow_cash: Decimal::from_f64(shadow_cash).ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err("shadow_cash 转 Decimal 失败")
             })?,
-            instrument_mode: build_instrument_mode(futures, settle.as_deref(), contract_size)?,
+            instrument_mode: build_instrument_mode(
+                futures,
+                settle.as_deref(),
+                contract_size,
+                equity,
+            )?,
             accounting: accounting_mode,
             interval,
             fee_rate,
+            sell_extra_fee_rate,
+            buy_extra_fee_rate,
             strategies: Mutex::new(Vec::new()),
             runtime,
         })
@@ -1441,6 +1484,8 @@ impl PyLiveRecovery {
         let config = KernelConfig {
             initial_cash: self.initial_cash,
             fee_rate: self.fee_rate,
+            sell_extra_fee_rate: self.sell_extra_fee_rate,
+            buy_extra_fee_rate: self.buy_extra_fee_rate,
             instrument_mode: self.instrument_mode,
             instruments_by_id: registry.clone(),
             interval: self.interval.clone(),
@@ -1899,7 +1944,7 @@ impl PyLiveDriver {
     /// 接管其全部异步调用，绑定层不再直接触碰 adapter
     #[allow(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (config, instrument_ids, initial_cash=100000.0, shadow_cash=None, accounting="wallet".to_string(), futures=true, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, existing_positions=None, min_notional=0.0, raw_symbols=None))]
+    #[pyo3(signature = (config, instrument_ids, initial_cash=100000.0, shadow_cash=None, accounting="wallet".to_string(), futures=true, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, existing_positions=None, min_notional=0.0, raw_symbols=None, equity=false))]
     fn new(
         config: PyExchangeConfig,
         instrument_ids: Vec<String>,
@@ -1914,6 +1959,7 @@ impl PyLiveDriver {
         existing_positions: Option<String>,
         min_notional: f64,
         raw_symbols: Option<Vec<String>>,
+        equity: bool,
     ) -> PyResult<Self> {
         if !initial_cash.is_finite() || initial_cash <= 0.0 {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -1960,7 +2006,8 @@ impl PyLiveDriver {
                 "min_notional 必须是有限非负数，收到: {min_notional}"
             )));
         }
-        let instrument_mode = build_instrument_mode(futures, settle.as_deref(), contract_size)?;
+        let instrument_mode =
+            build_instrument_mode(futures, settle.as_deref(), contract_size, equity)?;
         let mut registry = build_python_registry(&instrument_ids, instrument_mode)?;
         if let Some(raws) = &raw_symbols {
             if raws.len() != instrument_ids.len() {
@@ -2329,7 +2376,7 @@ impl PyPaperDriver {
     /// （`SeedLiquidity` half_spread=0.0005）保证市价单有对手价可成交
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (instrument_ids, initial_cash=100000.0, futures=true, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, book_recording_path=None, book_replay_path=None, book_replay_rows_per_tick=1, gateway_config=None, rest_bar_source=false, raw_symbols=None))]
+    #[pyo3(signature = (instrument_ids, initial_cash=100000.0, futures=true, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, book_recording_path=None, book_replay_path=None, book_replay_rows_per_tick=1, gateway_config=None, rest_bar_source=false, raw_symbols=None, equity=false))]
     fn new(
         instrument_ids: Vec<String>,
         initial_cash: f64,
@@ -2344,6 +2391,7 @@ impl PyPaperDriver {
         gateway_config: Option<PyExchangeConfig>,
         rest_bar_source: bool,
         raw_symbols: Option<Vec<String>>,
+        equity: bool,
     ) -> PyResult<Self> {
         if !initial_cash.is_finite() || initial_cash <= 0.0 {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -2360,7 +2408,8 @@ impl PyPaperDriver {
                 )));
             }
         };
-        let instrument_mode = build_instrument_mode(futures, settle.as_deref(), contract_size)?;
+        let instrument_mode =
+            build_instrument_mode(futures, settle.as_deref(), contract_size, equity)?;
         let mut registry = build_python_registry(&instrument_ids, instrument_mode)?;
         if let Some(raws) = &raw_symbols {
             if raws.len() != instrument_ids.len() {
@@ -2896,12 +2945,21 @@ fn risk_config_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<RiskConfig> {
     Ok(cfg)
 }
 
-/// futures / settle / contract_size → 品种撮合口径
+/// futures / settle / contract_size / equity → 品种撮合口径
 fn build_instrument_mode(
     futures: bool,
     settle: Option<&str>,
     contract_size: f64,
+    equity: bool,
 ) -> PyResult<InstrumentMode> {
+    if equity {
+        if futures {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "equity 与 futures 不能同时为 true：股票与永续合约是不同品种口径",
+            ));
+        }
+        return Ok(InstrumentMode::Equity);
+    }
     if !futures {
         return Ok(InstrumentMode::Spot);
     }

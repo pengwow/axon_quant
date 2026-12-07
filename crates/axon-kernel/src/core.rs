@@ -18,10 +18,10 @@ use axon_backtest::L1MatchingEngine;
 use axon_backtest::engine::{BacktestEngine, BacktestEngineConfig, FeeConfig, RunResult};
 use axon_backtest::margin::MarginSpec;
 use axon_core::portfolio::{FillRecord, TradeRecord};
-use axon_core::types::{Instrument, SwapInstrument, SwapSettle, Symbol};
+use axon_core::types::{EquityInstrument, Instrument, SwapInstrument, SwapSettle, Symbol};
 use axon_core::{Event, EventQueue, SimulatedClock, Timestamp};
 
-/// 品种撮合口径(现货 / 永续)
+/// 品种撮合口径(现货 / 永续 / 股票)
 ///
 /// 与 `axon-worker::backtest::InstrumentKind` 同义,但在内核侧重新定义,
 /// 避免把 `axon-worker`(依赖 `axon-strategy` / `axon-llm`)拉进内核依赖图。
@@ -37,6 +37,8 @@ pub enum InstrumentMode {
         /// 合约乘数
         contract_size: f64,
     },
+    /// A 股股票(人民币计价、100 股整手、T+1)
+    Equity,
 }
 
 impl InstrumentMode {
@@ -59,6 +61,14 @@ impl InstrumentMode {
                 quote: s.quote,
                 settle,
                 contract_size,
+            }),
+            // 股票 ID 由 identity::resolve_instrument_id 显式构造（含完整
+            // venue/代码校验）；此兼容入口仅用于无 registry 的旧路径。
+            (InstrumentMode::Equity, _) => Instrument::Equity(EquityInstrument {
+                symbol: Symbol::from(symbol.replace(['/', '-', '_'], "")),
+                currency: Symbol::from("CNY"),
+                lot_size: 100.0,
+                t_plus_one: true,
             }),
             (_, other) => other,
         }
@@ -102,6 +112,10 @@ pub struct KernelConfig {
     /// 默认取引擎默认值,保证不传时与旧回测逐位一致;RL 训练侧用
     /// `transaction_cost` 口径时需要显式传入以对齐。
     pub fee_rate: f64,
+    /// 卖出方向附加费率（A 股印花税）；None = 无附加，保持加密默认。
+    pub sell_extra_fee_rate: Option<f64>,
+    /// 买入方向附加费率（A 股过户费买入侧）；None = 无附加。
+    pub buy_extra_fee_rate: Option<f64>,
     /// 回测结束 EOD 是否强制市价平仓(透传引擎)
     pub force_liquidate: bool,
     /// 每品种保证金规格(key = `"BTC/USDT"`);空 = 不启用保证金模拟
@@ -137,6 +151,8 @@ impl Default for KernelConfig {
             initial_cash: 100_000.0,
             // 不在这里重复硬编码 0.001:费率口径的唯一来源是引擎的 `FeeConfig`
             fee_rate: FeeConfig::default().taker_rate,
+            sell_extra_fee_rate: None,
+            buy_extra_fee_rate: None,
             force_liquidate: false,
             margin_specs: HashMap::new(),
             instrument_mode: InstrumentMode::Spot,
@@ -197,6 +213,8 @@ impl KernelCore {
                 initial_cash: config.initial_cash,
                 fee_config: FeeConfig {
                     taker_rate: config.fee_rate,
+                    sell_extra_rate: config.sell_extra_fee_rate,
+                    buy_extra_rate: config.buy_extra_fee_rate,
                 },
                 force_liquidate: config.force_liquidate,
                 margin_specs: config.margin_specs.clone(),

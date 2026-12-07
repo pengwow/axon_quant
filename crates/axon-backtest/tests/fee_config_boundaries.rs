@@ -37,7 +37,11 @@ fn config_with_rate(initial_cash: f64, taker_rate: f64) -> BacktestEngineConfig 
         matching_engine: Box::new(L1MatchingEngine::new()),
         impact_model: None,
         initial_cash,
-        fee_config: FeeConfig { taker_rate },
+        fee_config: FeeConfig {
+            taker_rate,
+            sell_extra_rate: None,
+            buy_extra_rate: None,
+        },
         force_liquidate: false,
         margin_specs: std::collections::HashMap::new(),
     }
@@ -133,7 +137,11 @@ fn taker_rate_default_is_0_001() {
         default.taker_rate
     );
     // 同时验证与显式构造的相等性
-    let explicit = FeeConfig { taker_rate: 0.001 };
+    let explicit = FeeConfig {
+        taker_rate: 0.001,
+        sell_extra_rate: None,
+        buy_extra_rate: None,
+    };
     assert_eq!(
         default, explicit,
         "default() == FeeConfig {{ taker_rate: 0.001 }}"

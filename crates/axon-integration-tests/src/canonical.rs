@@ -394,6 +394,8 @@ pub fn canonical_config() -> KernelConfig {
     KernelConfig {
         initial_cash: INITIAL_CASH,
         fee_rate: FEE_RATE,
+        sell_extra_fee_rate: None,
+        buy_extra_fee_rate: None,
         force_liquidate: false,
         margin_specs: HashMap::new(),
         instrument_mode: axon_kernel::InstrumentMode::Spot,

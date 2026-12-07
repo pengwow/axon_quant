@@ -1033,6 +1033,7 @@ impl PyRunResult {
             let d = PyDict::new(py);
             d.set_item("timestamp_ns", fr.timestamp.nanos)?;
             d.set_item("instrument", instrument_to_tuple(py, &fr.instrument)?)?;
+            d.set_item("instrument_id", &fr.instrument_id)?;
             d.set_item("taker_order_id", fr.taker_order_id)?;
             d.set_item("maker_order_id", fr.maker_order_id)?;
             d.set_item(
@@ -1407,6 +1408,19 @@ fn instrument_to_tuple<'py>(py: Python<'py>, inst: &Instrument) -> PyResult<Boun
                 ],
             )
         }
+        // 股票：`("equity", symbol, currency, lot_size, t_plus_one)`
+        Instrument::Equity(e) => PyTuple::new(
+            py,
+            [
+                "equity".into_pyobject(py)?.into_any(),
+                e.symbol.as_str().into_pyobject(py)?.into_any(),
+                e.currency.as_str().into_pyobject(py)?.into_any(),
+                e.lot_size.into_pyobject(py)?.into_any(),
+                pyo3::types::PyBool::new(py, e.t_plus_one)
+                    .to_owned()
+                    .into_any(),
+            ],
+        ),
     }
 }
 

@@ -7,7 +7,7 @@ pub mod price;
 pub mod quantity;
 pub mod symbol;
 
-pub use instrument::{Instrument, SpotInstrument, SwapInstrument, SwapSettle};
+pub use instrument::{EquityInstrument, Instrument, SpotInstrument, SwapInstrument, SwapSettle};
 pub use instrument_id::{InstrumentId, InstrumentIdError};
 pub use pair::LegPair;
 pub use price::Price;
