@@ -186,11 +186,40 @@ impl Instrument {
 
     /// 旧 Rust 构造路径的内部路由键。
     ///
-    /// 历史引擎的账户/持仓 map 以 `Instrument` 为键，其对外身份一直是
-    /// `BASE/QUOTE`；同 label 的 Spot/Swap 只在旧路径中互斥使用。新
-    /// Python/驱动路径必须使用完整 ID，不得通过本函数反查身份。
+    /// 历史引擎的账户/持仓 map 从 `Instrument` 迁移到 `String` 键时，
+    /// 必须保证同 base/quote 的 Spot/Swap/Equity 不会互相覆盖 —— 所以
+    /// 与 `label()` 不同，**本方法区分 kind 和 Swap 的 settle 类型**：
+    /// - Spot            → `"BTC/USDT"`
+    /// - Swap(UsdMargin) → `"BTC/USDT:SWAP(usd_margin)"`
+    /// - Swap(CoinMargin)→ `"BTC/USDT:SWAP(coin_margin)"`
+    /// - Equity          → `"600519/SH:EQUITY"`
+    ///
+    /// 新 Python/驱动路径的 `*_for_id` 入口应使用显式传入的完整 instrument_id，
+    /// 不得通过本函数反查身份。
     pub fn legacy_routing_id(&self) -> String {
-        self.label()
+        match self {
+            Instrument::Spot(s) => {
+                format!("{}/{}", s.base.as_str(), s.quote.as_str())
+            }
+            Instrument::Swap(sw) => {
+                let settle_str = match sw.settle {
+                    SwapSettle::UsdMargin => "usd_margin",
+                    SwapSettle::CoinMargin => "coin_margin",
+                };
+                format!(
+                    "{}/{}:SWAP({})",
+                    sw.base.as_str(),
+                    sw.quote.as_str(),
+                    settle_str
+                )
+            }
+            // Equity 结构里没有 venue；instrument spec 通过 resolver 带入，
+            // 但 legacy 路由键只需要区分到品种，同 raw symbol 不同 venue
+            // 本来也不会在同一 BacktestEngine 实例里共存
+            Instrument::Equity(e) => {
+                format!("{}/{}:EQUITY", e.symbol.as_str(), e.currency.as_str())
+            }
+        }
     }
 
     /// 0.5.0 新增:从 `Symbol` 派生 `Instrument`(兼容旧 API)

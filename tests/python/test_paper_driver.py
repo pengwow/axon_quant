@@ -37,7 +37,7 @@ def test_constructor_accepts_defaults():
 
 
 def test_constructor_rejects_empty_symbols():
-    with pytest.raises(ValueError, match="至少需要一个交易品种"):
+    with pytest.raises(ValueError, match="至少需要一个 instrument_id"):
         worker.PaperDriver([])
 
 
