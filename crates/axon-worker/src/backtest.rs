@@ -290,13 +290,20 @@ impl BacktestRunner {
             .collect::<Result<_, String>>()?;
 
         // 2a) 辅助闭包：把 BacktestRunner 内部的 label 格式 symbol 转成
-        // BacktestEngine 内部 state key 口径（legacy_routing_id 格式，
-        // 区分 Spot/Swap/settle）。Order 构造时也走同一口径，两边必须一致。
-        let eng_id = |sym: &str| {
-            instruments
-                .get(sym)
-                .map(|i| i.legacy_routing_id())
-                .unwrap_or_else(|| sym.to_string())
+        // BacktestEngine 内部 state key 口径。
+        // - registry 路径：保留用户传入的完整 ID（可能含 venue 后缀如
+        //   "BTCUSDT.BINANCE"），不走 legacy_routing_id() 以免丢 venue 信息
+        // - 非 registry 路径：统一用 instrument.legacy_routing_id() 派生，
+        //   和 Order 构造口径一致（Order 自动填这个值）
+        let eng_id = |sym: &str| -> String {
+            if registry.is_some() {
+                sym.to_string()
+            } else {
+                instruments
+                    .get(sym)
+                    .map(|i| i.legacy_routing_id())
+                    .unwrap_or_else(|| sym.to_string())
+            }
         };
 
         // 2b) margin_specs key 转换——registry 路径校验完整 ID，非 registry 路径
