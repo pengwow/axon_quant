@@ -136,7 +136,16 @@ pub fn build_frames_with_registry(
                 )));
             }
             let instrument = instruments[symbol].clone();
-            bars.push((symbol.clone(), instrument, *bar));
+            // 非 registry 路径：frame key 统一为 `legacy_routing_id()`（区分
+            // Spot/Swap/settle），与旧路径 `BacktestRunner` 的 eng_id 同口径；
+            // 否则订单/成交/TradeRecord.instrument_id 带 raw key，两条路径
+            // 逐字段 parity 时必然不一致。Spot 下转换是恒等。
+            // registry 路径保留完整 `SYMBOL.VENUE`（raw 即统一 ID）。
+            let routing_key = match registry {
+                Some(_) => symbol.clone(),
+                None => instrument.legacy_routing_id(),
+            };
+            bars.push((routing_key.clone(), instrument, *bar));
             // 逐 bar state:下标取不到(长度不足)就是 Null,与 BacktestRunner
             // 的 `states.get(grid_idx).cloned().unwrap_or(Null)` 同口径
             let state = states_by_symbol
@@ -144,7 +153,7 @@ pub fn build_frames_with_registry(
                 .and_then(|column| column.get(grid_idx))
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
-            states.insert(symbol.clone(), state);
+            states.insert(routing_key, state);
         }
         frames.push(GridFrame { ts, bars, states });
     }

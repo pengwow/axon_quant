@@ -71,11 +71,10 @@ impl BarContextSim {
         runtime: tokio::runtime::Handle,
         fatal: Arc<Mutex<Option<String>>>,
     ) -> Self {
-        let instrument_id = format!(
-            "{}/{}",
-            instrument.base().as_str(),
-            instrument.quote().as_str()
-        );
+        // 旧路径默认 ID 与 frame key 同口径：`legacy_routing_id()`（区分
+        // Spot/Swap/settle）。此前手拼 `{base}/{quote}` 在 Swap 下与内核事件
+        // 的 instrument_id 不一致，`on_event` 的 ID 过滤会拦掉全部意图。
+        let instrument_id = instrument.legacy_routing_id();
         Self::with_instrument_id_and_fatal(inner, instrument_id, instrument, runtime, fatal)
     }
 
