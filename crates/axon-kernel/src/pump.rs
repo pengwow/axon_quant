@@ -22,8 +22,9 @@ use crate::core::InstrumentMode;
 pub struct GridFrame {
     /// 网格时间戳(本点第一个真实 bar 的 `bar.timestamp`,即 bar 起始时间)
     pub ts: Timestamp,
-    /// 本点有真实 bar 的 `(instrument, bar)`;`None` 缺口的品种不出现在这里
-    pub bars: Vec<(Instrument, Bar)>,
+    /// 本点有真实 bar 的 `(instrument_id, instrument_spec, bar)`；
+    /// ID 是唯一路由键，Instrument 只保存合约规格。
+    pub bars: Vec<(String, Instrument, Bar)>,
     /// 本点每个有真实 bar 品种的 state(策略因子/上下文)
     ///
     /// 只对本帧出现过的 instrument 建键;查不到时调用方按 `Value::Null` 处理。
@@ -32,7 +33,8 @@ pub struct GridFrame {
     ///
     /// 用 `HashMap` 而不是 `BTreeMap`:`Instrument` 实现了 `Hash` / `Eq`
     /// (f64 字段按位比较),但没有 `Ord`,与 `HostCtx.positions` 同口径。
-    pub states: HashMap<Instrument, serde_json::Value>,
+    /// 统一 instrument_id -> state；旧 Rust 路径为 `"BASE/QUOTE"`。
+    pub states: HashMap<String, serde_json::Value>,
 }
 
 /// 把 per-symbol 网格展平成帧序列
@@ -54,6 +56,21 @@ pub fn build_frames(
     mode: &InstrumentMode,
     states_by_symbol: Option<&BTreeMap<String, Vec<serde_json::Value>>>,
 ) -> Result<Vec<GridFrame>, KernelError> {
+    build_frames_with_registry(bars_by_symbol, mode, states_by_symbol, None)
+}
+
+/// 带统一 ID 注册表的历史帧构造。
+///
+/// `bars_by_instrument_id` 的键必须是完整 `SYMBOL.VENUE`；每个 ID 都必须
+/// 在注册表中有显式规格。传 `None` 只供旧 Rust 测试使用 legacy symbol。
+pub fn build_frames_with_registry(
+    bars_by_instrument_id: &BTreeMap<String, Vec<Option<Bar>>>,
+    mode: &InstrumentMode,
+    states_by_instrument_id: Option<&BTreeMap<String, Vec<serde_json::Value>>>,
+    registry: Option<&crate::InstrumentRegistry>,
+) -> Result<Vec<GridFrame>, KernelError> {
+    let bars_by_symbol = bars_by_instrument_id;
+    let states_by_symbol = states_by_instrument_id;
     if bars_by_symbol.is_empty() {
         return Ok(Vec::new());
     }
@@ -73,8 +90,25 @@ pub fn build_frames(
 
     let instruments: BTreeMap<&String, Instrument> = bars_by_symbol
         .keys()
-        .map(|symbol| (symbol, mode.instrument(symbol)))
-        .collect();
+        .map(|instrument_id| {
+            let instrument = match registry {
+                Some(registry) => registry.instrument(instrument_id).cloned().ok_or_else(|| {
+                    KernelError::Pump(format!(
+                        "缺少市场适配器/Instrument 规格：instrument_id {instrument_id} 未注册"
+                    ))
+                })?,
+                None => {
+                    if instrument_id.contains('.') {
+                        return Err(KernelError::Pump(format!(
+                            "完整 instrument_id {instrument_id} 缺少注册表，拒绝默认空 Instrument"
+                        )));
+                    }
+                    mode.instrument(instrument_id)
+                }
+            };
+            Ok((instrument_id, instrument))
+        })
+        .collect::<Result<_, KernelError>>()?;
 
     let mut frames = Vec::with_capacity(grid_len);
     for grid_idx in 0..grid_len {
@@ -102,7 +136,16 @@ pub fn build_frames(
                 )));
             }
             let instrument = instruments[symbol].clone();
-            bars.push((instrument.clone(), *bar));
+            // 非 registry 路径：frame key 统一为 `legacy_routing_id()`（区分
+            // Spot/Swap/settle），与旧路径 `BacktestRunner` 的 eng_id 同口径；
+            // 否则订单/成交/TradeRecord.instrument_id 带 raw key，两条路径
+            // 逐字段 parity 时必然不一致。Spot 下转换是恒等。
+            // registry 路径保留完整 `SYMBOL.VENUE`（raw 即统一 ID）。
+            let routing_key = match registry {
+                Some(_) => symbol.clone(),
+                None => instrument.legacy_routing_id(),
+            };
+            bars.push((routing_key.clone(), instrument, *bar));
             // 逐 bar state:下标取不到(长度不足)就是 Null,与 BacktestRunner
             // 的 `states.get(grid_idx).cloned().unwrap_or(Null)` 同口径
             let state = states_by_symbol
@@ -110,7 +153,7 @@ pub fn build_frames(
                 .and_then(|column| column.get(grid_idx))
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
-            states.insert(instrument, state);
+            states.insert(routing_key, state);
         }
         frames.push(GridFrame { ts, bars, states });
     }
@@ -127,16 +170,16 @@ pub fn build_frames(
 /// 一次生命周期(前向填充价格),所以「全集」不能当成每帧的期望。
 #[derive(Debug, Default)]
 pub struct BarGridBarrier {
-    expected: HashSet<Instrument>,
-    /// 每帧期望品种(key = 网格时间戳纳秒)
-    per_frame: BTreeMap<i64, HashSet<Instrument>>,
+    expected: HashSet<String>,
+    /// 每帧期望合约 ID(key = 网格时间戳纳秒)
+    per_frame: BTreeMap<i64, HashSet<String>>,
     frame: Option<GridFrame>,
-    seen: HashSet<Instrument>,
+    seen: HashSet<String>,
 }
 
 impl BarGridBarrier {
-    /// 用全局期望品种创建屏障
-    pub fn new(expected: HashSet<Instrument>) -> Self {
+    /// 用全局期望合约 ID 创建屏障
+    pub fn new(expected: HashSet<String>) -> Self {
         Self {
             expected,
             per_frame: BTreeMap::new(),
@@ -146,15 +189,15 @@ impl BarGridBarrier {
     }
 
     /// 仅当全局期望集合为空时用 `expected` 补齐(配空配置的测试仍能跑)
-    pub fn set_expected_if_empty(&mut self, expected: HashSet<Instrument>) {
+    pub fn set_expected_if_empty(&mut self, expected: HashSet<String>) {
         if self.expected.is_empty() {
             self.expected = expected;
         }
     }
 
     /// 预注册某一帧的期望品种集合(回测 loader 用)
-    pub fn register_frame(&mut self, ts: Timestamp, instruments: HashSet<Instrument>) {
-        self.per_frame.insert(ts.nanos, instruments);
+    pub fn register_frame(&mut self, ts: Timestamp, instrument_ids: HashSet<String>) {
+        self.per_frame.insert(ts.nanos, instrument_ids);
     }
 
     /// 收下一条收市事件;集齐时返回完整帧,否则返回 `None`
@@ -162,6 +205,7 @@ impl BarGridBarrier {
     /// 同一帧内重复品种按「先到先得」丢弃(去重),与 4.11 的 bar 去重语义一致。
     pub fn admit(
         &mut self,
+        instrument_id: &str,
         instrument: Instrument,
         bar: Bar,
         ts: Timestamp,
@@ -189,12 +233,14 @@ impl BarGridBarrier {
             )));
         }
 
-        if !self.seen.insert(instrument.clone()) {
-            tracing::debug!(instrument = %instrument, "kernel: duplicate bar in grid frame ignored");
+        if !self.seen.insert(instrument_id.to_string()) {
+            tracing::debug!(instrument_id, "kernel: duplicate bar in grid frame ignored");
             return Ok(None);
         }
         if let Some(frame) = self.frame.as_mut() {
-            frame.bars.push((instrument, bar));
+            frame
+                .bars
+                .push((instrument_id.to_string(), instrument, bar));
         }
 
         let complete = match self.per_frame.get(&ts.nanos) {
@@ -258,9 +304,11 @@ mod tests {
         assert_eq!(frames[0].bars.len(), 2, "第一格两个品种都有真实 bar");
         assert_eq!(frames[1].ts.nanos, 60);
         assert_eq!(frames[1].bars.len(), 1, "BTC 缺口不产生 bar");
-        assert_eq!(frames[1].bars[0].0, spot("ETH"));
+        assert_eq!(frames[1].bars[0].0, spot("ETH").legacy_routing_id());
+        assert_eq!(frames[1].bars[0].1, spot("ETH"));
         assert_eq!(frames[2].ts.nanos, 120);
-        assert_eq!(frames[2].bars[0].0, spot("BTC"));
+        assert_eq!(frames[2].bars[0].0, spot("BTC").legacy_routing_id());
+        assert_eq!(frames[2].bars[0].1, spot("BTC"));
         assert!(
             frames
                 .iter()
@@ -295,11 +343,11 @@ mod tests {
         let frames =
             build_frames(&bars, &InstrumentMode::Spot, Some(&states)).expect("对齐网格应成功");
         assert_eq!(
-            frames[0].states[&spot("BTC")],
+            frames[0].states["BTC/USDT"],
             serde_json::json!({"features": {"ret_1": 0.1}})
         );
         assert_eq!(
-            frames[1].states[&spot("BTC")],
+            frames[1].states["BTC/USDT"],
             serde_json::Value::Null,
             "state 长度不足按 Null 补齐"
         );
@@ -448,17 +496,32 @@ mod tests {
 
     #[test]
     fn test_barrier_waits_for_all_expected_instruments() {
-        let mut barrier = BarGridBarrier::new([spot("BTC"), spot("ETH")].into_iter().collect());
+        let mut barrier = BarGridBarrier::new(
+            [spot("BTC"), spot("ETH")]
+                .map(|instrument| instrument.legacy_routing_id())
+                .into_iter()
+                .collect(),
+        );
         let ts = Timestamp::from_nanos(0);
 
         assert!(
             barrier
-                .admit(spot("BTC"), bar(0, 100.0), ts)
+                .admit(
+                    &spot("BTC").legacy_routing_id(),
+                    spot("BTC"),
+                    bar(0, 100.0),
+                    ts
+                )
                 .unwrap()
                 .is_none()
         );
         let frame = barrier
-            .admit(spot("ETH"), bar(0, 10.0), ts)
+            .admit(
+                &spot("ETH").legacy_routing_id(),
+                spot("ETH"),
+                bar(0, 10.0),
+                ts,
+            )
             .unwrap()
             .expect("集齐后应放行");
         assert_eq!(frame.bars.len(), 2);
@@ -467,7 +530,12 @@ mod tests {
         // 下一帧重新攒
         assert!(
             barrier
-                .admit(spot("BTC"), bar(60, 101.0), Timestamp::from_nanos(60))
+                .admit(
+                    &spot("BTC").legacy_routing_id(),
+                    spot("BTC"),
+                    bar(60, 101.0),
+                    Timestamp::from_nanos(60),
+                )
                 .unwrap()
                 .is_none()
         );

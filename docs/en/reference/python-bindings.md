@@ -127,19 +127,19 @@ Python bindings of `axon-strategy`, unifying strategies behind a `decide(bar) ->
 
 | Class | Description |
 |-------|-------------|
-| `RuleStrategyImpl(name, symbol)` | Built-in dual-MA rule strategy (reads `sma5_vs_sma20` / `ret_1` from `state["features"]`) |
+| `RuleStrategyImpl(name, instrument_id)` | Built-in dual-MA rule strategy (reads `sma5_vs_sma20` / `ret_1` from `state["features"]`) |
 
 Custom Python strategies **need no base class**: just implement `decide(bar_dict)` or `on_bar(bar_dict)` returning a dict (or object) with `action_type` (`"buy"` / `"sell"` / `"hold"`) / `confidence` / `target_position`, then register it on a `BacktestRunner` (legacy) or `worker.Kernel` (unified kernel, since `0.22.0`).
 
 #### Multi-symbol `run` semantics (since `0.21.0`)
 
-`run_multi` (introduced in `0.19.0`) was merged into a single `run` in `0.21.0` (same signature on `BacktestRunner` and `Kernel`; `run` stays compatible): symbols are expressed via `bars_by_symbol` and share one cash pool; `run_multi` no longer exists.
+`run_multi` (introduced in `0.19.0`) was merged into a single `run` in `0.21.0` (same signature on `BacktestRunner` and `Kernel`; `run` stays compatible): symbols are expressed via `bars_by_instrument_id` and share one cash pool; `run_multi` no longer exists.
 
 ```python
 result = kernel.run(
-    bars_by_symbol={
-        "BTC/USDT": bars_btc,   # same length as ETH
-        "ETH/USDT": bars_eth,   # `None` marks a grid slot without a real bar (forward-filled for marking, no strategy decision)
+    bars_by_instrument_id={
+        "BTCUSDT.BINANCE": bars_btc,   # same length as ETH
+        "ETHUSDT.BINANCE": bars_eth,   # `None` marks a grid slot without a real bar (forward-filled for marking, no strategy decision)
     },
 )
 ```
@@ -150,23 +150,23 @@ Python bindings of `axon-worker`, in four parts: `BacktestRunner` (0.18.0, legac
 
 #### `BacktestRunner` (legacy, new in `0.18.0`)
 
-> Introduced in `0.18.0` as the all-Rust backtest orchestration; **frozen as a fallback path since `0.22.0`** (prefer migrating to `worker.Kernel` when the unified kernel is available). Since `0.21.0`, `run_multi` is merged into a single `run` (multi-symbol via `bars_by_symbol`, see the strategy section above).
+> Introduced in `0.18.0` as the all-Rust backtest orchestration; **frozen as a fallback path since `0.22.0`** (prefer migrating to `worker.Kernel` when the unified kernel is available). Since `0.21.0`, `run_multi` is merged into a single `run` (multi-symbol via `bars_by_instrument_id`, see the strategy section above).
 
 | Class / method | Description |
 |----------------|-------------|
 | `BacktestRunner(initial_cash=100000.0, futures=False, force_liquidate=False, settle=None, contract_size=1.0)` | Backtest orchestrator (owns a dedicated tokio runtime). `futures=True` uses a perpetual-swap instrument and enables funding settlement; `settle` is `"usd_margin"` (default) or `"coin_margin"`, `contract_size` defaults to 1.0; `force_liquidate=True` force-liquidates at EOD |
-| `runner.add_strategy(strategy, name=None, symbol=None)` | Register a strategy: a `strategy.RuleStrategyImpl` instance, or any Python object implementing `decide(bar)` / `on_bar(bar)` |
-| `runner.with_margin(specs)` (new in `0.21.0`) | Inject per-symbol margin specs (empty dict = margin simulation disabled), e.g. `{"BTC/USDT": {"leverage": 10.0, "mode": "cross", "brackets": [...]}}` |
-| `runner.run(bars_by_symbol, states_by_symbol=None, funding_by_symbol=None, capital_budget=None)` | Run the backtest synchronously, returns `BacktestResult` (since `0.21.0` single/multi-symbol share this signature; `run_multi` no longer exists) |
+| `runner.add_strategy(strategy, name=None, instrument_id=None)` | Register a strategy: a `strategy.RuleStrategyImpl` instance, or any Python object implementing `decide(bar)` / `on_bar(bar)` |
+| `runner.with_margin(specs)` (new in `0.21.0`) | Inject per-symbol margin specs (empty dict = margin simulation disabled), e.g. `{"BTCUSDT.BINANCE": {"leverage": 10.0, "mode": "cross", "brackets": [...]}}` |
+| `runner.run(bars_by_instrument_id, states_by_instrument_id=None, funding_by_instrument_id=None, capital_budget=None)` | Run the backtest synchronously, returns `BacktestResult` (since `0.21.0` single/multi-symbol share this signature; `run_multi` no longer exists) |
 | `BacktestResult` | Result DTO (returned by `run()` only; not directly instantiable) |
 
 `run()` parameters:
 
 | Parameter | Description |
 |-----------|-------------|
-| `bars_by_symbol` | `dict[str, list[dict \| None]]`: per-symbol **equal-length** bar lists over the grid; `None` marks a grid slot without a real bar (price is forward-filled on the Rust side for marking, but triggers no strategy decision) |
-| `states_by_symbol` | `dict[str, dict \| list[dict]]`: a **list** is injected **per bar** (item i for grid slot i); a single object expands to "same value every bar". Rust passes it through to Python strategies as `bar["state"]` |
-| `funding_by_symbol` | `dict[str, dict[int, tuple(rate, mark_price)]]`: funding lookup keyed by bar nanosecond timestamp; a hit enqueues settlement (pass `None` for spot) |
+| `bars_by_instrument_id` | `dict[str, list[dict \| None]]`: per-symbol **equal-length** bar lists over the grid; `None` marks a grid slot without a real bar (price is forward-filled on the Rust side for marking, but triggers no strategy decision) |
+| `states_by_instrument_id` | `dict[str, dict \| list[dict]]`: a **list** is injected **per bar** (item i for grid slot i); a single object expands to "same value every bar". Rust passes it through to Python strategies as `bar["state"]` |
+| `funding_by_instrument_id` | `dict[str, dict[int, tuple(rate, mark_price)]]`: funding lookup keyed by bar nanosecond timestamp; a hit enqueues settlement (pass `None` for spot) |
 | `capital_budget` | `float \| None`: capital budget constraint (`initial_cash × leverage`); `None` disables it. Pass `None` for single-symbol backtests |
 
 `BacktestResult` fields (aligned with `RunResult`):
@@ -180,7 +180,7 @@ Python bindings of `axon-worker`, in four parts: `BacktestRunner` (0.18.0, legac
 | `trades` | Round-trip trade records, `list[dict]` |
 | `fills_detail` | Per-fill detail, `list[dict]` |
 | `equity_curve` / `bar_nav_curve` | NAV curves, `[(timestamp_ns, nav), ...]` |
-| `final_positions` | Final positions, `dict[tuple, float]` |
+| `final_positions` | Final positions keyed by full `instrument_id`; `trades` / `fills_detail` retain both structured `instrument` and `instrument_id` |
 | `duration_secs` / `final_time_ns` / `n_bars` / `n_strategies` / `rebalances_triggered` | Metadata |
 
 #### Example: All-Rust backtest (legacy)
@@ -198,19 +198,19 @@ bars = [
 
 # 2) Register a built-in Rust strategy
 runner = worker.BacktestRunner(initial_cash=100_000.0)
-runner.add_strategy(strategy.RuleStrategyImpl("dual_ma", "BTC/USDT"))
+runner.add_strategy(strategy.RuleStrategyImpl("dual_ma", "BTCUSDT.BINANCE"))
 result = runner.run(
-    bars_by_symbol={"BTC/USDT": bars},
-    states_by_symbol={"BTC/USDT": {"features": {"sma5_vs_sma20": 0.02, "ret_1": 0.01}}},
+    bars_by_instrument_id={"BTCUSDT.BINANCE": bars},
+    states_by_instrument_id={"BTCUSDT.BINANCE": {"features": {"sma5_vs_sma20": 0.02, "ret_1": 0.01}}},
 )
 print(result.fills, result.final_nav, result.total_pnl)
 
 # 3) Or register any Python strategy (implement decide(bar) or on_bar(bar))
-runner.add_strategy(MyPythonStrategy(), name="my_py", symbol="BTC/USDT")
-result = runner.run(bars_by_symbol={"BTC/USDT": bars})
+runner.add_strategy(MyPythonStrategy(), name="my_py", instrument_id="BTCUSDT.BINANCE")
+result = runner.run(bars_by_instrument_id={"BTCUSDT.BINANCE": bars})
 ```
 
-> `symbol` must be in `BASE/QUOTE` form (Rust `Instrument::from_symbol` splits on `/`); a separator-less symbol (e.g. `"BTCUSDT"`) degrades to an empty base/quote.
+> New Python entry points require a full `instrument_id` such as `BTCUSDT.BINANCE` or `BTCUSDT-PERP.BINANCE`. Unknown equities, futures, and unregistered IDs fail explicitly instead of degrading to an empty Spot instrument; the old `symbol=` keyword is not silently accepted.
 
 ### axon_quant.hpo — Hyperparameter Optimization
 
@@ -857,20 +857,20 @@ except axon_quant.risk.RiskError as e:  # actually Exception subclass
 
 ### axon_quant.oms (Stage 4 delivery)
 
-Order Management System (OMS), covering the full order lifecycle (submit / cancel / state machine), fill event handling, multi-currency cash + multi-symbol positions, and idempotency key deduplication.
+Order Management System (OMS), covering the full order lifecycle (submit / cancel / state machine), fill event handling, multi-currency cash + multi-instrument_id positions, and idempotency key deduplication.
 
 | Class / Factory | Description |
 |----------------|-------------|
 | `OrderManager` | Main OMS class: `submit` / `cancel` / `update_status` / `get_order_status` / `batch_submit` / `add_fill` / `snapshot` / `snapshot_balance` / `snapshot_positions` / `active_count` / `history_count` / `deposit` / `withdraw` |
-| `Order` | Order object: `symbol` / `side` / `order_type` / `quantity` / `price` / `idempotency_key` |
+| `Order` | OMS order object: `instrument_id` / `side` / `order_type` / `quantity` / `price` / `idempotency_key`; exchange raw symbols stay at the adapter boundary |
 | `OrderStatus` | Order status (`kind` tag pattern): `New` / `Acknowledged` / `PartiallyFilled(filled_qty, avg_price)` / `Filled` / `Cancelled` / `Rejected(reason)` / `Expired`, with `is_terminal()` predicate |
 | `Side` | Enum: `Buy` / `Sell` |
 | `OrderType` | Enum: `Limit` / `Market` |
 | `Portfolio` | Multi-currency cash + positions container: `deposit` / `withdraw` / `apply_fill` / `cash` / `positions` / `position_count` / `is_empty` / `to_dict` |
-| `Position` | Single-symbol position: `symbol` / `quantity` / `avg_price` / `realized_pnl` / `updated_at` / `to_dict` |
+| `Position` | Single-instrument position: `instrument_id` / `quantity` / `avg_price` / `realized_pnl` / `updated_at` / `to_dict` |
 | `OmsError` | OMS exception (inherits `Exception`, **not** `AxonError`, to avoid cargo cycles) |
-| `limit_order(symbol, side, quantity, price, idempotency_key=None)` | Factory returning a limit `Order` |
-| `market_order(symbol, side, quantity, idempotency_key=None)` | Factory returning a market `Order` (taker price to be confirmed by matching) |
+| `limit_order(instrument_id, side, quantity, price, idempotency_key=None)` | Factory returning a limit `Order` |
+| `market_order(instrument_id, side, quantity, idempotency_key=None)` | Factory returning a market `Order` (taker price to be confirmed by matching) |
 | `make_order_status(kind, filled_qty=None, avg_price=None, reason=None)` | Factory constructing an `OrderStatus` from a dict |
 
 #### Example: full order lifecycle + portfolio update
@@ -887,7 +887,7 @@ mgr.deposit("USDT", 100_000)
 
 # 2) Submit order → returns order_id (UUID 36 chars)
 oid = mgr.submit(limit_order(
-    "BTC-USDT", "Buy", quantity=1, price=50_000,
+    "BTCUSDT.BINANCE", "Buy", quantity=1, price=50_000,
     idempotency_key="my-bot-001",
 ))
 print(oid, mgr.active_count())   # 1
@@ -897,7 +897,7 @@ mgr.update_status(oid, make_order_status("Acknowledged"))
 
 # 4) Push fill event (partial fill) → portfolio auto-updated
 mgr.add_fill(
-    order_id=oid, fill_id="f1", symbol="BTC-USDT",
+    order_id=oid, fill_id="f1", instrument_id="BTCUSDT.BINANCE",
     price=50_000, quantity=0.6, fee=0,
 )
 s = mgr.get_order_status(oid)
@@ -907,13 +907,13 @@ assert s.filled_qty == "0.6"
 # 5) Query portfolio
 snap = mgr.snapshot_balance()
 assert snap["cash"]["USDT"] == "70000.0"
-pos = snap["positions"]["BTC-USDT"]
+pos = snap["positions"]["BTCUSDT.BINANCE"]
 assert pos.quantity == "0.6"
 assert pos.avg_price == "50000"
 
 # 6) Push completing fill → terminal state
 mgr.add_fill(
-    order_id=oid, fill_id="f2", symbol="BTC-USDT",
+    order_id=oid, fill_id="f2", instrument_id="BTCUSDT.BINANCE",
     price=51_000, quantity=0.4, fee=0,
 )
 assert mgr.get_order_status(oid) is None  # Filled removed from active
@@ -923,16 +923,16 @@ assert mgr.get_order_status(oid) is None  # Filled removed from active
 
 ```python
 # Idempotency key dedup (re-submit with same key raises DuplicateIdempotencyKey)
-oid_a = mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000, idempotency_key="batch-1"))
+oid_a = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000, idempotency_key="batch-1"))
 try:
-    oid_a2 = mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000, idempotency_key="batch-1"))
+    oid_a2 = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000, idempotency_key="batch-1"))
 except OmsError as e:
     assert e.args[0] == "DuplicateIdempotencyKey"
 
 # Batch submit (loops submit, throws first error on failure)
 oids = mgr.batch_submit([
-    limit_order("ETH-USDT", "Buy", 1, 3_000, idempotency_key="batch-2"),
-    limit_order("SOL-USDT", "Buy", 10, 100, idempotency_key="batch-3"),
+    limit_order("ETHUSDT.BINANCE", "Buy", 1, 3_000, idempotency_key="batch-2"),
+    limit_order("SOLUSDT.BINANCE", "Buy", 10, 100, idempotency_key="batch-3"),
 ])
 assert len(oids) == 2
 ```
@@ -961,11 +961,11 @@ p = Portfolio()
 p.deposit("USDT", 100_000)
 p.deposit("BTC", 1.5)
 p.apply_fill(
-    fill_id="f1", symbol="BTC-USDT",
+    fill_id="f1", instrument_id="BTCUSDT.BINANCE",
     price=50_000, quantity=0.6, fee=0,
 )
 assert p.cash["USDT"] == "70000.0"
-assert p.positions["BTC-USDT"].quantity == "0.6"
+assert p.positions["BTCUSDT.BINANCE"].quantity == "0.6"
 assert p.position_count() == 1
 
 # Withdraw (raises ValueError if insufficient)
@@ -983,7 +983,7 @@ All monetary fields (`quantity` / `price` / `filled_qty` / `avg_price` / `realiz
 ```python
 from decimal import Decimal
 
-o = limit_order("BTC-USDT", "Buy", Decimal("0.1"), Decimal("50000.5"))
+o = limit_order("BTCUSDT.BINANCE", "Buy", Decimal("0.1"), Decimal("50000.5"))
 # quantity / price are also Decimal strings on the Python side
 ```
 

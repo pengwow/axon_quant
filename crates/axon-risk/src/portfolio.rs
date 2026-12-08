@@ -75,6 +75,8 @@ fn contract_size_of(instrument: &Instrument) -> f64 {
     match instrument {
         Instrument::Spot(_) => 1.0,
         Instrument::Swap(swap) => swap.contract_size,
+        // 股票按股数交易，乘数恒为 1
+        Instrument::Equity(_) => 1.0,
     }
 }
 

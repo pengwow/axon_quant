@@ -94,7 +94,7 @@ impl Strategy for AbsoluteStrategy {
         &self.name
     }
 
-    fn symbol(&self) -> &str {
+    fn instrument_id(&self) -> &str {
         &self.symbol
     }
 
@@ -129,12 +129,13 @@ impl StrategyHost for RatioHost {
             // 空 vec = Hold（维持上次生效目标），不是平仓
             return Vec::new();
         };
-        let price = ctx.last_price.get(&self.instrument).copied().unwrap_or(0.0);
+        let price = ctx.price(ev.instrument_id).unwrap_or(0.0);
         if price <= 0.0 || ctx.equity <= 0.0 {
             // 无价 / 无权益时无法换算；本测试的数据不会走到这里
             return Vec::new();
         }
         vec![OrderIntent::SetTarget {
+            instrument_id: ev.instrument_id.to_string(),
             instrument: self.instrument.clone(),
             // 见模块文档：用 ctx.equity 才能把 q 无损回推（BacktestSink 的换算基准）
             target_ratio: q * price / ctx.equity,
@@ -209,8 +210,8 @@ async fn run_case(
         initial_cash: cfg.initial_cash,
         force_liquidate: cfg.force_liquidate,
         margin_specs: cfg.margin_specs.clone(),
-        instrument_mode: mode,
-        funding_by_symbol: cfg.funding.clone(),
+        instrument_mode: mode.clone(),
+        funding_by_instrument_id: cfg.funding.clone(),
         ..KernelConfig::default()
     };
     let mut kernel = Kernel::new(kernel_config, Box::new(BacktestSink::new()));

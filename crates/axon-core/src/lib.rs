@@ -69,7 +69,7 @@ pub use market::{
 };
 
 // 通用类型 re-export
-pub use types::{Price, Quantity, Symbol};
+pub use types::{InstrumentId, Price, Quantity, Symbol};
 
 // 0.6.0 新增:Instrument / LegPair re-export(供 axon-oms / axon-risk 复用)
 pub use types::Instrument;

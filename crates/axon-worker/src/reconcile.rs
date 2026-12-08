@@ -70,7 +70,7 @@ impl LocalSnapshot {
             .into_iter()
             .filter_map(|position| {
                 let quantity = position.quantity.to_f64()?;
-                (quantity.abs() > f64::EPSILON).then_some((position.symbol, quantity))
+                (quantity.abs() > f64::EPSILON).then_some((position.instrument_id, quantity))
             })
             .collect();
         let oms = sink.oms().snapshot();

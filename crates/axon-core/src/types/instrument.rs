@@ -34,6 +34,8 @@ pub enum Instrument {
     Spot(SpotInstrument),
     /// 永续合约
     Swap(SwapInstrument),
+    /// 股票（A 股等按股数交易的证券；无 base/quote 加密币对语义）
+    Equity(EquityInstrument),
 }
 
 // T2.4 新增:serde 反序列化时 `#[serde(default)]` 字段需要 Default 实现。
@@ -79,6 +81,36 @@ pub enum SwapSettle {
     CoinMargin,
 }
 
+/// 股票交易品种（A 股等按股数交易的证券）
+///
+/// 与加密币对不同，股票没有 base/quote 双币种语义：`symbol` 是证券代码，
+/// `currency` 是报价/结算币种（A 股为 CNY）。数量单位是股，乘数恒为 1；
+/// `lot_size` 为买入申报整手股数（A 股主板 100），`t_plus_one` 表示当日
+/// 买入下一交易日才可卖出。这些规则只描述品种，具体可卖数量状态由账务
+/// 核心按成交时间维护。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EquityInstrument {
+    /// 证券代码（如 `600000`，raw symbol，不含 venue）
+    pub symbol: Symbol,
+    /// 报价与结算币种（如 `CNY`）
+    pub currency: Symbol,
+    /// 每手股数（买入申报单位；主板 A 股 100）
+    pub lot_size: f64,
+    /// 是否 T+1（当日买入下一交易日才可卖）
+    pub t_plus_one: bool,
+}
+
+impl Eq for EquityInstrument {}
+
+impl Hash for EquityInstrument {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.symbol.hash(state);
+        self.currency.hash(state);
+        self.lot_size.to_bits().hash(state);
+        self.t_plus_one.hash(state);
+    }
+}
+
 impl Eq for SwapInstrument {}
 
 impl Hash for SwapInstrument {
@@ -105,34 +137,42 @@ impl Hash for Instrument {
                 1u8.hash(state);
                 s.hash(state);
             }
+            Instrument::Equity(e) => {
+                2u8.hash(state);
+                e.hash(state);
+            }
         }
     }
 }
 
 impl Instrument {
-    /// 基础币种
+    /// 基础资产名
+    ///
+    /// 股票返回证券代码（股票没有加密币对的 base 币种，这里以 symbol 作为
+    /// 资产标识）；报价/结算币种统一走 [`Self::quote`]。
     pub fn base(&self) -> &Symbol {
         match self {
             Instrument::Spot(s) => &s.base,
             Instrument::Swap(s) => &s.base,
+            Instrument::Equity(e) => &e.symbol,
         }
     }
 
-    /// 计价币种
+    /// 计价/结算币种
     pub fn quote(&self) -> &Symbol {
         match self {
             Instrument::Spot(s) => &s.quote,
             Instrument::Swap(s) => &s.quote,
+            Instrument::Equity(e) => &e.currency,
         }
     }
 
-    /// 0.5.0 新增:品种 kind(用于 RiskEngine / Portfolio 区分 spot vs swap)
-    ///
-    /// 返回 `"spot"` 或 `"swap"`,字符串字面量便于跨语言/序列化比较。
+    /// 品种 kind（用于 RiskEngine / Portfolio 区分 spot/swap/equity）
     pub fn kind(&self) -> &'static str {
         match self {
             Instrument::Spot(_) => "spot",
             Instrument::Swap(_) => "swap",
+            Instrument::Equity(_) => "equity",
         }
     }
 
@@ -142,6 +182,44 @@ impl Instrument {
     /// 真正的结构化区分在 `kind`)。
     pub fn label(&self) -> String {
         format!("{}/{}", self.base().as_str(), self.quote().as_str())
+    }
+
+    /// 旧 Rust 构造路径的内部路由键。
+    ///
+    /// 历史引擎的账户/持仓 map 从 `Instrument` 迁移到 `String` 键时，
+    /// 必须保证同 base/quote 的 Spot/Swap/Equity 不会互相覆盖 —— 所以
+    /// 与 `label()` 不同，**本方法区分 kind 和 Swap 的 settle 类型**：
+    /// - Spot            → `"BTC/USDT"`
+    /// - Swap(UsdMargin) → `"BTC/USDT:SWAP(usd_margin)"`
+    /// - Swap(CoinMargin)→ `"BTC/USDT:SWAP(coin_margin)"`
+    /// - Equity          → `"600519/SH:EQUITY"`
+    ///
+    /// 新 Python/驱动路径的 `*_for_id` 入口应使用显式传入的完整 instrument_id，
+    /// 不得通过本函数反查身份。
+    pub fn legacy_routing_id(&self) -> String {
+        match self {
+            Instrument::Spot(s) => {
+                format!("{}/{}", s.base.as_str(), s.quote.as_str())
+            }
+            Instrument::Swap(sw) => {
+                let settle_str = match sw.settle {
+                    SwapSettle::UsdMargin => "usd_margin",
+                    SwapSettle::CoinMargin => "coin_margin",
+                };
+                format!(
+                    "{}/{}:SWAP({})",
+                    sw.base.as_str(),
+                    sw.quote.as_str(),
+                    settle_str
+                )
+            }
+            // Equity 结构里没有 venue；instrument spec 通过 resolver 带入，
+            // 但 legacy 路由键只需要区分到品种，同 raw symbol 不同 venue
+            // 本来也不会在同一 BacktestEngine 实例里共存
+            Instrument::Equity(e) => {
+                format!("{}/{}:EQUITY", e.symbol.as_str(), e.currency.as_str())
+            }
+        }
     }
 
     /// 0.5.0 新增:从 `Symbol` 派生 `Instrument`(兼容旧 API)
@@ -185,6 +263,7 @@ impl std::fmt::Display for Instrument {
         match self {
             Instrument::Spot(_) => write!(f, "{}", self.label()),
             Instrument::Swap(_) => write!(f, "{}:SWAP", self.label()),
+            Instrument::Equity(e) => write!(f, "{}:EQUITY", e.symbol),
         }
     }
 }

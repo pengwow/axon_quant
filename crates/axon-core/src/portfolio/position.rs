@@ -16,12 +16,16 @@ use crate::types::{Instrument, Price, Quantity, Symbol};
 /// 会导致 `HashMap<Symbol, _>` key 碰撞,把 delta-neutral 双 leg 净持仓错算为 0。
 /// `instrument` 字段提供 spot/perp 区分,使 risk engine / multi-leg backtest 能正确处理。
 ///
-/// 与 `symbol` 字段关系:`symbol` 保留为人类可读 label(`"BTC/USDT"`),
-/// `instrument` 是结构化区分(`Spot` / `Swap` variant)。两者并存,调用方可任选。
+/// 与 `instrument` 字段关系:`instrument_id` 是跨模块统一合约身份
+/// （新数据使用 `BTCUSDT.BINANCE` 形式），`instrument` 保存 spot/swap 等规格。
+/// 旧 journal/snapshot 中的 `symbol` 仅在反序列化恢复时作为别名接受。
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
-    /// 标的代码(人类可读 label,如 `"BTC/USDT"`,保留以兼容旧 API)
-    pub symbol: Symbol,
+    /// 统一合约身份；历史数据可能仍是 `BTC/USDT`，恢复时原样保留。
+    // alias 仅用于读取旧 journal/snapshot；新 JSON 只序列化 instrument_id。
+    // 等所有历史归档完成迁移并确认不再需要恢复后，才可移除该 alias。
+    #[serde(alias = "symbol")]
+    pub instrument_id: Symbol,
     /// 0.5.0 新增:品种结构化区分(Spot / Swap),用于消除 spot+perp key 碰撞
     pub instrument: Instrument,
     /// 持仓数量(正数=多头,负数=空头)
@@ -41,7 +45,7 @@ impl Position {
     ///
     /// `instrument` 由 `symbol` 通过 `Instrument::default_for(symbol)` 派生(空 Instrument),
     /// 保留以兼容旧调用方;**新代码**请用 [`Position::with_instrument`] 显式指定 instrument。
-    pub fn new(symbol: Symbol, quantity: Quantity, avg_cost: Price) -> Self {
+    pub fn new(instrument_id: Symbol, quantity: Quantity, avg_cost: Price) -> Self {
         let side = if quantity.as_f64() >= 0.0 {
             Side::Buy
         } else {
@@ -51,7 +55,7 @@ impl Position {
         // 0.5.0 之前只有 Symbol 没有 Instrument,这里给一个"无 Instrument"的占位值,
         // 不破坏旧调用方;新代码用 `with_instrument` 显式注入。
         Self {
-            symbol,
+            instrument_id,
             instrument: Instrument::default(),
             quantity,
             avg_cost,
@@ -64,7 +68,8 @@ impl Position {
     /// 0.5.0 新增:从 instrument 创建持仓(推荐用法)
     ///
     /// 与 [`Position::new`] 的区别:用 `instrument` 作为结构化区分,
-    /// 避免 spot/perp key 碰撞;`symbol` 字段从 `instrument` 派生(`"{base}/{quote}"`)。
+    /// 避免 spot/perp key 碰撞;没有显式 ID 时以 `"{base}/{quote}"` 作为
+    /// 旧 Rust 调用的 legacy identity。新路径应使用 `with_instrument_id`。
     ///
     /// # Examples
     ///
@@ -81,14 +86,24 @@ impl Position {
     /// assert_eq!(spot.instrument.kind(), "spot");
     /// ```
     pub fn with_instrument(instrument: Instrument, quantity: Quantity, avg_cost: Price) -> Self {
-        let symbol = Symbol::from(instrument.label());
+        let instrument_id = Symbol::from(instrument.label());
+        Self::with_instrument_id(instrument_id, instrument, quantity, avg_cost)
+    }
+
+    /// 使用显式统一 ID 和结构化合约规格创建持仓。
+    pub fn with_instrument_id(
+        instrument_id: Symbol,
+        instrument: Instrument,
+        quantity: Quantity,
+        avg_cost: Price,
+    ) -> Self {
         let side = if quantity.as_f64() >= 0.0 {
             Side::Buy
         } else {
             Side::Sell
         };
         Self {
-            symbol,
+            instrument_id,
             instrument,
             quantity,
             avg_cost,
@@ -241,10 +256,34 @@ mod tests {
     }
 
     #[test]
+    fn serde_emits_instrument_id_and_restores_legacy_symbol() {
+        let mut p = Position::with_instrument_id(
+            Symbol::from("BTCUSDT-PERP.BINANCE"),
+            Instrument::default(),
+            Quantity::from_f64(1.0),
+            Price::from_f64(50_000.0),
+        );
+        let value = serde_json::to_value(&p).unwrap();
+        assert_eq!(value["instrument_id"], "BTCUSDT-PERP.BINANCE");
+        assert!(value.get("symbol").is_none(), "新序列化不得再写 symbol");
+
+        let mut legacy = value.clone();
+        let object = legacy.as_object_mut().unwrap();
+        object.remove("instrument_id");
+        object.insert("symbol".to_string(), serde_json::json!("BTC-USDT"));
+        let restored: Position = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.instrument_id, Symbol::from("BTC-USDT"));
+
+        // 避免测试构造的 market_price 缺省影响其余字段比较。
+        p.market_price = None;
+        assert_eq!(restored.instrument_id.as_str(), "BTC-USDT");
+    }
+
+    #[test]
     fn test_default_via_derive() {
         // `#[derive(Default)]` 自动为所有字段使用默认值
         let p = Position::default();
-        assert_eq!(p.symbol, Symbol::default());
+        assert_eq!(p.instrument_id, Symbol::default());
         assert_eq!(p.quantity, Quantity::default());
         assert_eq!(p.avg_cost, Price::default());
         assert!(p.market_price.is_none());

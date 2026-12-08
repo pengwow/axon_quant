@@ -32,8 +32,8 @@ def _bars(start: float, step: float, n: int):
 class AlwaysBuy:
     """确定性策略：每根 bar 给同样的买入目标（同一输入同一输出）。"""
 
-    def __init__(self, symbol: str = "BTC/USDT"):
-        self.symbol = symbol
+    def __init__(self, instrument_id: str = "BTCUSDT.BINANCE"):
+        self.instrument_id = instrument_id
 
     def on_bar(self, bar):
         return {"action_type": "buy", "confidence": 0.8, "target_position": 0.1}
@@ -42,10 +42,10 @@ class AlwaysBuy:
 def _record_journal(tmp_path, n: int = 6) -> str:
     """首跑录制：用与重演侧完全一致的参数把 n 根 bar 落成 journal。"""
     k = worker.Kernel(initial_cash=100_000.0, interval="1m")
-    k.add_strategy(AlwaysBuy(), symbol="BTC/USDT")
+    k.add_strategy(AlwaysBuy(), instrument_id="BTCUSDT.BINANCE")
     journal = str(tmp_path / "live.journal")
     result = k.run(
-        bars_by_symbol={"BTC/USDT": _bars(100.0, 1.0, n)},
+        bars_by_instrument_id={"BTCUSDT.BINANCE": _bars(100.0, 1.0, n)},
         journal_path=journal,
     )
     assert result.n_bars == n
@@ -70,7 +70,7 @@ def test_read_manifest_missing_file_rejected(tmp_path):
 def test_resume_replay_snapshot_shape(tmp_path):
     journal = _record_journal(tmp_path)
     rec = worker.LiveRecovery(initial_cash=100_000.0, interval="1m")
-    rec.add_strategy(AlwaysBuy(), symbol="BTC/USDT")
+    rec.add_strategy(AlwaysBuy(), instrument_id="BTCUSDT.BINANCE")
 
     snap = rec.resume(journal)
     # 纯行情 journal：无 venue 回报 → 无成交 → 空仓、现金 = 入金
@@ -84,7 +84,7 @@ def test_resume_replay_snapshot_shape(tmp_path):
 def test_resume_and_guard_pass_clean_reconcile(tmp_path):
     journal = _record_journal(tmp_path)
     rec = worker.LiveRecovery(initial_cash=100_000.0, interval="1m")
-    rec.add_strategy(AlwaysBuy(), symbol="BTC/USDT")
+    rec.add_strategy(AlwaysBuy(), instrument_id="BTCUSDT.BINANCE")
     snap = rec.resume(journal)
 
     venue = {"positions": {}, "cash": 100_000.0, "fill_ids": []}
@@ -99,17 +99,21 @@ def test_resume_and_guard_pass_clean_reconcile(tmp_path):
 def test_resume_guard_rejects_position_break(tmp_path):
     journal = _record_journal(tmp_path)
     rec = worker.LiveRecovery(initial_cash=100_000.0, interval="1m")
-    rec.add_strategy(AlwaysBuy(), symbol="BTC/USDT")
+    rec.add_strategy(AlwaysBuy(), instrument_id="BTCUSDT.BINANCE")
     snap = rec.resume(journal)
 
     # 交易所在崩溃窗口内开了仓：持仓 break → 门禁拒绝自动续跑
-    venue = {"positions": {"BTC/USDT": 1.5}, "cash": 100_000.0, "fill_ids": []}
+    venue = {
+        "positions": {"BTCUSDT.BINANCE": 1.5},
+        "cash": 100_000.0,
+        "fill_ids": [],
+    }
     report = worker.reconcile(snap, venue)
     assert len(report["position_breaks"]) == 1
-    assert report["position_breaks"][0]["instrument"] == "BTC/USDT"
+    assert report["position_breaks"][0]["instrument"] == "BTCUSDT.BINANCE"
     assert report["position_breaks"][0]["local"] == pytest.approx(0.0)
     assert report["position_breaks"][0]["venue"] == pytest.approx(1.5)
-    assert report["frozen_instruments"] == ["BTC/USDT"]
+    assert report["frozen_instruments"] == ["BTCUSDT.BINANCE"]
     with pytest.raises(ValueError, match="恢复门禁"):
         worker.resume_guard(report)
 
@@ -164,7 +168,7 @@ def test_resume_without_strategy_rejected(tmp_path):
 
 def test_resume_missing_file_rejected(tmp_path):
     rec = worker.LiveRecovery()
-    rec.add_strategy(AlwaysBuy(), symbol="BTC/USDT")
+    rec.add_strategy(AlwaysBuy(), instrument_id="BTCUSDT.BINANCE")
     with pytest.raises(ValueError, match="读取 journal 失败"):
         rec.resume(str(tmp_path / "nope.journal"))
 
@@ -179,6 +183,6 @@ def test_resume_corrupt_journal_rejected(tmp_path):
         f.writelines(lines)
 
     rec = worker.LiveRecovery(initial_cash=100_000.0, interval="1m")
-    rec.add_strategy(AlwaysBuy(), symbol="BTC/USDT")
+    rec.add_strategy(AlwaysBuy(), instrument_id="BTCUSDT.BINANCE")
     with pytest.raises(ValueError, match="读取 journal 失败"):
         rec.resume(journal)

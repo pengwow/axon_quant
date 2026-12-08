@@ -20,10 +20,14 @@ use thiserror::Error;
 
 use crate::types::Fill;
 
-/// 单个 symbol 的持仓状态
+/// 单个统一合约的持仓状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
-    pub symbol: String,
+    /// 统一合约身份；恢复旧 journal/snapshot 时允许读到历史 symbol 键。
+    // 仅用于兼容历史 JSON：新序列化只输出 instrument_id。旧值可能是
+    // BTC-USDT/BTC/USDT，恢复时原样保留，不能凭空补默认 venue。
+    #[serde(alias = "symbol")]
+    pub instrument_id: String,
     /// 净持仓:正=多,负=空
     pub quantity: Decimal,
     /// 加权平均成本(空头为开仓均价)
@@ -157,7 +161,7 @@ impl Portfolio {
         self.positions = snap
             .positions
             .into_iter()
-            .map(|p| (p.symbol.clone(), p))
+            .map(|p| (p.instrument_id.clone(), p))
             .collect();
     }
 
@@ -225,8 +229,7 @@ impl Portfolio {
             .positions
             .entry(fill.instrument_id.clone())
             .or_insert(Position {
-                // Position 键仍叫 symbol:持仓簿的 symbol 命名不在本次 Fill 改名范围
-                symbol: fill.instrument_id.clone(),
+                instrument_id: fill.instrument_id.clone(),
                 quantity: Decimal::ZERO,
                 avg_price: Decimal::ZERO,
                 realized_pnl: Decimal::ZERO,
@@ -629,13 +632,34 @@ mod tests {
     }
 
     #[test]
+    fn position_serde_accepts_legacy_symbol_only_on_read() {
+        let position = Position {
+            instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+            quantity: dec!(1),
+            avg_price: dec!(50000),
+            realized_pnl: dec!(0),
+            updated_at: Utc::now(),
+        };
+        let value = serde_json::to_value(&position).unwrap();
+        assert_eq!(value["instrument_id"], "BTCUSDT-PERP.BINANCE");
+        assert!(value.get("symbol").is_none());
+
+        let mut legacy = value;
+        let object = legacy.as_object_mut().unwrap();
+        object.remove("instrument_id");
+        object.insert("symbol".into(), serde_json::json!("BTC-USDT"));
+        let restored: Position = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.instrument_id, "BTC-USDT");
+    }
+
+    #[test]
     fn apply_fill_empty_portfolio_initializes_position() {
         let mut p = Portfolio::new();
         // 10 * 50000 = 500000 需要 deposit 足够 USDT
         p.deposit("USDT", dec!(1_000_000));
         p.apply_fill(&usdt_fill("f1", 10, 5000000, 0)).unwrap();
         let pos = p.positions.get("BTC-USDT").expect("position initialized");
-        assert_eq!(pos.symbol, "BTC-USDT");
+        assert_eq!(pos.instrument_id, "BTC-USDT");
         assert_eq!(pos.quantity, dec!(10));
         assert_eq!(pos.avg_price, dec!(50000));
         assert_eq!(pos.realized_pnl, dec!(0));

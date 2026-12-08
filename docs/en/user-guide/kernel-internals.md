@@ -12,7 +12,7 @@ Whenever a batch of closed bars arrives, the kernel does not run a two-step "com
 Once a strategy emits an intent, order registration, matching and booking, and state transitions are no longer the strategy's business. In one sentence: the order lifecycle is taken over by the `ExecutionSink` and the execution / accounting layer behind it; the strategy only holds intents. Details in **§3 / §4**.
 
 **③ What does "event-driven" actually mean?**
-Not polling, and not placing orders directly inside strategy callbacks. In one sentence: "event-driven" means the main loop is advanced by the `EventQueue` on "bar closed" events, and hosts only emit intents for bars that have closed. The precise meaning is in **§5**.
+Not polling, and not manipulating orders or accounts directly inside strategy callbacks. In one sentence: the `EventQueue` advances the main loop; closed bars drive the primary decisions, while live tick/quote and order/fill reports may trigger optional callbacks, and all intents still go through the kernel and sink. The precise meaning is in **§5**.
 
 ## The Nine-Step Orchestration
 
@@ -101,13 +101,13 @@ These three are backed by layered guards: the kernel unit tests named above, the
 
 ### A Minimal Python Example: An Intent-Style Host
 
-The host contract on the Python side is thin: a custom strategy **needs no base class** — implement `decide(bar)` or `on_bar(bar)` returning a dict with `action_type` (`"buy"` / `"sell"` / `"hold"`) / `confidence` / `target_position`; the registration entry point is `kernel.add_strategy(strategy, name=None, symbol=None)`. The complete, runnable shape of that contract:
+The host contract on the Python side is thin: a custom strategy **needs no base class** — implement `decide(bar)` or `on_bar(bar)` returning a dict with `action_type` (`"buy"` / `"sell"` / `"hold"`) / `confidence` / `target_position`; the registration entry point is `kernel.add_strategy(strategy, name=None, instrument_id=None)`. The complete, runnable shape of that contract:
 
 ```python
 from axon_quant import worker
 
 class DualMAStrategy:
-    """Minimal host strategy: closed bar in, intent out. No order objects, no callbacks."""
+    """Minimal host strategy: closed bar in, intent out; no orders, no optional callbacks."""
 
     def __init__(self, fast=10, slow=30):
         self.fast, self.slow = fast, slow
@@ -126,13 +126,13 @@ class DualMAStrategy:
         return {"action_type": "sell", "confidence": 0.8, "target_position": 0.0}
 
 kernel = worker.Kernel(initial_cash=100_000.0)
-kernel.add_strategy(DualMAStrategy(), name="dual_ma", symbol="BTC/USDT")
-# For a bars_by_symbol construction example see the axon-worker section of modules.md; states_by_symbol is injected the same way
-result = kernel.run(bars_by_symbol={"BTC/USDT": bars})
-# Fill results are not delivered via callbacks: on the next on_bar, the bar plus the kernel-backfilled book (positions / equity) is the latest truth
+kernel.add_strategy(DualMAStrategy(), name="dual_ma", instrument_id="BTCUSDT.BINANCE")
+# For a bars_by_instrument_id example see modules.md; states_by_instrument_id uses the same keys
+result = kernel.run(bars_by_instrument_id={"BTCUSDT.BINANCE": bars})
+# This example does not implement on_fill: on the next on_bar, the bar plus the kernel-backfilled book (positions / equity) is the latest truth
 ```
 
-This example differs in viewpoint from the one in [strategy-development.md](strategy-development.md) — that one shows how to write a strategy, this one stresses the **host contract surface**: emit intents only, hold no orders, no callbacks. The example is deliberately minimal; for richer usage (RL / LLM hosts) see the `axon-worker` and `axon-strategy` sections of [modules.md](modules.md).
+This example differs in viewpoint from the one in [strategy-development.md](strategy-development.md) — that one shows how to write a strategy, this one stresses the **host contract surface**: emit intents only and hold no orders; the optional callbacks are left unimplemented here (empty by default). The example is deliberately minimal; for richer usage (RL / LLM hosts) see the `axon-worker` and `axon-strategy` sections of [modules.md](modules.md).
 
 ## The Kernel Owns the Order Lifecycle
 
@@ -159,15 +159,22 @@ pub trait StrategyHost: Send {
     /// Host name (for logging / diagnostics)
     fn name(&self) -> &str;
 
-    /// Decision entry point for bar-closed events
+    /// Decision entry point for bar-closed events (required)
     fn on_event(&mut self, ev: &BarClosedEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent>;
+
+    // The following all have default empty implementations (event foundation);
+    // existing bar strategies do not need to change:
+    // fn on_trade(&mut self, ev: &TradeEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent>;
+    // fn on_quote(&mut self, ev: &QuoteEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent>;
+    // fn on_order(&mut self, ev: &OrderEventView, ctx: &HostCtx) -> Vec<OrderIntent>;
+    // fn on_fill(&mut self, ev: &FillEventView, ctx: &HostCtx) -> Vec<OrderIntent>;
 }
 ```
 
 The signature reveals two things:
 
-- **The inputs are only the closed-bar event and a read-only book snapshot**: `&BarClosedEvent` is the decision trigger; `&HostCtx` (three read-only views — positions / equity / last price — back-filled after step 3, see §2) is the entire book information available to a decision. Nothing else.
-- **There is no order-receipt callback entry point**: the return value is `Vec<OrderIntent>` (pushing intents downstream); the trait has no `on_order_update` / `on_fill`-style methods. The trait docs also pin down two disciplines (verbatim): "`on_event` is called only on **bar-closed** events, once per bar"; "returning an **empty `Vec<OrderIntent>` means 'keep the last effective target'**, not close the position" — how the empty return ties into `resolve_hold` is in §2.
+- **Bar decisions still take only the closed-bar event and a read-only context**: `&BarClosedEvent` triggers `on_event`; `&HostCtx` carries positions / equity / last price / book snapshots / event time. Tick/quote and order reports go through separate optional callbacks and do not alter the bar main path.
+- **The bar-path disciplines are unchanged**: the return value is `Vec<OrderIntent>`; "`on_event` is called only on **bar-closed** events, once per bar" and "an **empty `Vec<OrderIntent>` means 'keep the last effective target'**, not close" still hold. The new `on_trade` / `on_quote` / `on_order` / `on_fill` methods default to empty implementations. Market-data callbacks fire only outside replay and when the instrument is attributable; Order/Fill callbacks fire after accounting and are suppressed during replay. Intents returned from callbacks use the same sink submission and counter; `SetTarget` still lands only at `finish_bar`.
 
 ### Five Lifecycle Stages and Their Owners
 
@@ -179,7 +186,7 @@ Split an order's journey from "idea" to "booked" and the five stages are owned a
 | order placement | kernel | lands once in step 6 `finish_bar` (`SetTarget` only registers the target at submit time; rebalance happens uniformly at bar end) |
 | matching | sink (`BacktestSink` / `PaperSink` / `LiveSink`) | all mode differences are isolated inside implementations |
 | bookkeeping (positions / equity) | the engine inside `KernelCore` | invisible to the strategy side |
-| informing the strategy | next bar's `HostCtx` snapshot back-fill | not a callback |
+| informing the strategy | bar snapshot back-fill + optional event callbacks | `on_event` remains bar-driven; Order/Fill additionally go through `on_order`/`on_fill` after accounting (empty by default) |
 
 The matching and bookkeeping stages are not a documentation convention but a boundary written in source: the sink module comment (`crates/axon-kernel/src/sink.rs`) verbatim — "`ExecutionSink` is the sole exit from 'intent → fills/reports': the differences in matching fidelity across the backtest / paper / live tiers all converge inside implementations; the main loop is unaware"; and `KernelCore` (`crates/axon-kernel/src/core.rs`) is "the kernel-side proxy for the `BacktestEngine`", its module comment verbatim — "the kernel itself does **no bookkeeping** — matching, cash, positions, margin, and funding fees are all reused from the `BacktestEngine`". The kernel itself adds only three pieces of orchestration state: forward-filled last prices, final effective targets, and liquidated-instrument snapshots.
 
@@ -189,7 +196,7 @@ This ownership table can be verified directly from the API surface. Scan `core.r
 
 Another common trading-engine paradigm hands order objects to strategies: the engine pushes receipt events (submitted / partially filled / fully filled / rejected) to the strategy as callbacks; the order state machine is self-recorded and self-managed by the strategy, so execution details become part of strategy code. This kernel chose the intent-style contract: the strategy states a target, the kernel answers for the account — the reasons are in §4.
 
-## Why Strategies Get No Callbacks
+## Why Bar Decisions Dominate and Callbacks Stay Auxiliary
 
 ### Reason 1: AI Strategies Are Not Consumers of Order Events
 
@@ -215,10 +222,10 @@ The shrinkage has type-level evidence too: what a strategy can express is narrow
 
 ### The Cost and the Boundary
 
-The trade-off is not free: the intent-style contract gives up the ability to "react immediately to fill events". Actions that only make sense within a bar — market-making repricing, iceberg replenishment — must wait for the next bar's decision or be approximated with a limit-price intent (`OrderSpec.price`). How large is the cost? Two cases:
+The trade-off is not free: bar decisions remain the main path, but the kernel now offers optional read-only `on_trade` / `on_quote` / `on_order` / `on_fill` callbacks (empty by default, suppressed during replay). Intents returned by callbacks go through the same submission and risk checks, and callback `SetTarget` requests are deferred to bar end. Market-making repricing, book features, and fill reactions are therefore possible without taking over the order state machine. The boundary: callbacks must not hold or mutate order objects, keep a second OMS, or bypass the kernel to change positions; tick/quote callbacks are live/paper only, and historical tick replay is out of scope.
 
-- **When the bar period equals the decision period** (this repository's default shape), the cost is roughly zero — decisions already happen after bar close, and the real-timing gap between "react on the next bar" and the callback paradigm is bounded within a single bar;
-- **Intra-bar triggers** (tick-level repricing, order-book event driving) are genuinely the boundary of the intent-style contract. That path belongs to the future extension direction of the kernel and bookkeeping layer, not to strategy-layer permissions — only by sinking into the kernel can the four reasons above be preserved.
+- **When the bar period equals the decision period** (this repository's default shape), the cost for bar-target decisions is roughly zero — decisions already happen after bar close;
+- **Intra-bar triggers** (tick-level repricing, book-event driving) use those optional callbacks, while orders and accounting remain owned by the kernel/sink. Strategies requiring deep historical books, L3 tick matching, or synchronous rebalancing inside a callback still exceed the current contract.
 
 ## The Layered Meaning of "Event-Driven"
 
@@ -233,9 +240,9 @@ The trade-off is not free: the intent-style contract gives up the ability to "re
 | ADR 0001 (`docs/zh/adr/0001-rust-as-core-language.md`) | "AXON is an event-driven trading engine with extreme requirements on latency, throughput, and memory safety" | same as above |
 | — | **scheduling layer ✔** | the `EventQueue` binary heap driving by timestamp (a frame assembles into a full `GridFrame` before a lifecycle pass triggers) + journal deterministic replay + resume reconciliation |
 | — | **matching layer ✔** | the `BacktestEngine` order-event main loop of `crates/axon-backtest` (`order_submitted` / `order_cancelled` / `order_modified` / `fill`) |
-| — | **strategy layer = a deliberate trade-off** | bar-level target decisions (`on_bar → OrderIntent`), no subscription to order receipts; reasons in §4 |
+| — | **strategy layer = a deliberate trade-off** | primarily bar-level target decisions (`on_bar → OrderIntent`), with optional read-only tick/quote/order/fill callbacks; the kernel still owns the order state machine; reasons in §4 |
 
-This mapping is not this page's own interpretation — the README's own strategy-paradigm note already spells it out (English README verbatim): "the event-driven design lives in the scheduling layer (EventQueue main loop + deterministic journal replay) and the matching layer (`BacktestEngine` order events). Order lifecycle is managed by the kernel and not exposed to strategy callbacks." The same position as §3 / §4.
+This mapping agrees with the README's strategy-paradigm note: the event-driven design lives in the scheduling layer (EventQueue main loop + deterministic journal replay) and the matching layer (`BacktestEngine` order events). The kernel owns the order lifecycle and accounting; strategies receive read-only event views and return intents. The same position as §3 / §4.
 
 ### Relation to the Project's Own Evolution
 

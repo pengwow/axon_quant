@@ -49,7 +49,7 @@ impl OrderManager {
         for position in positions {
             portfolio
                 .positions
-                .insert(position.symbol.clone(), position);
+                .insert(position.instrument_id.clone(), position);
         }
     }
 
@@ -528,7 +528,7 @@ mod tests {
         // portfolio 是持仓模型：卖单开空仓 -0.1，不动现金里的 BTC
         let positions = oms.snapshot_positions();
         assert_eq!(positions.len(), 1);
-        assert_eq!(positions[0].symbol, "BTC-USDT");
+        assert_eq!(positions[0].instrument_id, "BTC-USDT");
         assert_eq!(positions[0].quantity, dec!(-0.1));
     }
 
@@ -718,7 +718,7 @@ mod tests {
 
         let positions = oms.snapshot_positions();
         assert_eq!(positions.len(), 1);
-        assert_eq!(positions[0].symbol, "BTC-USDT");
+        assert_eq!(positions[0].instrument_id, "BTC-USDT");
         assert_eq!(positions[0].quantity, dec!(0.5));
         assert_eq!(positions[0].avg_price, dec!(50000));
     }
@@ -897,7 +897,7 @@ mod tests {
         let oms = OrderManager::new();
         oms.deposit("USDT", dec!(10_000));
         oms.seed_initial_positions(vec![Position {
-            symbol: "BTC/USDT".into(),
+            instrument_id: "BTC/USDT".into(),
             quantity: dec!(-0.5),
             avg_price: dec!(100.25),
             realized_pnl: Decimal::ZERO,
@@ -906,7 +906,7 @@ mod tests {
 
         let positions = oms.snapshot_positions();
         assert_eq!(positions.len(), 1);
-        assert_eq!(positions[0].symbol, "BTC/USDT");
+        assert_eq!(positions[0].instrument_id, "BTC/USDT");
         assert_eq!(positions[0].quantity, dec!(-0.5));
         assert_eq!(positions[0].avg_price, dec!(100.25));
         // cash 不受注入影响（基线由 deposit 单独钉住）
@@ -918,7 +918,7 @@ mod tests {
     fn seed_initial_positions_overwrites_same_symbol() {
         let oms = OrderManager::new();
         let make = |quantity: Decimal| Position {
-            symbol: "BTC/USDT".into(),
+            instrument_id: "BTC/USDT".into(),
             quantity,
             avg_price: dec!(100),
             realized_pnl: Decimal::ZERO,

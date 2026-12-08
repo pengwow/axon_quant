@@ -166,6 +166,15 @@ impl StreamingStrategy for SmaCrossover {
                         axon_core::types::Quantity::from_f64(0.1),
                         axon_core::order::TimeInForce::IOC,
                     ),
+                    Instrument::Equity(e) => Order::equity(
+                        self.next_order_id,
+                        e.symbol.clone(),
+                        e.currency.clone(),
+                        axon_core::market::Side::Buy,
+                        limit,
+                        axon_core::types::Quantity::from_f64(100.0),
+                        axon_core::order::TimeInForce::IOC,
+                    ),
                 };
                 self.next_order_id += 1;
                 vec![StrategyAction::Submit(order)]

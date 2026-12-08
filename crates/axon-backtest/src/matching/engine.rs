@@ -67,6 +67,31 @@ pub trait MatchingEngine: Send + Sync {
     /// 返回 `(bids, asks)`，买单按价格降序，卖单按价格升序。
     fn depth(&self, levels: usize) -> (Vec<OrderBookLevel>, Vec<OrderBookLevel>);
 
+    /// 按统一 instrument_id 查询单个合约的盘口深度。
+    ///
+    /// 全局 [`Self::depth`] 在多品种 L1 中会聚合所有 book，不能用来估算
+    /// 某只股票的买入成本。不支持按 ID 查询的实现返回空盘口，调用方回退
+    /// 到 bar 判定价；这不影响只使用全局深度的既有市场。
+    fn depth_for_id(
+        &self,
+        instrument_id: &str,
+        levels: usize,
+    ) -> (Vec<OrderBookLevel>, Vec<OrderBookLevel>) {
+        let _ = (instrument_id, levels);
+        (Vec::new(), Vec::new())
+    }
+
+    /// 查询活跃委托的剩余数量。
+    ///
+    /// - `Some(qty)`：撮合器明确给出剩余量；0 表示已成交/已撤销/不在簿中。
+    /// - `None`：实现无法查询（例如 Python 自定义撮合桥未提供状态方法）。
+    ///
+    /// A 股现金/持仓预留对 `None` 按订单原始数量保守保留，绝不能当成 0。
+    fn active_order_remaining(&self, order_id: u64) -> Option<f64> {
+        let _ = order_id;
+        None
+    }
+
     /// 当前活跃订单数
     fn active_order_count(&self) -> usize;
 
@@ -93,8 +118,13 @@ pub trait MatchingEngine: Send + Sync {
     /// # 参数
     ///
     /// - `_instrument`:要清空的 instrument(L1 路由到对应 book)
-    fn clear_book_for(&mut self, _instrument: &Instrument) {
-        // 默认 no-op;L1 引擎 override 实现真正的 per-instrument 清空
+    fn clear_book_for(&mut self, instrument: &Instrument) {
+        self.clear_book_for_id(&instrument.legacy_routing_id());
+    }
+
+    /// 按统一 ID 清空指定合约簿；需要分簿的实现应覆盖。
+    fn clear_book_for_id(&mut self, instrument_id: &str) {
+        let _ = instrument_id;
     }
 
     /// 在订单簿两侧播种虚拟流动性(回测辅助,默认 no-op)
@@ -135,6 +165,29 @@ pub trait MatchingEngine: Send + Sync {
         // ponytail:默认 no-op 实现,适配 L2/L3/自定义撮合引擎。
         // 真正支持的实现(L1)需要 override 此方法。
         next_id
+    }
+
+    /// 按统一 ID 播种；默认构造 legacy 规格并委托旧方法，L1/L2/L3 覆盖。
+    #[allow(clippy::too_many_arguments)]
+    fn seed_liquidity_for_id(
+        &mut self,
+        instrument_id: &str,
+        mid_price: f64,
+        half_spread: f64,
+        depth_levels: usize,
+        size_per_level: f64,
+        instrument: Instrument,
+        next_id: u64,
+    ) -> u64 {
+        let _ = instrument_id;
+        self.seed_liquidity(
+            mid_price,
+            half_spread,
+            depth_levels,
+            size_per_level,
+            instrument,
+            next_id,
+        )
     }
 }
 
@@ -237,7 +290,7 @@ impl L1Book {
     fn match_against_asks(
         book: &mut L1Book,
         taker: &mut Order,
-        taker_instrument: &Instrument,
+        taker_instrument_id: &str,
         trade_sequence: &AtomicU64,
         tracker: &mut PartialFillTracker,
     ) -> Vec<MatchFill> {
@@ -302,7 +355,7 @@ impl L1Book {
 
                 // 0.8.0 Phase 3.2:push fill 记录到 PartialFillTracker
                 // (taker 链 + maker 链同时记录)
-                tracker.track_fill(fills.last().expect("just pushed"), taker_instrument);
+                tracker.track_fill_for_id(fills.last().expect("just pushed"), taker_instrument_id);
 
                 // 更新 taker 已成交量
                 taker.filled_quantity =
@@ -344,7 +397,7 @@ impl L1Book {
     fn match_against_bids(
         book: &mut L1Book,
         taker: &mut Order,
-        taker_instrument: &Instrument,
+        taker_instrument_id: &str,
         trade_sequence: &AtomicU64,
         tracker: &mut PartialFillTracker,
     ) -> Vec<MatchFill> {
@@ -412,7 +465,8 @@ impl L1Book {
                     fills.push(fill);
 
                     // 0.8.0 Phase 3.2:push fill 记录到 PartialFillTracker
-                    tracker.track_fill(fills.last().expect("just pushed"), taker_instrument);
+                    tracker
+                        .track_fill_for_id(fills.last().expect("just pushed"), taker_instrument_id);
 
                     // 更新 taker 已成交量
                     taker.filled_quantity =
@@ -457,7 +511,7 @@ impl L1Book {
 /// 共享,持久化 per-order fill 链(详见 [`super::tracker`])。
 pub struct L1MatchingEngine {
     /// 每个 instrument 一个 book
-    books: HashMap<Instrument, L1Book>,
+    books: HashMap<String, L1Book>,
     /// 成交序列号(单调递增,跨 instrument 共享)
     trade_sequence: AtomicU64,
     /// per-order fill 链追踪器(0.8.0 Phase 3.2)
@@ -504,23 +558,38 @@ impl L1MatchingEngine {
         self.trade_sequence.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// 按 instrument 路由的最优买价
+    /// 按统一 ID 路由的最优买价。
+    pub fn best_bid_for_id(&self, instrument_id: &str) -> Option<Price> {
+        self.books.get(instrument_id).and_then(|b| b.best_bid())
+    }
+
+    /// 按统一 ID 路由的最优卖价。
+    pub fn best_ask_for_id(&self, instrument_id: &str) -> Option<Price> {
+        self.books.get(instrument_id).and_then(|b| b.best_ask())
+    }
+
+    /// 旧 Rust 规格便捷查询。
     pub fn best_bid_for(&self, instrument: &Instrument) -> Option<Price> {
-        self.books.get(instrument).and_then(|b| b.best_bid())
+        self.best_bid_for_id(&instrument.legacy_routing_id())
     }
 
-    /// 按 instrument 路由的最优卖价
+    /// 旧 Rust 规格便捷查询。
     pub fn best_ask_for(&self, instrument: &Instrument) -> Option<Price> {
-        self.books.get(instrument).and_then(|b| b.best_ask())
+        self.best_ask_for_id(&instrument.legacy_routing_id())
     }
 
-    /// Phase 3.2 新增:取指定 instrument 的 book(只读)
+    /// 按统一 ID 取 book（只读）。
+    pub fn book_for_id(&self, instrument_id: &str) -> Option<&L1Book> {
+        self.books.get(instrument_id)
+    }
+
+    /// 旧 Rust 规格便捷查询。
     pub fn book_for(&self, instrument: &Instrument) -> Option<&L1Book> {
-        self.books.get(instrument)
+        self.book_for_id(&instrument.legacy_routing_id())
     }
 
-    /// Phase 3.2 新增:遍历所有 instrument 的 book(用于多 asset 聚合)
-    pub fn iter_books(&self) -> impl Iterator<Item = (&Instrument, &L1Book)> {
+    /// 遍历 `(instrument_id, book)`，供 L3 聚合使用。
+    pub fn iter_books(&self) -> impl Iterator<Item = (&String, &L1Book)> {
         self.books.iter()
     }
 
@@ -663,7 +732,10 @@ impl L1MatchingEngine {
             return next_id;
         }
         // T3.2:路由到对应 instrument 的 L1Book(自动创建)
-        let book = self.books.entry(instrument.clone()).or_default();
+        let book = self
+            .books
+            .entry(instrument.legacy_routing_id())
+            .or_default();
         let mut id = next_id;
         // 卖盘：ask 在 mid 之上，按 spread 阶梯递增
         for level in 1..=depth_levels {
@@ -760,9 +832,9 @@ impl MatchingEngine for L1MatchingEngine {
         // 激活订单：Created -> Pending
         let _ = taker.activate();
 
-        // 2. 路由到对应 instrument 的 book(自动创建)
-        let instrument = taker.instrument.clone();
-        let book = self.books.entry(instrument).or_default();
+        // 2. 按订单显式 ID 选簿；同一 Instrument 规格的不同 venue 不共享。
+        let instrument_id = taker.instrument_id.clone();
+        let book = self.books.entry(instrument_id.clone()).or_default();
 
         // 3. FOK 预检：若 FOK 无法全部成交，直接拒收
         if taker.time_in_force == TimeInForce::FOK && !Self::check_fok_fillable(book, &taker) {
@@ -788,24 +860,23 @@ impl MatchingEngine for L1MatchingEngine {
         //    `(book, taker, taker_instrument, trade_sequence, tracker)` 五个
         //    独立借用,因此可以同时持有 `self.books` / `self.trade_sequence`
         //    / `self.tracker` 而无 borrow-check 冲突。
-        let taker_instrument = taker.instrument.clone();
         let fills = match taker.side {
             Side::Buy => {
-                let book = self.books.get_mut(&taker.instrument).unwrap();
+                let book = self.books.get_mut(&instrument_id).unwrap();
                 L1Book::match_against_asks(
                     book,
                     &mut taker,
-                    &taker_instrument,
+                    &instrument_id,
                     &self.trade_sequence,
                     &mut self.tracker,
                 )
             }
             Side::Sell => {
-                let book = self.books.get_mut(&taker.instrument).unwrap();
+                let book = self.books.get_mut(&instrument_id).unwrap();
                 L1Book::match_against_bids(
                     book,
                     &mut taker,
-                    &taker_instrument,
+                    &instrument_id,
                     &self.trade_sequence,
                     &mut self.tracker,
                 )
@@ -831,7 +902,7 @@ impl MatchingEngine for L1MatchingEngine {
 
         // 6. 挂单(move taker 避免 clone)
         if to_insert && !is_filled && taker.can_cancel() {
-            let book = self.books.get_mut(&taker.instrument).unwrap();
+            let book = self.books.get_mut(&instrument_id).unwrap();
             book.insert_passive(taker);
         }
 
@@ -940,6 +1011,58 @@ impl MatchingEngine for L1MatchingEngine {
         (bid_levels, ask_levels)
     }
 
+    fn depth_for_id(
+        &self,
+        instrument_id: &str,
+        levels: usize,
+    ) -> (Vec<OrderBookLevel>, Vec<OrderBookLevel>) {
+        let Some(book) = self.books.get(instrument_id) else {
+            return (Vec::new(), Vec::new());
+        };
+        let bids = book
+            .bids
+            .iter()
+            .rev()
+            .take(levels)
+            .map(|(price, orders)| OrderBookLevel {
+                price: *price,
+                quantity: sum_remaining(orders),
+                order_count: orders.iter().filter(|o| !o.status.is_terminal()).count(),
+            })
+            .collect();
+        let asks = book
+            .asks
+            .iter()
+            .take(levels)
+            .map(|(price, orders)| OrderBookLevel {
+                price: *price,
+                quantity: sum_remaining(orders),
+                order_count: orders.iter().filter(|o| !o.status.is_terminal()).count(),
+            })
+            .collect();
+        (bids, asks)
+    }
+
+    fn active_order_remaining(&self, order_id: u64) -> Option<f64> {
+        for book in self.books.values() {
+            let Some((side, price)) = book.order_index.get(&order_id) else {
+                continue;
+            };
+            let orders = match side {
+                Side::Buy => book.bids.get(price),
+                Side::Sell => book.asks.get(price),
+            };
+            if let Some(orders) = orders
+                && let Some(order) = orders.iter().find(|order| order.id == order_id)
+                && !order.status.is_terminal()
+            {
+                return Some(order.remaining_quantity().as_f64());
+            }
+            return Some(0.0);
+        }
+        Some(0.0)
+    }
+
     /// T3.2 改:跨 book 聚合 active_order_count
     fn active_order_count(&self) -> usize {
         self.books.values().map(|b| b.active_order_count()).sum()
@@ -965,10 +1088,14 @@ impl MatchingEngine for L1MatchingEngine {
     /// 0.8.0 Phase 3.2 增:`tracker.clear_for_instrument` 同步清该 instrument
     /// 关联的 fill 链(spot seed 不应清掉 perp 的 fill 链)。
     fn clear_book_for(&mut self, instrument: &Instrument) {
-        if let Some(book) = self.books.get_mut(instrument) {
+        self.clear_book_for_id(&instrument.legacy_routing_id());
+    }
+
+    fn clear_book_for_id(&mut self, instrument_id: &str) {
+        if let Some(book) = self.books.get_mut(instrument_id) {
             book.clear();
         }
-        self.tracker.clear_for_instrument(instrument);
+        self.tracker.clear_for_instrument_id(instrument_id);
     }
 
     /// trait 适配:委托给 `L1MatchingEngine::seed_liquidity` inherent 方法
@@ -990,6 +1117,70 @@ impl MatchingEngine for L1MatchingEngine {
             instrument,
             next_id,
         )
+    }
+
+    fn seed_liquidity_for_id(
+        &mut self,
+        instrument_id: &str,
+        mid_price: f64,
+        half_spread: f64,
+        depth_levels: usize,
+        size_per_level: f64,
+        instrument: Instrument,
+        next_id: u64,
+    ) -> u64 {
+        // 必须保持旧播种顺序：先全部 ask，再全部 bid，直接挂入簿且不进入
+        // submit 的成交/统计路径。否则订单 ID 与 maker 队列顺序都会变化。
+        if mid_price <= 0.0 || half_spread <= 0.0 || depth_levels == 0 || size_per_level <= 0.0 {
+            return next_id;
+        }
+        let book = self.books.entry(instrument_id.to_string()).or_default();
+        let mut id = next_id;
+        for level in 1..=depth_levels {
+            let ask_price = mid_price + half_spread * level as f64;
+            if ask_price <= 0.0 {
+                continue;
+            }
+            let mut order = build_leg_order(
+                id,
+                &instrument,
+                Side::Sell,
+                OrderType::Limit {
+                    price: Price::from_f64(ask_price),
+                },
+                Quantity::from_f64(size_per_level),
+                TimeInForce::GTC,
+            );
+            order.instrument_id = instrument_id.to_string();
+            order
+                .activate()
+                .expect("seed_liquidity 构造的 Order 必为 Created 状态,activate 不该失败");
+            book.insert_passive(order);
+            id += 1;
+        }
+        for level in 1..=depth_levels {
+            let bid_price = mid_price - half_spread * level as f64;
+            if bid_price <= 0.0 {
+                break;
+            }
+            let mut order = build_leg_order(
+                id,
+                &instrument,
+                Side::Buy,
+                OrderType::Limit {
+                    price: Price::from_f64(bid_price),
+                },
+                Quantity::from_f64(size_per_level),
+                TimeInForce::GTC,
+            );
+            order.instrument_id = instrument_id.to_string();
+            order
+                .activate()
+                .expect("seed_liquidity 构造的 Order 必为 Created 状态,activate 不该失败");
+            book.insert_passive(order);
+            id += 1;
+        }
+        id
     }
 }
 
@@ -1025,6 +1216,37 @@ mod tests {
     }
 
     #[test]
+    fn seed_books_with_same_spec_different_ids_remain_isolated() {
+        let mut engine = L1MatchingEngine::new();
+        let instrument = Instrument::Spot(SpotInstrument {
+            base: Symbol::from("BTC"),
+            quote: Symbol::from("USDT"),
+        });
+        let mut next_id = 1;
+        for (id, mid) in [("BTCUSDT.BINANCE", 100.0), ("BTCUSDT.OKX", 200.0)] {
+            next_id =
+                engine.seed_liquidity_for_id(id, mid, 1.0, 1, 2.0, instrument.clone(), next_id);
+        }
+
+        assert_eq!(
+            engine.best_bid_for_id("BTCUSDT.BINANCE"),
+            Some(Price::from_f64(99.0))
+        );
+        assert_eq!(
+            engine.best_ask_for_id("BTCUSDT.BINANCE"),
+            Some(Price::from_f64(101.0))
+        );
+        assert_eq!(
+            engine.best_bid_for_id("BTCUSDT.OKX"),
+            Some(Price::from_f64(199.0))
+        );
+        assert_eq!(
+            engine.best_ask_for_id("BTCUSDT.OKX"),
+            Some(Price::from_f64(201.0))
+        );
+    }
+
+    #[test]
     fn test_engine_creation() {
         let engine = L1MatchingEngine::new();
         assert!(engine.best_bid().is_none());
@@ -1056,15 +1278,15 @@ mod tests {
         // 同 id 对手也应被跳过,绝不与自身成交
         let mut book = L1Book::default();
         let sell = make_limit_order(42, Side::Sell, 100.0, 1.0, 1_000);
-        let instrument = sell.instrument.clone();
         book.insert_passive(sell);
 
         // taker 与簿内卖单同 id(异常路径)
         let mut taker = make_limit_order(42, Side::Buy, 100.0, 1.0, 2_000);
         let seq = AtomicU64::new(1);
         let mut tracker = PartialFillTracker::new();
+        let instrument_id = taker.instrument_id.clone();
         let fills =
-            L1Book::match_against_asks(&mut book, &mut taker, &instrument, &seq, &mut tracker);
+            L1Book::match_against_asks(&mut book, &mut taker, &instrument_id, &seq, &mut tracker);
         assert!(fills.is_empty());
         assert_eq!(taker.remaining_quantity(), Quantity::from_f64(1.0));
     }

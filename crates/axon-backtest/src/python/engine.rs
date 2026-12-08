@@ -391,6 +391,23 @@ impl PyBacktestEngine {
         Ok(())
     }
 
+    /// 按完整 instrument_id 开始单 leg bar，并保留结构化合约规格。
+    #[pyo3(signature = (instrument_id, price, instrument))]
+    fn begin_bar_for_id(
+        &mut self,
+        _py: Python<'_>,
+        instrument_id: String,
+        price: f64,
+        instrument: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let instrument_id = axon_core::InstrumentId::new(&instrument_id)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .to_string();
+        let inst = super::types::parse_instrument(instrument.cast::<PyDict>()?)?;
+        self.inner.begin_bar_for_id(&instrument_id, price, inst);
+        Ok(())
+    }
+
     /// 0.7.0 新增,0.7.1 修正:多 leg 同 bar seed(spot + perp 套利场景)
     ///
     /// 在同一根 bar 内对多个 instrument 同时 seed liquidity,常用于 delta-neutral
@@ -440,6 +457,43 @@ impl PyBacktestEngine {
             parsed.push((inst, price));
         }
         self.inner.begin_bar_multi(parsed);
+        Ok(())
+    }
+
+    /// 同 `begin_bar_multi`，但每个 leg 显式携带完整 `instrument_id`。
+    ///
+    /// legs 为 `[(instrument_id, instrument_dict, price), ...]`。同 raw 的
+    /// spot/perp 或不同 venue 必须走这里，避免 legacy BASE/QUOTE 键合并持仓。
+    #[pyo3(signature = (legs))]
+    fn begin_bar_multi_for_id(&mut self, legs: &Bound<'_, PyList>) -> PyResult<()> {
+        let mut parsed: Vec<(String, axon_core::types::Instrument, f64)> =
+            Vec::with_capacity(legs.len());
+        for item in legs.iter() {
+            let tuple: &Bound<'_, PyTuple> = item.cast().map_err(|_| {
+                PyValueError::new_err(
+                    "begin_bar_multi_for_id legs must be (instrument_id, instrument_dict, price) tuples",
+                )
+            })?;
+            if tuple.len() != 3 {
+                return Err(PyValueError::new_err(format!(
+                    "begin_bar_multi_for_id leg must have len=3, got {}",
+                    tuple.len()
+                )));
+            }
+            let instrument_id: String = tuple.get_item(0)?.extract()?;
+            let instrument_id = axon_core::InstrumentId::new(&instrument_id)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+                .to_string();
+            let inst = super::types::parse_instrument(
+                tuple
+                    .get_item(1)?
+                    .cast::<PyDict>()
+                    .map_err(|_| PyValueError::new_err("leg instrument must be a dict"))?,
+            )?;
+            let price: f64 = tuple.get_item(2)?.extract()?;
+            parsed.push((instrument_id, inst, price));
+        }
+        self.inner.begin_bar_multi_for_id(parsed);
         Ok(())
     }
 
@@ -578,6 +632,24 @@ impl PyBacktestEngine {
         Ok(())
     }
 
+    /// 按完整 instrument_id 设置目标仓位；规格仍由 instrument dict 提供。
+    #[pyo3(signature = (instrument_id, instrument, target))]
+    fn set_target_position_for_id(
+        &mut self,
+        _py: Python<'_>,
+        instrument_id: String,
+        instrument: &Bound<'_, PyAny>,
+        target: f64,
+    ) -> PyResult<()> {
+        let instrument_id = axon_core::InstrumentId::new(&instrument_id)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .to_string();
+        let inst = super::types::parse_instrument(instrument.cast::<PyDict>()?)?;
+        self.inner
+            .set_target_position_for_id(&instrument_id, inst, target);
+        Ok(())
+    }
+
     /// 查询某 leg 的目标仓位(0.5.0 新增)
     ///
     /// Returns:`None` 表示从未调过 `set_target_position`,否则返回目标值。
@@ -598,6 +670,15 @@ impl PyBacktestEngine {
     fn get_position(&self, _py: Python<'_>, instrument: &Bound<'_, PyAny>) -> PyResult<f64> {
         let inst = super::types::parse_instrument(instrument.cast::<PyDict>()?)?;
         Ok(self.inner.get_position(&inst))
+    }
+
+    /// 按完整 instrument_id 查询当前净持仓，不经过规格反查。
+    #[pyo3(signature = (instrument_id))]
+    fn get_position_for_id(&self, instrument_id: String) -> PyResult<f64> {
+        let instrument_id = axon_core::InstrumentId::new(&instrument_id)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .to_string();
+        Ok(self.inner.get_position_for_id(&instrument_id))
     }
 
     /// 推入 Mark 价格事件(0.5.0 新增)
@@ -621,6 +702,7 @@ impl PyBacktestEngine {
     ) -> PyResult<()> {
         let inst = super::types::parse_instrument(instrument.cast::<PyDict>()?)?;
         let mark = MarkEvent {
+            instrument_id: inst.legacy_routing_id(),
             instrument: inst,
             mark_price: Price::from_f64(price),
             timestamp: Timestamp::from_nanos(timestamp_ns),
@@ -660,6 +742,31 @@ impl PyBacktestEngine {
     ) -> PyResult<()> {
         let inst = super::types::parse_instrument(instrument.cast::<PyDict>()?)?;
         self.inner.push_funding(
+            inst,
+            funding_rate,
+            mark_price,
+            Timestamp::from_nanos(timestamp_ns),
+        );
+        Ok(())
+    }
+
+    /// 按完整 instrument_id 推送 funding，避免同 raw 的 spot/perp 共用结算键。
+    #[pyo3(signature = (instrument_id, instrument, funding_rate, mark_price, timestamp_ns))]
+    fn push_funding_for_id(
+        &mut self,
+        _py: Python<'_>,
+        instrument_id: String,
+        instrument: &Bound<'_, PyAny>,
+        funding_rate: f64,
+        mark_price: f64,
+        timestamp_ns: i64,
+    ) -> PyResult<()> {
+        let instrument_id = axon_core::InstrumentId::new(&instrument_id)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .to_string();
+        let inst = super::types::parse_instrument(instrument.cast::<PyDict>()?)?;
+        self.inner.push_funding_for_id(
+            &instrument_id,
             inst,
             funding_rate,
             mark_price,
@@ -754,6 +861,7 @@ impl PyBacktestEngine {
     ) -> PyResult<PyRefMut<'py, Self>> {
         let inst = super::types::parse_instrument(instrument.cast::<PyDict>()?)?;
         let schedule = FundingSchedule {
+            instrument_id: inst.legacy_routing_id(),
             instrument: inst,
             interval_ns,
             fixed_rate,
@@ -925,6 +1033,7 @@ impl PyRunResult {
             let d = PyDict::new(py);
             d.set_item("timestamp_ns", fr.timestamp.nanos)?;
             d.set_item("instrument", instrument_to_tuple(py, &fr.instrument)?)?;
+            d.set_item("instrument_id", &fr.instrument_id)?;
             d.set_item("taker_order_id", fr.taker_order_id)?;
             d.set_item("maker_order_id", fr.maker_order_id)?;
             d.set_item(
@@ -1299,6 +1408,19 @@ fn instrument_to_tuple<'py>(py: Python<'py>, inst: &Instrument) -> PyResult<Boun
                 ],
             )
         }
+        // 股票：`("equity", symbol, currency, lot_size, t_plus_one)`
+        Instrument::Equity(e) => PyTuple::new(
+            py,
+            [
+                "equity".into_pyobject(py)?.into_any(),
+                e.symbol.as_str().into_pyobject(py)?.into_any(),
+                e.currency.as_str().into_pyobject(py)?.into_any(),
+                e.lot_size.into_pyobject(py)?.into_any(),
+                pyo3::types::PyBool::new(py, e.t_plus_one)
+                    .to_owned()
+                    .into_any(),
+            ],
+        ),
     }
 }
 

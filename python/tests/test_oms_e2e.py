@@ -100,8 +100,8 @@ def test_oms_native_submodule_accessible():
 
 def test_limit_order_factory_basic():
     """`limit_order` 构造限价单,字段正确。"""
-    order = limit_order("BTC-USDT", "Buy", 0.1, 50_000)
-    assert order.symbol == "BTC-USDT"
+    order = limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000)
+    assert order.instrument_id == "BTCUSDT.BINANCE"
     assert order.side == Side.Buy
     assert order.order_type == OrderType.Limit
     assert order.quantity == "0.1"
@@ -113,14 +113,14 @@ def test_limit_order_factory_basic():
 
 def test_limit_order_factory_with_idempotency_key():
     """`limit_order` 接受 idempotency_key。"""
-    order = limit_order("BTC-USDT", "Sell", 1, 50_000, idempotency_key="k1")
+    order = limit_order("BTCUSDT.BINANCE", "Sell", 1, 50_000, idempotency_key="k1")
     assert order.idempotency_key == "k1"
 
 
 def test_market_order_factory_basic():
     """`market_order` 构造市价单,price=0,order_type=Market。"""
-    order = market_order("ETH-USDT", "Buy", 5)
-    assert order.symbol == "ETH-USDT"
+    order = market_order("ETHUSDT.BINANCE", "Buy", 5)
+    assert order.instrument_id == "ETHUSDT.BINANCE"
     assert order.side == Side.Buy
     assert order.order_type == OrderType.Market
     assert order.quantity == "5"
@@ -130,15 +130,15 @@ def test_market_order_factory_basic():
 
 def test_limit_order_side_case_insensitive():
     """side 字符串大小写不敏感。"""
-    o_buy = limit_order("BTC-USDT", "BUY", 1, 100)
-    o_sell = limit_order("BTC-USDT", "sell", 1, 100)
+    o_buy = limit_order("BTCUSDT.BINANCE", "BUY", 1, 100)
+    o_sell = limit_order("BTCUSDT.BINANCE", "sell", 1, 100)
     assert o_buy.side == Side.Buy
     assert o_sell.side == Side.Sell
 
 
 def test_limit_order_accepts_decimal_string():
     """接受 Decimal 字符串保持精度。"""
-    order = limit_order("BTC-USDT", "Buy", "0.123456789", "50000.01")
+    order = limit_order("BTCUSDT.BINANCE", "Buy", "0.123456789", "50000.01")
     assert order.quantity == "0.123456789"
     assert order.price == "50000.01"
 
@@ -191,7 +191,7 @@ def test_order_manager_new_is_empty():
 def test_submit_order_returns_uuid_string():
     """submit 返回 UUID 36 字符字符串。"""
     mgr = OrderManager()
-    oid = mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000))
+    oid = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000))
     assert len(oid) == 36
     assert oid.count("-") == 4
     assert mgr.active_count() == 1
@@ -201,7 +201,7 @@ def test_submit_order_returns_uuid_string():
 def test_cancel_order_removes_from_active():
     """cancel 后订单从 active 移除(进入 history)。"""
     mgr = OrderManager()
-    oid = mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000))
+    oid = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000))
     mgr.update_status(oid, make_order_status("Acknowledged"))
     mgr.cancel(oid)
     assert mgr.active_count() == 0
@@ -211,7 +211,7 @@ def test_cancel_order_removes_from_active():
 def test_get_order_status_after_submit():
     """get_order_status 返回当前状态(Submitted by default after submit)。"""
     mgr = OrderManager()
-    oid = mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000))
+    oid = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000))
     s = mgr.get_order_status(oid)
     assert s is not None
     assert s.kind == "Submitted"
@@ -220,7 +220,7 @@ def test_get_order_status_after_submit():
 def test_get_order_status_after_cancel():
     """cancel 后 get_order_status 返回 None(已从 active 移除)。"""
     mgr = OrderManager()
-    oid = mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000))
+    oid = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000))
     mgr.update_status(oid, make_order_status("Acknowledged"))
     mgr.cancel(oid)
     assert mgr.get_order_status(oid) is None
@@ -234,7 +234,7 @@ def test_get_order_status_after_cancel():
 def test_state_machine_full_lifecycle():
     """状态机完整路径:Submitted → Acknowledged → Filled。"""
     mgr = OrderManager()
-    oid = mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000))
+    oid = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000))
     assert mgr.get_order_status(oid).kind == "Submitted"
 
     mgr.update_status(oid, make_order_status("Acknowledged"))
@@ -250,7 +250,7 @@ def test_state_machine_full_lifecycle():
 def test_state_machine_invalid_transition_raises():
     """InvalidTransition(New 不能直接跳 Filled)→ OmsError。"""
     mgr = OrderManager()
-    oid = mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000))
+    oid = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000))
     # submit 已经把状态推到 Submitted;Submitted → Filled 是不合法转换
     # (需要先 Acknowledged)
     with pytest.raises(OmsError) as exc_info:
@@ -282,17 +282,17 @@ def test_state_machine_invalid_uuid_raises_value_error():
 def test_idempotency_key_duplicate_raises():
     """同一 idempotency_key 第二次 submit → OmsError。"""
     mgr = OrderManager()
-    mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000, idempotency_key="k1"))
+    mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000, idempotency_key="k1"))
     with pytest.raises(OmsError) as exc_info:
-        mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000, idempotency_key="k1"))
+        mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000, idempotency_key="k1"))
     assert "DuplicateIdempotencyKey" in str(exc_info.value)
 
 
 def test_idempotency_key_different_works():
     """不同 idempotency_key 允许 submit。"""
     mgr = OrderManager()
-    mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000, idempotency_key="k1"))
-    mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000, idempotency_key="k2"))
+    mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000, idempotency_key="k1"))
+    mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000, idempotency_key="k2"))
     assert mgr.active_count() == 2
 
 
@@ -304,7 +304,7 @@ def test_idempotency_key_different_works():
 def test_batch_submit_returns_unique_ids():
     """batch_submit 返回多个 UUID。"""
     mgr = OrderManager()
-    orders = [limit_order("BTC-USDT", "Buy", 0.1, 50_000) for _ in range(5)]
+    orders = [limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000) for _ in range(5)]
     ids = mgr.batch_submit(orders)
     assert len(ids) == 5
     assert len(set(ids)) == 5  # UUID 唯一
@@ -315,8 +315,8 @@ def test_batch_submit_duplicate_idempotency_partial():
     """batch_submit 中重复 idempotency_key:前面已提交,后面失败。"""
     mgr = OrderManager()
     orders = [
-        limit_order("BTC-USDT", "Buy", 0.1, 50_000, idempotency_key="dup"),
-        limit_order("BTC-USDT", "Buy", 0.1, 50_000, idempotency_key="dup"),
+        limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000, idempotency_key="dup"),
+        limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000, idempotency_key="dup"),
     ]
     with pytest.raises(OmsError) as exc_info:
         mgr.batch_submit(orders)
@@ -334,12 +334,12 @@ def test_add_fill_buy_creates_long_position():
     """buy fill:扣现金 + 建立多头持仓。"""
     mgr = OrderManager()
     mgr.deposit("USDT", 100_000)
-    oid = mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000))
+    oid = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000))
     mgr.update_status(oid, make_order_status("Acknowledged"))
     mgr.add_fill(
         order_id=oid,
         fill_id="f1",
-        symbol="BTC-USDT",
+        instrument_id="BTCUSDT.BINANCE",
         price=50_000,
         quantity=0.1,  # 正=buy
         fee=0,
@@ -348,8 +348,8 @@ def test_add_fill_buy_creates_long_position():
     # cash 100000 - 0.1*50000 = 95000
     assert snap["cash"]["USDT"] == "95000.0"
     # 持仓建立
-    pos = snap["positions"]["BTC-USDT"]
-    assert pos.symbol == "BTC-USDT"
+    pos = snap["positions"]["BTCUSDT.BINANCE"]
+    assert pos.instrument_id == "BTCUSDT.BINANCE"
     assert pos.quantity == "0.1"
     assert pos.avg_price == "50000"
 
@@ -364,10 +364,10 @@ def test_add_fill_sell_realizes_pnl():
     # 必须 buy 后用 cancel-with-filled-qty 或其他路径。
     # 此处用 limit_order 下 1.0(buy 整单),然后用 limit_order 2.0 做
     # PartiallyFilled + sell。
-    oid = mgr.submit(limit_order("BTC-USDT", "Buy", 2.0, 50_000))
+    oid = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 2.0, 50_000))
     mgr.update_status(oid, make_order_status("Acknowledged"))
     # PartiallyFilled 0.5 @ 50000
-    mgr.add_fill(order_id=oid, fill_id="f1", symbol="BTC-USDT", price=50_000, quantity=0.5, fee=0)
+    mgr.add_fill(order_id=oid, fill_id="f1", instrument_id="BTCUSDT.BINANCE", price=50_000, quantity=0.5, fee=0)
     s = mgr.get_order_status(oid)
     assert s.kind == "PartiallyFilled"
     # 接下来 0.5 卖 @ 55000:不是新增 order,直接构造一个 sell 订单
@@ -375,9 +375,9 @@ def test_add_fill_sell_realizes_pnl():
     # 这里我们用 apply_fill 验证 Portfolio 独立 API。
     p = Portfolio()
     p.deposit("USDT", 100_000)
-    p.apply_fill(fill_id="f1", symbol="BTC-USDT", price=50_000, quantity=1, fee=0)
-    p.apply_fill(fill_id="f2", symbol="BTC-USDT", price=55_000, quantity=-0.5, fee=0)
-    pos = p.positions["BTC-USDT"]
+    p.apply_fill(fill_id="f1", instrument_id="BTCUSDT.BINANCE", price=50_000, quantity=1, fee=0)
+    p.apply_fill(fill_id="f2", instrument_id="BTCUSDT.BINANCE", price=55_000, quantity=-0.5, fee=0)
+    pos = p.positions["BTCUSDT.BINANCE"]
     assert pos.quantity == "0.5"
     assert pos.realized_pnl == "2500.0"
 
@@ -386,10 +386,10 @@ def test_add_fill_insufficient_cash_raises_oms_error():
     """现金不足时 add_fill 失败 → OmsError(Portfolio 错误)。"""
     mgr = OrderManager()
     mgr.deposit("USDT", 100)  # 只存 100
-    oid = mgr.submit(market_order("BTC-USDT", "Buy", 1))
+    oid = mgr.submit(market_order("BTCUSDT.BINANCE", "Buy", 1))
     mgr.update_status(oid, make_order_status("Acknowledged"))
     with pytest.raises(OmsError) as exc_info:
-        mgr.add_fill(order_id=oid, fill_id="f1", symbol="BTC-USDT", price=50_000, quantity=1, fee=0)
+        mgr.add_fill(order_id=oid, fill_id="f1", instrument_id="BTCUSDT.BINANCE", price=50_000, quantity=1, fee=0)
     # Portfolio error message contains "insufficient cash"
     assert "insufficient" in str(exc_info.value).lower()
 
@@ -401,7 +401,7 @@ def test_add_fill_invalid_uuid_raises_value_error():
         mgr.add_fill(
             order_id="not-a-uuid",
             fill_id="f1",
-            symbol="BTC-USDT",
+            instrument_id="BTCUSDT.BINANCE",
             price=50_000,
             quantity=0.1,
             fee=0,
@@ -412,19 +412,19 @@ def test_add_fill_with_explicit_timestamp():
     """add_fill 接受显式 timestamp(RFC 3339)。"""
     mgr = OrderManager()
     mgr.deposit("USDT", 100_000)
-    oid = mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000))
+    oid = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000))
     mgr.update_status(oid, make_order_status("Acknowledged"))
     mgr.add_fill(
         order_id=oid,
         fill_id="f1",
-        symbol="BTC-USDT",
+        instrument_id="BTCUSDT.BINANCE",
         price=50_000,
         quantity=0.1,
         fee=0,
         timestamp="2026-01-15T10:00:00+00:00",
     )
-    pos = mgr.snapshot_balance()["positions"]["BTC-USDT"]
-    assert pos.symbol == "BTC-USDT"
+    pos = mgr.snapshot_balance()["positions"]["BTCUSDT.BINANCE"]
+    assert pos.instrument_id == "BTCUSDT.BINANCE"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -453,20 +453,20 @@ def test_snapshot_positions_returns_list():
     """snapshot_positions 返回 list[Position]。"""
     mgr = OrderManager()
     mgr.deposit("USDT", 100_000)
-    oid = mgr.submit(limit_order("BTC-USDT", "Buy", 0.5, 50_000))
+    oid = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.5, 50_000))
     mgr.update_status(oid, make_order_status("Acknowledged"))
-    mgr.add_fill(order_id=oid, fill_id="f1", symbol="BTC-USDT", price=50_000, quantity=0.5, fee=0)
+    mgr.add_fill(order_id=oid, fill_id="f1", instrument_id="BTCUSDT.BINANCE", price=50_000, quantity=0.5, fee=0)
 
     positions = mgr.snapshot_positions()
     assert len(positions) == 1
-    assert positions[0].symbol == "BTC-USDT"
+    assert positions[0].instrument_id == "BTCUSDT.BINANCE"
     assert positions[0].quantity == "0.5"
 
 
 def test_snapshot_structure():
     """snapshot 返回 version + active_orders + history_count。"""
     mgr = OrderManager()
-    oid = mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000))
+    oid = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000))
     snap = mgr.snapshot()
     assert snap["version"] == 1
     assert oid in snap["active_orders"]
@@ -502,14 +502,14 @@ def test_portfolio_apply_fill_buy():
     p.deposit("USDT", 10000)
     p.apply_fill(
         fill_id="f1",
-        symbol="BTC-USDT",
+        instrument_id="BTCUSDT.BINANCE",
         price=50_000,
         quantity=0.1,
         fee=0,
     )
     assert p.cash["USDT"] == "5000.0"
-    pos = p.positions["BTC-USDT"]
-    assert pos.symbol == "BTC-USDT"
+    pos = p.positions["BTCUSDT.BINANCE"]
+    assert pos.instrument_id == "BTCUSDT.BINANCE"
     assert pos.quantity == "0.1"
     assert pos.avg_price == "50000"
 
@@ -518,9 +518,9 @@ def test_portfolio_apply_fill_sell_realizes_pnl():
     """apply_fill sell 部分平仓触发 realized_pnl。"""
     p = Portfolio()
     p.deposit("USDT", 100_000)
-    p.apply_fill(fill_id="f1", symbol="BTC-USDT", price=50_000, quantity=1, fee=0)
-    p.apply_fill(fill_id="f2", symbol="BTC-USDT", price=55_000, quantity=-0.5, fee=0)
-    pos = p.positions["BTC-USDT"]
+    p.apply_fill(fill_id="f1", instrument_id="BTCUSDT.BINANCE", price=50_000, quantity=1, fee=0)
+    p.apply_fill(fill_id="f2", instrument_id="BTCUSDT.BINANCE", price=55_000, quantity=-0.5, fee=0)
+    pos = p.positions["BTCUSDT.BINANCE"]
     assert pos.quantity == "0.5"
     assert pos.realized_pnl == "2500.0"
 
@@ -532,7 +532,7 @@ def test_portfolio_apply_fill_insufficient_cash_raises():
     with pytest.raises(ValueError) as exc_info:
         p.apply_fill(
             fill_id="f1",
-            symbol="BTC-USDT",
+            instrument_id="BTCUSDT.BINANCE",
             price=50_000,
             quantity=1,
             fee=0,
@@ -546,14 +546,14 @@ def test_portfolio_apply_fill_with_timestamp():
     p.deposit("USDT", 100_000)
     p.apply_fill(
         fill_id="f1",
-        symbol="BTC-USDT",
+        instrument_id="BTCUSDT.BINANCE",
         price=50_000,
         quantity=1,
         fee=0,
         timestamp="2026-01-15T10:00:00+00:00",
     )
-    pos = p.positions["BTC-USDT"]
-    assert pos.symbol == "BTC-USDT"
+    pos = p.positions["BTCUSDT.BINANCE"]
+    assert pos.instrument_id == "BTCUSDT.BINANCE"
 
 
 def test_portfolio_apply_fill_invalid_timestamp_raises():
@@ -563,7 +563,7 @@ def test_portfolio_apply_fill_invalid_timestamp_raises():
     with pytest.raises(ValueError) as exc_info:
         p.apply_fill(
             fill_id="f1",
-            symbol="BTC-USDT",
+            instrument_id="BTCUSDT.BINANCE",
             price=50_000,
             quantity=1,
             fee=0,
@@ -600,28 +600,28 @@ def test_position_to_dict_all_fields():
     """Position.to_dict 包含所有字段。"""
     mgr = OrderManager()
     mgr.deposit("USDT", 100_000)
-    oid = mgr.submit(limit_order("BTC-USDT", "Buy", 1, 50_000))
+    oid = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 1, 50_000))
     mgr.update_status(oid, make_order_status("Acknowledged"))
-    mgr.add_fill(order_id=oid, fill_id="f1", symbol="BTC-USDT", price=50_000, quantity=1, fee=0)
-    pos = mgr.snapshot_balance()["positions"]["BTC-USDT"]
+    mgr.add_fill(order_id=oid, fill_id="f1", instrument_id="BTCUSDT.BINANCE", price=50_000, quantity=1, fee=0)
+    pos = mgr.snapshot_balance()["positions"]["BTCUSDT.BINANCE"]
     d = pos.to_dict()
-    assert d["symbol"] == "BTC-USDT"
+    assert d["instrument_id"] == "BTCUSDT.BINANCE"
     assert d["quantity"] == "1"
     assert d["avg_price"] == "50000"
     assert "realized_pnl" in d
     assert "updated_at" in d
 
 
-def test_position_repr_contains_symbol():
-    """Position.__repr__ 包含 symbol。"""
+def test_position_repr_contains_instrument_id():
+    """Position.__repr__ 包含统一 instrument_id。"""
     mgr = OrderManager()
     mgr.deposit("USDT", 100_000)
-    oid = mgr.submit(limit_order("BTC-USDT", "Buy", 1, 50_000))
+    oid = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 1, 50_000))
     mgr.update_status(oid, make_order_status("Acknowledged"))
-    mgr.add_fill(order_id=oid, fill_id="f1", symbol="BTC-USDT", price=50_000, quantity=1, fee=0)
-    pos = mgr.snapshot_balance()["positions"]["BTC-USDT"]
+    mgr.add_fill(order_id=oid, fill_id="f1", instrument_id="BTCUSDT.BINANCE", price=50_000, quantity=1, fee=0)
+    pos = mgr.snapshot_balance()["positions"]["BTCUSDT.BINANCE"]
     r = repr(pos)
-    assert "BTC-USDT" in r
+    assert "BTCUSDT.BINANCE" in r
     assert "Position" in r
 
 
@@ -632,9 +632,9 @@ def test_position_repr_contains_symbol():
 
 def test_order_to_dict_contains_all_fields():
     """Order.to_dict 包含所有字段。"""
-    order = limit_order("BTC-USDT", "Buy", 0.5, 50_000, idempotency_key="k1")
+    order = limit_order("BTCUSDT.BINANCE", "Buy", 0.5, 50_000, idempotency_key="k1")
     d = order.to_dict()
-    assert d["symbol"] == "BTC-USDT"
+    assert d["instrument_id"] == "BTCUSDT.BINANCE"
     assert d["side"] == "Buy"
     assert d["order_type"] == "Limit"
     assert d["quantity"] == "0.5"
@@ -644,11 +644,11 @@ def test_order_to_dict_contains_all_fields():
     assert "status" in d
 
 
-def test_order_repr_contains_symbol():
-    """Order.__repr__ 包含 symbol + side + qty + price。"""
-    order = limit_order("BTC-USDT", "Sell", 1, 50_000)
+def test_order_repr_contains_instrument_id():
+    """Order.__repr__ 包含 instrument_id + side + qty + price。"""
+    order = limit_order("BTCUSDT.BINANCE", "Sell", 1, 50_000)
     r = repr(order)
-    assert "BTC-USDT" in r
+    assert "BTCUSDT.BINANCE" in r
     assert "Sell" in r
     assert "1" in r
     assert "50000" in r
@@ -690,14 +690,14 @@ def test_e2e_full_lifecycle_with_portfolio():
     mgr.deposit("USDT", 100_000)
 
     # 提交 1 个 limit buy 单
-    oid = mgr.submit(limit_order("BTC-USDT", "Buy", 1, 50_000, idempotency_key="e2e-1"))
+    oid = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 1, 50_000, idempotency_key="e2e-1"))
     assert mgr.active_count() == 1
 
     # 推状态到 Acknowledged
     mgr.update_status(oid, make_order_status("Acknowledged"))
 
     # PartiallyFilled:成交 0.6
-    mgr.add_fill(order_id=oid, fill_id="f1", symbol="BTC-USDT", price=50_000, quantity=0.6, fee=0)
+    mgr.add_fill(order_id=oid, fill_id="f1", instrument_id="BTCUSDT.BINANCE", price=50_000, quantity=0.6, fee=0)
 
     # 状态机应到 PartiallyFilled
     s = mgr.get_order_status(oid)
@@ -708,12 +708,12 @@ def test_e2e_full_lifecycle_with_portfolio():
     snap = mgr.snapshot_balance()
     # cash 100000 - 0.6*50000 = 70000
     assert snap["cash"]["USDT"] == "70000.0"
-    pos = snap["positions"]["BTC-USDT"]
+    pos = snap["positions"]["BTCUSDT.BINANCE"]
     assert pos.quantity == "0.6"
     assert pos.avg_price == "50000"
 
     # Filled:成交剩余 0.4
-    mgr.add_fill(order_id=oid, fill_id="f2", symbol="BTC-USDT", price=51_000, quantity=0.4, fee=0)
+    mgr.add_fill(order_id=oid, fill_id="f2", instrument_id="BTCUSDT.BINANCE", price=51_000, quantity=0.4, fee=0)
     s = mgr.get_order_status(oid)
     assert s.kind == "Filled"
 
@@ -721,6 +721,6 @@ def test_e2e_full_lifecycle_with_portfolio():
     # cash 70000 - 0.4*51000 = 70000 - 20400 = 49600
     snap = mgr.snapshot_balance()
     assert snap["cash"]["USDT"] == "49600.0"
-    pos = snap["positions"]["BTC-USDT"]
+    pos = snap["positions"]["BTCUSDT.BINANCE"]
     assert pos.quantity == "1.0"
     assert pos.avg_price == "50400"

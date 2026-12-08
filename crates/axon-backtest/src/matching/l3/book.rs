@@ -97,8 +97,8 @@ impl L3Book {
     /// 会混在一起;通常 `from_l1_engine_for(&instrument)` 更常用。
     pub fn from_l1_engine(engine: &L1MatchingEngine) -> Self {
         let mut book = Self::new();
-        for (instrument, l1_book) in engine.iter_books() {
-            book.merge_l1_book(l1_book, instrument);
+        for (_instrument_id, l1_book) in engine.iter_books() {
+            book.merge_l1_book(l1_book);
         }
         book
     }
@@ -110,13 +110,13 @@ impl L3Book {
     ) -> Self {
         let mut book = Self::new();
         if let Some(l1_book) = engine.book_for(instrument) {
-            book.merge_l1_book(l1_book, instrument);
+            book.merge_l1_book(l1_book);
         }
         book
     }
 
     /// 把一个 `L1Book` 合并进当前 L3Book(跨 instrument 聚合)
-    fn merge_l1_book(&mut self, l1_book: &L1Book, _instrument: &axon_core::types::Instrument) {
+    fn merge_l1_book(&mut self, l1_book: &L1Book) {
         // bids: BTreeMap 升序 → best_bid 在最后;L3Book 同理
         for (price, level) in l1_book.iter_bids() {
             let entry = self.bids.entry(price).or_default();
@@ -155,7 +155,6 @@ impl L3Book {
                     .inner()
                     .book_for(instrument)
                     .unwrap_or_else(|| panic!("L2 engine missing book for instrument")),
-                instrument,
             );
         }
         book

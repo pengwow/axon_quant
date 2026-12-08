@@ -25,6 +25,9 @@ pub struct TradeRecord {
     /// - 后期 report / PnL 拆分(per-instrument 累计)直接用此字段
     #[serde(default)]
     pub instrument: Instrument,
+    /// 成交所属统一身份；新路径直接保存实际路由 ID，禁止按规格反查。
+    #[serde(default)]
+    pub instrument_id: String,
     /// T0.17 新增:开仓均价(单位 f64 × 1e6),取 PositionState.avg_cost
     ///
     /// 与引擎 realized_pnl 口径一致(均用 avg_cost 而非逐笔 FIFO 开仓价),
@@ -46,6 +49,21 @@ pub struct TradeRecord {
 }
 
 impl TradeRecord {
+    /// 设置实际路由 ID。
+    pub fn with_instrument_id(mut self, instrument_id: impl Into<String>) -> Self {
+        self.instrument_id = instrument_id.into();
+        self
+    }
+
+    /// 兼容旧记录：字段为空时才使用确定性的 legacy 身份。
+    pub fn effective_instrument_id(&self) -> String {
+        if self.instrument_id.is_empty() {
+            self.instrument.legacy_routing_id()
+        } else {
+            self.instrument_id.clone()
+        }
+    }
+
     /// 创建新交易记录
     ///
     /// # 参数
@@ -77,6 +95,7 @@ impl TradeRecord {
             realized_pnl,
             commission,
             net_quantity,
+            instrument_id: instrument.legacy_routing_id(),
             instrument,
             entry_price,
             entry_time_ns,

@@ -51,6 +51,7 @@ impl BinanceSession {
         let event_tx = self.event_tx.clone();
         // 合约域判定在 spawn 前求值（std 字段读取，监督任务闭包内不能用 self）
         let is_futures = self.is_futures();
+        let subscribe_kline_and_derivatives = self.subscribe_kline_and_derivatives;
 
         // 重连监督任务：负责建立连接、启动读写任务、断线后指数退避重连
         let handle = tokio::spawn(async move {
@@ -83,7 +84,12 @@ impl BinanceSession {
                                     .lock()
                                     .expect("kline interval poisoned")
                                     .clone();
-                                let streams = Self::build_streams(&symbols, &interval, is_futures);
+                                let streams = Self::build_streams(
+                                    &symbols,
+                                    &interval,
+                                    is_futures && subscribe_kline_and_derivatives,
+                                    subscribe_kline_and_derivatives,
+                                );
                                 if let Err(e) = Self::send_subscribe_msg(&writer, streams).await {
                                     tracing::warn!("subscribe on (re)connect failed: {}", e);
                                 }
@@ -286,7 +292,12 @@ impl BinanceSession {
     /// `include_deri`：M5 起合约域每品种附带标记价流（`{sym}@markPrice@1s`，
     /// 1 条/秒——按品种定向订阅，testnet 全市场数组流实测不含主要品种）；现货域
     /// 无此流（调用方传 is_futures 判定）。
-    fn build_streams(symbols: &[Symbol], kline_interval: &str, include_deri: bool) -> Vec<String> {
+    pub(super) fn build_streams(
+        symbols: &[Symbol],
+        kline_interval: &str,
+        include_deri: bool,
+        include_kline: bool,
+    ) -> Vec<String> {
         symbols
             .iter()
             .flat_map(|s| {
@@ -295,8 +306,10 @@ impl BinanceSession {
                     format!("{lower}@depth@100ms"),
                     format!("{lower}@ticker"),
                     format!("{lower}@trade"),
-                    format!("{lower}@kline_{kline_interval}"),
                 ];
+                if include_kline {
+                    streams.push(format!("{lower}@kline_{kline_interval}"));
+                }
                 if include_deri {
                     streams.push(format!("{lower}@markPrice@1s"));
                 }
@@ -322,7 +335,12 @@ impl BinanceSession {
             .lock()
             .expect("kline interval poisoned")
             .clone();
-        let streams = Self::build_streams(symbols, &interval, self.is_futures());
+        let streams = Self::build_streams(
+            symbols,
+            &interval,
+            self.is_futures() && self.subscribe_kline_and_derivatives,
+            self.subscribe_kline_and_derivatives,
+        );
         tracing::info!("Subscribing to {} streams", streams.len());
 
         // 通过共享 writer 发送订阅消息

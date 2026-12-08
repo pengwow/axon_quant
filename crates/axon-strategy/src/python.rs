@@ -24,20 +24,26 @@ pub struct PyRuleStrategyImpl {
 
 #[pymethods]
 impl PyRuleStrategyImpl {
-    /// 构造：双均线策略（name + symbol）
+    /// 构造：双均线策略（name + instrument_id）。
+    /// 新 API 不接受 symbol= 静默别名。
     #[new]
-    #[pyo3(signature = (name, symbol))]
-    fn new(name: String, symbol: String) -> Self {
+    #[pyo3(signature = (name, instrument_id))]
+    fn new(name: String, instrument_id: String) -> Self {
         Self {
-            inner: Arc::new(RuleStrategyImpl::new(name, symbol)),
+            inner: Arc::new(RuleStrategyImpl::new(name, instrument_id)),
         }
+    }
+
+    #[getter]
+    fn instrument_id(&self) -> &str {
+        self.inner.instrument_id()
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "RuleStrategyImpl(name={}, symbol={})",
+            "RuleStrategyImpl(name={}, instrument_id={})",
             self.inner.name(),
-            self.inner.symbol()
+            self.inner.instrument_id()
         )
     }
 }

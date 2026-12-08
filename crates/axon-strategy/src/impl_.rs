@@ -30,7 +30,7 @@ use crate::trait_::{BarContext, Strategy, StrategyDecision, StrategyError};
 #[derive(Debug, Clone, Deserialize)]
 pub struct SdmStrategyConfig {
     pub name: String,
-    pub symbol: String,
+    pub instrument_id: String,
     pub cost_threshold: f64,
     #[serde(default)]
     pub open_threshold: f64,
@@ -54,7 +54,7 @@ fn default_version() -> String {
 /// 让 HarnessBridge adjudicate。默认 None 时跳过（回测场景一般不需要 Harness）。
 pub struct SdmStrategyImpl {
     name: String,
-    symbol: String,
+    instrument_id: String,
     cascade: Arc<SdmCascadeDecisionLayer>,
     questions: BTreeMap<String, Question>,
     #[allow(dead_code)]
@@ -94,7 +94,7 @@ impl SdmStrategyImpl {
             .map_err(|e| format!("invalid question schema: {e}"))?;
         Ok(Self {
             name: config.name.clone(),
-            symbol: config.symbol.clone(),
+            instrument_id: config.instrument_id.clone(),
             cascade,
             questions,
             features_version: config.features_version.clone(),
@@ -108,8 +108,8 @@ impl Strategy for SdmStrategyImpl {
     fn name(&self) -> &str {
         &self.name
     }
-    fn symbol(&self) -> &str {
-        &self.symbol
+    fn instrument_id(&self) -> &str {
+        &self.instrument_id
     }
 
     async fn decide(&self, ctx: &BarContext<'_>) -> Result<StrategyDecision, StrategyError> {
@@ -135,7 +135,10 @@ impl Strategy for SdmStrategyImpl {
             let task_ctx = TaskContext {
                 step: ctx.bar_index as u32,
                 tokens_used: 0,
-                task_description: format!("bar {} symbol {}", ctx.bar_index, ctx.symbol),
+                task_description: format!(
+                    "bar {} instrument_id {}",
+                    ctx.bar_index, ctx.instrument_id
+                ),
                 current_agent: self.name.clone(),
                 started_at: ctx.timestamp_ns,
                 metadata: Value::Null,
@@ -166,14 +169,14 @@ impl Strategy for SdmStrategyImpl {
 /// 用途：DecisionBackend 还没接通时的保底；或 SwarmRouteStrategyImpl 的慢路径兜底。
 pub struct RuleStrategyImpl {
     name: String,
-    symbol: String,
+    instrument_id: String,
 }
 
 impl RuleStrategyImpl {
-    pub fn new(name: impl Into<String>, symbol: impl Into<String>) -> Self {
+    pub fn new(name: impl Into<String>, instrument_id: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            symbol: symbol.into(),
+            instrument_id: instrument_id.into(),
         }
     }
 }
@@ -183,8 +186,8 @@ impl Strategy for RuleStrategyImpl {
     fn name(&self) -> &str {
         &self.name
     }
-    fn symbol(&self) -> &str {
-        &self.symbol
+    fn instrument_id(&self) -> &str {
+        &self.instrument_id
     }
 
     async fn decide(&self, ctx: &BarContext<'_>) -> Result<StrategyDecision, StrategyError> {
@@ -219,7 +222,7 @@ impl Strategy for RuleStrategyImpl {
 /// volatility_regime / drawdown_risk 等指标，信息复用不浪费。
 pub struct SwarmRouteStrategyImpl {
     name: String,
-    symbol: String,
+    instrument_id: String,
     fast: Arc<dyn Strategy>,
     slow: Arc<dyn Strategy>,
     /// 低于此置信度升级到慢路径
@@ -229,14 +232,14 @@ pub struct SwarmRouteStrategyImpl {
 impl SwarmRouteStrategyImpl {
     pub fn new(
         name: impl Into<String>,
-        symbol: impl Into<String>,
+        instrument_id: impl Into<String>,
         fast: Arc<dyn Strategy>,
         slow: Arc<dyn Strategy>,
         upgrade_threshold: f64,
     ) -> Self {
         Self {
             name: name.into(),
-            symbol: symbol.into(),
+            instrument_id: instrument_id.into(),
             fast,
             slow,
             upgrade_threshold,
@@ -249,8 +252,8 @@ impl Strategy for SwarmRouteStrategyImpl {
     fn name(&self) -> &str {
         &self.name
     }
-    fn symbol(&self) -> &str {
-        &self.symbol
+    fn instrument_id(&self) -> &str {
+        &self.instrument_id
     }
 
     async fn decide(&self, ctx: &BarContext<'_>) -> Result<StrategyDecision, StrategyError> {
@@ -284,7 +287,7 @@ impl Strategy for SwarmRouteStrategyImpl {
 #[cfg(feature = "python")]
 pub struct PythonStrategyImpl {
     name: String,
-    symbol: String,
+    instrument_id: String,
     py_obj: pyo3::Py<pyo3::PyAny>,
 }
 
@@ -292,12 +295,12 @@ pub struct PythonStrategyImpl {
 impl PythonStrategyImpl {
     pub fn new(
         name: impl Into<String>,
-        symbol: impl Into<String>,
+        instrument_id: impl Into<String>,
         py_obj: pyo3::Py<pyo3::PyAny>,
     ) -> Self {
         Self {
             name: name.into(),
-            symbol: symbol.into(),
+            instrument_id: instrument_id.into(),
             py_obj,
         }
     }
@@ -315,7 +318,7 @@ impl PythonStrategyImpl {
         d.set_item("low", bar.low.as_f64())?;
         d.set_item("close", bar.close.as_f64())?;
         d.set_item("volume", bar.volume.as_f64())?;
-        d.set_item("symbol", &self.symbol)?;
+        d.set_item("instrument_id", &self.instrument_id)?;
         Ok(d)
     }
 }
@@ -352,8 +355,8 @@ impl Strategy for PythonStrategyImpl {
         &self.name
     }
 
-    fn symbol(&self) -> &str {
-        &self.symbol
+    fn instrument_id(&self) -> &str {
+        &self.instrument_id
     }
 
     async fn decide(&self, ctx: &BarContext<'_>) -> Result<StrategyDecision, StrategyError> {
@@ -458,7 +461,7 @@ mod tests {
         // ponytail: Box::leak 让 bar 活到 'static，测试用可接受
         let bar: &'static Bar = Box::leak(Box::new(sample_bar()));
         BarContext {
-            symbol: "BTCUSDT",
+            instrument_id: "BTCUSDT.BINANCE",
             bar_index: 42,
             timestamp_ns: 1713300000000000000,
             bar,
@@ -496,7 +499,7 @@ mod tests {
             fn name(&self) -> &str {
                 "low"
             }
-            fn symbol(&self) -> &str {
+            fn instrument_id(&self) -> &str {
                 "X"
             }
             async fn decide(&self, _: &BarContext<'_>) -> Result<StrategyDecision, StrategyError> {
@@ -519,7 +522,7 @@ mod tests {
             fn name(&self) -> &str {
                 "buyer"
             }
-            fn symbol(&self) -> &str {
+            fn instrument_id(&self) -> &str {
                 "X"
             }
             async fn decide(&self, _: &BarContext<'_>) -> Result<StrategyDecision, StrategyError> {
@@ -551,7 +554,7 @@ mod tests {
             fn name(&self) -> &str {
                 "high"
             }
-            fn symbol(&self) -> &str {
+            fn instrument_id(&self) -> &str {
                 "X"
             }
             async fn decide(&self, _: &BarContext<'_>) -> Result<StrategyDecision, StrategyError> {
@@ -572,7 +575,7 @@ mod tests {
             fn name(&self) -> &str {
                 "never"
             }
-            fn symbol(&self) -> &str {
+            fn instrument_id(&self) -> &str {
                 "X"
             }
             async fn decide(&self, _: &BarContext<'_>) -> Result<StrategyDecision, StrategyError> {

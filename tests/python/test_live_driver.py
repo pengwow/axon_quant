@@ -33,13 +33,13 @@ FEATURES = [
 
 
 def test_constructor_accepts_swap_wallet():
-    d = worker.LiveDriver(_config(), ["BTCUSDT"])
+    d = worker.LiveDriver(_config(), ["BTCUSDT-PERP.BINANCE"])
     assert type(d).__name__ == "LiveDriver"
 
 
 def test_constructor_rejects_spot():
     with pytest.raises(ValueError, match="永续"):
-        worker.LiveDriver(_config(), ["BTCUSDT"], futures=False)
+        worker.LiveDriver(_config(), ["BTCUSDT-PERP.BINANCE"], futures=False)
 
 
 def test_constructor_rejects_empty_symbols():
@@ -49,36 +49,36 @@ def test_constructor_rejects_empty_symbols():
 
 def test_constructor_rejects_cash_accounting():
     with pytest.raises(ValueError, match="钱包"):
-        worker.LiveDriver(_config(), ["BTCUSDT"], accounting="cash")
+        worker.LiveDriver(_config(), ["BTCUSDT-PERP.BINANCE"], accounting="cash")
 
 
 def test_constructor_rejects_negative_cash():
     with pytest.raises(ValueError, match="initial_cash"):
-        worker.LiveDriver(_config(), ["BTCUSDT"], initial_cash=-1.0)
+        worker.LiveDriver(_config(), ["BTCUSDT-PERP.BINANCE"], initial_cash=-1.0)
 
 
 def test_add_rl_strategy_registers():
-    d = worker.LiveDriver(_config(), ["BTCUSDT"])
+    d = worker.LiveDriver(_config(), ["BTCUSDT-PERP.BINANCE"])
     d.add_rl_strategy(
-        lambda obs: 0.5, "m1", "v1-rl", 1, FEATURES, CONTINUOUS_1_1, "BTC/USDT"
+        lambda obs: 0.5, "m1", "v1-rl", 1, FEATURES, CONTINUOUS_1_1, "BTCUSDT-PERP.BINANCE"
     )
 
 
 def test_add_rl_strategy_rejects_non_callable():
-    d = worker.LiveDriver(_config(), ["BTCUSDT"])
+    d = worker.LiveDriver(_config(), ["BTCUSDT-PERP.BINANCE"])
     with pytest.raises(TypeError, match="predict"):
-        d.add_rl_strategy(0.5, "m1", "v1-rl", 1, FEATURES, CONTINUOUS_1_1, "BTC/USDT")
+        d.add_rl_strategy(0.5, "m1", "v1-rl", 1, FEATURES, CONTINUOUS_1_1, "BTCUSDT-PERP.BINANCE")
 
 
 def test_start_without_host_fails_fast(tmp_path):
-    d = worker.LiveDriver(_config(), ["BTCUSDT"])
+    d = worker.LiveDriver(_config(), ["BTCUSDT-PERP.BINANCE"])
     with pytest.raises((ValueError, RuntimeError), match="至少需要一个策略宿主"):
         d.start(str(tmp_path / "live.journal"))
 
 
 def test_risk_config_accepts_known_keys():
     """B3：已知配置键 + 金额上限在 start 前装配成功（构造期不发网络请求）"""
-    d = worker.LiveDriver(_config(), ["BTCUSDT"])
+    d = worker.LiveDriver(_config(), ["BTCUSDT-PERP.BINANCE"])
     d.set_risk_config(
         {
             "max_order_value": 10_000.0,
@@ -92,13 +92,13 @@ def test_risk_config_accepts_known_keys():
 
 
 def test_risk_config_rejects_unknown_key():
-    d = worker.LiveDriver(_config(), ["BTCUSDT"])
+    d = worker.LiveDriver(_config(), ["BTCUSDT-PERP.BINANCE"])
     with pytest.raises(ValueError, match="未知风控配置键"):
         d.set_risk_config({"max_daily_loss_x": 100.0})
 
 
 def test_risk_pnl_reset_noop_without_config():
     """未配置风控时 pnl 回灌 / 跨日清零是 no-op（opt-in 契约，start 前也可调）"""
-    d = worker.LiveDriver(_config(), ["BTCUSDT"])
+    d = worker.LiveDriver(_config(), ["BTCUSDT-PERP.BINANCE"])
     d.update_risk_pnl(-100.0)
     d.reset_risk_daily()

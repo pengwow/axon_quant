@@ -323,11 +323,13 @@ mod tests {
     fn test_event_mark_variant() {
         use crate::types::SpotInstrument;
         use crate::types::Symbol;
+        let instrument = crate::types::Instrument::Spot(SpotInstrument {
+            base: Symbol::from("BTC"),
+            quote: Symbol::from("USDT"),
+        });
         let mark = crate::event::mark::MarkEvent {
-            instrument: crate::types::Instrument::Spot(SpotInstrument {
-                base: Symbol::from("BTC"),
-                quote: Symbol::from("USDT"),
-            }),
+            instrument_id: instrument.legacy_routing_id(),
+            instrument,
             mark_price: crate::types::Price::from_f64(50_000.0),
             timestamp: Timestamp::from_nanos(1_000),
         };
@@ -341,13 +343,15 @@ mod tests {
     #[test]
     fn test_event_funding_variant() {
         use crate::types::{SpotInstrument, SwapInstrument, SwapSettle, Symbol};
+        let instrument = crate::types::Instrument::Swap(SwapInstrument {
+            base: Symbol::from("BTC"),
+            quote: Symbol::from("USDT"),
+            settle: SwapSettle::UsdMargin,
+            contract_size: 1.0,
+        });
         let funding = crate::event::funding::FundingEvent {
-            instrument: crate::types::Instrument::Swap(SwapInstrument {
-                base: Symbol::from("BTC"),
-                quote: Symbol::from("USDT"),
-                settle: SwapSettle::UsdMargin,
-                contract_size: 1.0,
-            }),
+            instrument_id: instrument.legacy_routing_id(),
+            instrument,
             funding_rate: 0.0001,
             mark_price: crate::types::Price::from_f64(50_000.0),
             timestamp: Timestamp::from_nanos(2_000),
@@ -358,11 +362,13 @@ mod tests {
         // FundingEvent 不携带序列号(由数据源推入)
         assert_eq!(evt.seq(), 0);
         // 0.5.0 起 spot instrument 也允许携带(类型层允许,引擎派发时按需忽略)
+        let instrument = crate::types::Instrument::Spot(SpotInstrument {
+            base: Symbol::from("BTC"),
+            quote: Symbol::from("USDT"),
+        });
         let funding_spot = crate::event::funding::FundingEvent {
-            instrument: crate::types::Instrument::Spot(SpotInstrument {
-                base: Symbol::from("BTC"),
-                quote: Symbol::from("USDT"),
-            }),
+            instrument_id: instrument.legacy_routing_id(),
+            instrument,
             funding_rate: 0.0,
             mark_price: crate::types::Price::from_f64(0.0),
             timestamp: Timestamp::from_nanos(3_000),

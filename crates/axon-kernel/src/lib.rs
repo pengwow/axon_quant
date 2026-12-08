@@ -74,6 +74,7 @@ pub mod aggregator;
 pub mod core;
 pub mod event;
 pub mod host;
+pub mod identity;
 pub mod journal;
 pub mod kernel_loop;
 pub mod lifecycle;
@@ -87,12 +88,16 @@ pub mod sink;
 pub use aggregator::BarAggregator;
 pub use core::{InstrumentMode, KernelConfig, KernelCore, SeedLiquidity};
 pub use event::{BarClosedEvent, close_time, interval_to_nanos};
-pub use host::{HostCtx, OrderId, OrderIntent, OrderSpec, StrategyHost};
+pub use host::{
+    BookLevel, BookSnapshot, FillEventView, HostCtx, OrderEventView, OrderId, OrderIntent,
+    OrderSpec, QuoteEvent, StrategyHost, TradeEvent,
+};
+pub use identity::{InstrumentRegistry, ResolvedInstrument, resolve_instrument_id};
 pub use journal::{Journal, JournalEntry};
 pub use kernel_loop::{Kernel, KernelResult, ProgressCb};
 pub use lifecycle::BarLifecycle;
 pub use persist::{ManifestPosition, ModelArtifact, RunManifest};
-pub use pump::{BarGridBarrier, GridFrame, build_frames};
+pub use pump::{BarGridBarrier, GridFrame, build_frames, build_frames_with_registry};
 pub use quality::QualityReport;
 pub use risk::{AllowAllRisk, RiskCheck};
 pub use rl::{InferenceBackend, RLStrategyHost};

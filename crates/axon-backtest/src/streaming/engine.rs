@@ -464,6 +464,15 @@ impl StreamingEngine {
                 Quantity::from_f64(qty),
                 TimeInForce::GTC,
             ),
+            Instrument::Equity(e) => Order::equity(
+                id,
+                e.symbol,
+                e.currency,
+                side,
+                limit,
+                Quantity::from_f64(qty),
+                TimeInForce::GTC,
+            ),
         }
     }
 }

@@ -86,6 +86,15 @@ fn make_market_order(id: u64, instrument: &Instrument, side: Side, qty: f64) -> 
             Quantity::from_f64(qty),
             TimeInForce::IOC,
         ),
+        Instrument::Equity(e) => Order::equity(
+            id,
+            e.symbol.clone(),
+            e.currency.clone(),
+            side,
+            OrderType::Market,
+            Quantity::from_f64(qty),
+            TimeInForce::IOC,
+        ),
     }
 }
 
@@ -409,6 +418,17 @@ fn make_limit_order_pub(
             s.quote.clone(),
             s.settle,
             s.contract_size,
+            side,
+            OrderType::Limit {
+                price: Price::from_f64(price),
+            },
+            Quantity::from_f64(qty),
+            TimeInForce::GTC,
+        ),
+        Instrument::Equity(e) => Order::equity(
+            id,
+            e.symbol.clone(),
+            e.currency.clone(),
             side,
             OrderType::Limit {
                 price: Price::from_f64(price),

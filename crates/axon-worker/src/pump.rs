@@ -49,7 +49,9 @@ pub struct KernelPumpBatch {
 /// 起始时间。上层按这两个边界调 `fetch_ohlcv` 补历史即可。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gap {
-    /// 缺口的品种
+    /// 统一身份；交易所 raw symbol 由驱动的路由表保存。
+    pub instrument_id: String,
+    /// 缺口品种规格（仅用于日志/兼容观察）。
     pub instrument: Instrument,
     /// K 线周期（`"1m"` / `"15m"` / …）
     pub interval: String,
@@ -65,16 +67,21 @@ pub struct KernelPump {
     aggregator: BarAggregator,
     /// 品种解析口径：缺省 Spot，live 永续传 Swap（`with_instrument_mode`）
     instrument_mode: InstrumentMode,
-    /// 每个 `(instrument, interval)` 已见到的最新 bar 起始时间（缺口检测用）
-    last_bar_start: HashMap<(Instrument, String), i64>,
-    /// 缺口补灌时回灌 bar 的起始时间记录（按 `(instrument, interval)` 分组）。
+    /// raw symbol → `(instrument_id, Instrument)`；空表走旧 Rust 解析路径。
+    instrument_routes: HashMap<String, (String, Instrument)>,
+    /// 每个 `(instrument_id, interval)` 已见到的最新 bar 起始时间（缺口检测用）
+    last_bar_start: HashMap<(String, String), i64>,
+    /// 缺口补灌时回灌 bar 的起始时间记录（按 `(instrument_id, interval)` 分组）。
     /// 判缺口覆盖不用聚合器的 seen：它每 key 只保留最近 16 根，长缺口会丢记录；
     /// 这里自建全集，settle 后按剩余缺口窗口剪枝
-    replayed: HashMap<(Instrument, String), HashSet<i64>>,
+    replayed: HashMap<(String, String), HashSet<i64>>,
     gaps: Vec<Gap>,
     next_seq: u64,
     /// OHLC 非法被丢弃的收市 kline 数（实时路径宽容降级，历史路径不经过这里）
     ohlc_rejected: u64,
+    /// 是否把 WS Kline 转成 BarClosed。QuantCell paper 保留 REST 收市 K 线
+    /// 作为唯一决策来源，gateway 只负责逐笔/簿时必须关闭，避免重复 on_bar。
+    accept_klines: bool,
 }
 
 impl KernelPump {
@@ -93,12 +100,43 @@ impl KernelPump {
             rx,
             aggregator: BarAggregator::new(),
             instrument_mode,
+            instrument_routes: HashMap::new(),
             last_bar_start: HashMap::new(),
             replayed: HashMap::new(),
             gaps: Vec::new(),
             next_seq: 0,
             ohlc_rejected: 0,
+            accept_klines: true,
         }
+    }
+
+    /// 注入本会话 raw symbol → 完整 ID/规格的显式路由。
+    pub fn with_instrument_routes(
+        mut self,
+        routes: impl IntoIterator<Item = (String, Instrument, String)>,
+    ) -> Self {
+        self.instrument_routes = routes
+            .into_iter()
+            .map(|(instrument_id, instrument, raw)| (raw, (instrument_id, instrument)))
+            .collect();
+        self
+    }
+
+    /// 优先使用显式身份；旧 Rust 调用没有路由表时才按 mode 构造 legacy ID。
+    fn resolve_instrument(&self, raw_symbol: &str) -> (String, Instrument) {
+        if let Some((id, instrument)) = self.instrument_routes.get(raw_symbol) {
+            return (id.clone(), instrument.clone());
+        }
+        let instrument = self
+            .instrument_mode
+            .instrument(&instrument_key_for(raw_symbol));
+        let id = instrument.legacy_routing_id();
+        (id, instrument)
+    }
+
+    /// paper 的 REST 灌 bar 模式下关闭 WS Kline；缺口检测也随之一并停用。
+    pub fn set_accept_klines(&mut self, accept: bool) {
+        self.accept_klines = accept;
     }
 
     /// 非阻塞排空：把当前可读消息转成事件
@@ -109,20 +147,37 @@ impl KernelPump {
         let mut batch = KernelPumpBatch::default();
         while let Ok(msg) = self.rx.try_recv() {
             let events = match msg {
-                WsMessage::Kline(kline) => self.on_kline(&kline, &mut batch.skipped_duplicates),
-                WsMessage::Trade(trade) => vec![Event::MarketData(MarketDataEvent::new(
-                    0,
-                    nanos(trade.timestamp_ms),
-                    MarketDataPayload::Tick(Tick::new(
-                        nanos(trade.timestamp_ms),
-                        Price::from_f64(trade.price.as_f64()),
-                        Quantity::from_f64(trade.quantity.as_f64()),
-                        match trade.side {
-                            WsSide::Buy => Side::Buy,
-                            WsSide::Sell => Side::Sell,
-                        },
-                    )),
-                ))],
+                WsMessage::Kline(kline) if self.accept_klines => {
+                    self.on_kline(&kline, &mut batch.skipped_duplicates)
+                }
+                WsMessage::Kline(_) => Vec::new(),
+                WsMessage::Trade(trade) => {
+                    // 交易所逐笔成交自带 symbol：解析后随事件携带，策略回调
+                    // 不再依赖"最近一根 bar"猜测品种。解析失败则丢弃并告警。
+                    let (instrument_id, instrument) = self.resolve_instrument(&trade.symbol.0);
+                    if instrument.base().as_str().is_empty()
+                        || instrument.quote().as_str().is_empty()
+                    {
+                        tracing::warn!(symbol = %trade.symbol, "kernel pump: 无法解析交易对，丢弃 trade");
+                        Vec::new()
+                    } else {
+                        vec![Event::MarketData(MarketDataEvent::with_instrument_id(
+                            0,
+                            nanos(trade.timestamp_ms),
+                            instrument_id,
+                            instrument,
+                            MarketDataPayload::Tick(Tick::new(
+                                nanos(trade.timestamp_ms),
+                                Price::from_f64(trade.price.as_f64()),
+                                Quantity::from_f64(trade.quantity.as_f64()),
+                                match trade.side {
+                                    WsSide::Buy => Side::Buy,
+                                    WsSide::Sell => Side::Sell,
+                                },
+                            )),
+                        ))]
+                    }
+                }
                 WsMessage::Depth(depth) => self.on_depth(&depth),
                 WsMessage::OrderUpdate(update) => {
                     // TODO(M5): 细化成 Event::Order / Event::Fill —— 需要 OMS
@@ -202,14 +257,12 @@ impl KernelPump {
         bars: &[Bar],
     ) -> KernelPumpBatch {
         let mut batch = KernelPumpBatch::default();
-        let instrument = self
-            .instrument_mode
-            .instrument(&instrument_key_for(&symbol.0));
+        let (instrument_id, instrument) = self.resolve_instrument(&symbol.0);
         if instrument.base().as_str().is_empty() || instrument.quote().as_str().is_empty() {
             tracing::warn!(symbol = %symbol.0, "kernel pump: 无法解析交易对，丢弃补灌 bar");
             return batch;
         }
-        let key = (instrument.clone(), interval.to_string());
+        let key = (instrument_id.clone(), interval.to_string());
         {
             // 先记录全量「回灌存在」（含将被去重的重复 bar）：重复 = 此前已处理
             // = 不缺，settle 靠这份完整集合判定缺口覆盖。块作用域结束借用，
@@ -225,23 +278,28 @@ impl KernelPump {
                 continue;
             }
             // 与实时路径同一判重来源（BarAggregator），重复补灌只计数
-            if self.aggregator.is_duplicate(&(
-                instrument.clone(),
+            if self.aggregator.is_duplicate_for_id(&(
+                instrument_id.clone(),
                 interval.to_string(),
                 bar.timestamp.nanos,
             )) {
                 batch.skipped_duplicates += 1;
                 continue;
             }
-            let bar_events =
-                self.aggregator
-                    .observe_kline(&instrument, interval, *bar, true, bar.timestamp);
+            let bar_events = self.aggregator.observe_kline_for_id(
+                &instrument_id,
+                &instrument,
+                interval,
+                *bar,
+                true,
+                bar.timestamp,
+            );
             self.track_closed(&bar_events);
             events.extend(bar_events);
         }
         self.renumber(&mut events);
         batch.events = events;
-        self.settle_gaps(&instrument, interval);
+        self.settle_gaps(&instrument_id, interval);
         batch
     }
 
@@ -250,17 +308,17 @@ impl KernelPump {
     /// 覆盖判定 = 缺口区间 `[start, end)` 内每个整周期时间戳都出现在补灌记录里；
     /// 空区间（`end <= start`）显式拒绝——`Range::step_by` 对空区间恒返回 true，
     /// 会把病态缺口误判成已补齐。
-    fn settle_gaps(&mut self, instrument: &Instrument, interval: &str) {
+    fn settle_gaps(&mut self, instrument_id: &str, interval: &str) {
         let Some(interval_ns) = interval_to_nanos(interval) else {
             return;
         };
-        let key = (instrument.clone(), interval.to_string());
+        let key = (instrument_id.to_string(), interval.to_string());
         let old_gaps = std::mem::take(&mut self.gaps);
         let mut kept = Vec::with_capacity(old_gaps.len());
         {
             let seen = self.replayed.get(&key);
             for gap in old_gaps {
-                let covered = gap.instrument == *instrument
+                let covered = gap.instrument_id == instrument_id
                     && gap.interval == interval
                     && seen.is_some_and(|set| {
                         gap.end.nanos > gap.start.nanos
@@ -278,7 +336,7 @@ impl KernelPump {
         let windows: Vec<(i64, i64)> = self
             .gaps
             .iter()
-            .filter(|gap| gap.instrument == *instrument && gap.interval == interval)
+            .filter(|gap| gap.instrument_id == instrument_id && gap.interval == interval)
             .map(|gap| (gap.start.nanos, gap.end.nanos))
             .collect();
         if let Some(seen) = self.replayed.get_mut(&key) {
@@ -318,9 +376,7 @@ impl KernelPump {
         // 先按交易所原始写法归一化成带分隔符的 key（复用 `instrument_key_for`，
         // 与上游 Python 的 `_normalize_symbol` 同口径），再按构造口径解析成
         // Spot / Swap 品种——live 永续的屏障与账务都按 Swap instrument 走。
-        let instrument = self
-            .instrument_mode
-            .instrument(&instrument_key_for(&kline.symbol.0));
+        let (instrument_id, instrument) = self.resolve_instrument(&kline.symbol.0);
         if instrument.base().as_str().is_empty() || instrument.quote().as_str().is_empty() {
             tracing::warn!(
                 symbol = %kline.symbol,
@@ -343,8 +399,8 @@ impl KernelPump {
             return Vec::new();
         }
         if kline.is_closed
-            && self.aggregator.is_duplicate(&(
-                instrument.clone(),
+            && self.aggregator.is_duplicate_for_id(&(
+                instrument_id.clone(),
                 kline.interval.clone(),
                 bar.timestamp.nanos,
             ))
@@ -353,7 +409,8 @@ impl KernelPump {
             return Vec::new();
         }
 
-        let events = self.aggregator.observe_kline(
+        let events = self.aggregator.observe_kline_for_id(
+            &instrument_id,
             &instrument,
             &kline.interval,
             bar,
@@ -368,6 +425,11 @@ impl KernelPump {
     fn on_depth(&mut self, depth: &axon_exchange::types::DepthSnapshot) -> Vec<Event> {
         if depth.bids.is_empty() || depth.asks.is_empty() {
             tracing::debug!(symbol = %depth.symbol, "kernel pump: 盘口单边为空，跳过");
+            return Vec::new();
+        }
+        let (instrument_id, instrument) = self.resolve_instrument(&depth.symbol.0);
+        if instrument.base().as_str().is_empty() || instrument.quote().as_str().is_empty() {
+            tracing::warn!(symbol = %depth.symbol, "kernel pump: 无法解析交易对，丢弃 depth");
             return Vec::new();
         }
         // 交易所给出的 bids 降序 / asks 升序与 `OrderBookSnapshot` 契约一致，不重排
@@ -391,9 +453,11 @@ impl KernelPump {
                 )
             })
             .collect();
-        vec![Event::MarketData(MarketDataEvent::new(
+        vec![Event::MarketData(MarketDataEvent::with_instrument_id(
             0,
             nanos(depth.timestamp_ms),
+            instrument_id,
+            instrument,
             MarketDataPayload::OrderBookSnapshot(OrderBookSnapshot {
                 timestamp: nanos(depth.timestamp_ms),
                 bids,
@@ -422,11 +486,16 @@ impl KernelPump {
             let Some(interval_ns) = interval_to_nanos(interval) else {
                 continue;
             };
-            let key = (instrument.clone(), interval.clone());
+            let instrument_id = md
+                .instrument_id
+                .clone()
+                .unwrap_or_else(|| instrument.legacy_routing_id());
+            let key = (instrument_id.clone(), interval.clone());
             let start = bar.timestamp.nanos;
             match self.last_bar_start.get(&key).copied() {
                 Some(prev) if start > prev + interval_ns => {
                     self.gaps.push(Gap {
+                        instrument_id,
                         instrument: instrument.clone(),
                         interval: interval.clone(),
                         start: Timestamp::from_nanos(prev + interval_ns),
@@ -466,6 +535,23 @@ mod tests {
     fn pump_channel() -> (mpsc::Sender<WsMessage>, KernelPump) {
         let (tx, rx) = mpsc::channel(8);
         (tx, KernelPump::new(rx))
+    }
+
+    #[test]
+    fn test_ignore_ws_klines_disables_bars_and_gaps() {
+        let (tx, rx) = mpsc::channel(8);
+        let mut pump = KernelPump::new(rx);
+        pump.set_accept_klines(false);
+
+        // 乱序/缺一根的 Kline 序列在默认模式会产生 BarClosed 与 gap；
+        // 仅行情模式必须整类忽略，不能触发 REST 缺口补灌。
+        for start_ms in [0, 2 * MIN_MS] {
+            tx.try_send(kline(start_ms, true)).expect("channel 足够");
+        }
+        let batch = pump.drain();
+        assert!(batch.events.is_empty(), "WS Kline 不得进入内核事件队列");
+        assert_eq!(batch.skipped_duplicates, 0);
+        assert!(pump.gaps().is_empty(), "忽略 Kline 时不得检测缺口");
     }
 
     fn btc() -> Instrument {
@@ -611,6 +697,7 @@ mod tests {
         assert_eq!(
             pump.gaps(),
             &[Gap {
+                instrument_id: btc().legacy_routing_id(),
                 instrument: btc(),
                 interval: "1m".to_string(),
                 start: Timestamp::from_nanos(MIN_NS),

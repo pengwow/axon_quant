@@ -14,8 +14,10 @@ use axon_core::types::Instrument;
 /// 策略可见的所有时间都应读 `ts`，直接用 `bar.timestamp` 会前视。
 #[derive(Debug, Clone, Copy)]
 pub struct BarClosedEvent<'a> {
-    /// 交易品种
+    /// 撮合/行情规格；不是统一身份字符串。
     pub instrument: &'a Instrument,
+    /// 完整统一合约 ID；未注册的旧 Rust 路径为 `"BASE/QUOTE"`。
+    pub instrument_id: &'a str,
     /// K 线周期（`"1m"` / `"15m"` / `"1h"`）
     pub interval: &'a str,
     /// 已收市的 K 线（`timestamp` 是起始时间）

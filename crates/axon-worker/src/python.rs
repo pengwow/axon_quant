@@ -21,18 +21,21 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 
+use crate::risk_check::EventRiskLimits;
 use axon_backtest::engine::EffectiveMarginSpec;
 use axon_backtest::margin::{Bracket, LiquidateReason, LiquidationEvent, MarginMode, MarginSpec};
+use axon_core::OrderAction;
 use axon_core::market::bar::Bar;
 use axon_core::portfolio::{FillRecord, TradeRecord};
 use axon_core::time::Timestamp;
-use axon_core::types::{Instrument, Price, Quantity, SwapSettle};
+use axon_core::types::{Instrument, Price, Quantity, SwapSettle, Symbol};
 use axon_exchange::ability::session::ExchangeSession;
 use axon_exchange::python::config::PyExchangeConfig;
 use axon_exchange::session::binance::BinanceSession;
 use axon_kernel::{
-    BacktestSink, InferenceBackend, InstrumentMode, Journal, Kernel, KernelConfig, KernelResult,
-    ProgressCb, RLStrategyHost, RunManifest, StrategyHost, build_frames,
+    BacktestSink, BookSnapshot, FillEventView, HostCtx, InferenceBackend, InstrumentMode, Journal,
+    Kernel, KernelConfig, KernelResult, OrderEventView, ProgressCb, QuoteEvent, RLStrategyHost,
+    RunManifest, StrategyHost, TradeEvent, build_frames_with_registry,
 };
 use axon_oms::AccountingMode;
 use axon_risk::config::RiskConfig;
@@ -144,6 +147,8 @@ pub struct PyBacktestResult {
     /// 数据质量：越过去重水位线、无法判重而放行的迟到 bar 数
     #[pyo3(get)]
     pub quality_duplicates_missed: u64,
+    /// 引擎直接产出的统一 ID 持仓快照；旧结果为空时使用结构化持仓。
+    positions_by_instrument_id: HashMap<String, f64>,
 }
 
 impl From<&BacktestResult> for PyBacktestResult {
@@ -199,16 +204,25 @@ impl From<&BacktestResult> for PyBacktestResult {
             quality_ohlc_rejected: 0,
             quality_invalid_qty_dropped: 0,
             quality_duplicates_missed: 0,
+            positions_by_instrument_id: r.positions_by_instrument_id.clone(),
         }
     }
 }
 
 impl PyBacktestResult {
+    fn from_runner(r: &BacktestResult) -> Self {
+        r.into()
+    }
+
     /// 从内核 `KernelResult` 构造（字段口径与 `BacktestResult` 一致）
     ///
     /// `n_bars` 取内核已处理帧数（= 网格长度），与 `BacktestRunner` 的 `grid_len` 同源；
     /// `duration_secs` 用内核自己的墙钟（引擎 `run()` 内部的 `duration` 只覆盖收尾瞬间）。
-    fn from_kernel(r: &KernelResult, n_strategies: u32) -> Self {
+    fn from_kernel(
+        r: &KernelResult,
+        n_strategies: u32,
+        _registry: &axon_kernel::InstrumentRegistry,
+    ) -> Self {
         let run = &r.run;
         Self {
             events_processed: run.events_processed,
@@ -263,7 +277,12 @@ impl PyBacktestResult {
             quality_ohlc_rejected: r.quality.ohlc_rejected,
             quality_invalid_qty_dropped: r.quality.invalid_qty_dropped,
             quality_duplicates_missed: r.quality.duplicates_missed,
+            positions_by_instrument_id: run.positions_by_instrument_id.clone(),
         }
+    }
+
+    fn result_instrument_id(&self, instrument: &Instrument) -> String {
+        instrument_symbol(instrument)
     }
 }
 
@@ -285,8 +304,9 @@ impl PyBacktestResult {
             d.set_item("net_quantity", tr.net_quantity as f64 / 1e6)?;
             d.set_item("entry_price", tr.entry_price as f64 / 1e6)?;
             d.set_item("entry_time_ns", tr.entry_time_ns)?;
-            // 共享资金池模式需按品种拆分成交，故补 instrument（同 fills_detail 口径）
+            // 结构化 instrument 保留给需要 spot/swap 规格的消费者；统一身份另列。
             d.set_item("instrument", instrument_to_tuple(py, &tr.instrument)?)?;
+            d.set_item("instrument_id", tr.effective_instrument_id())?;
             // fill 关联：开仓 fill id 列表（同向加仓多条）与触发平仓的 fill id
             d.set_item("entry_fill_ids", tr.entry_fill_ids.clone())?;
             d.set_item("exit_fill_ids", tr.exit_fill_ids.clone())?;
@@ -300,17 +320,25 @@ impl PyBacktestResult {
     fn fills_detail<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let list = PyList::empty(py);
         for fr in &self.fills_detail {
-            list.append(fill_record_dict(py, fr)?)?;
+            let item = fill_record_dict(py, fr)?;
+            item.set_item("instrument_id", fr.effective_instrument_id())?;
+            list.append(item)?;
         }
         Ok(list)
     }
 
-    /// 终态持仓快照（`dict[tuple, float]`，与 Python 端 `RunResult.positions` 一致）
+    /// 终态持仓快照：`dict[instrument_id, float]`。
     #[getter]
     fn final_positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
+        if !self.positions_by_instrument_id.is_empty() {
+            for (instrument_id, qty) in &self.positions_by_instrument_id {
+                d.set_item(instrument_id, *qty)?;
+            }
+            return Ok(d);
+        }
         for (inst, qty) in &self.final_positions {
-            d.set_item(instrument_to_tuple(py, inst)?, *qty)?;
+            d.set_item(self.result_instrument_id(inst), *qty)?;
         }
         Ok(d)
     }
@@ -322,7 +350,10 @@ impl PyBacktestResult {
         for e in &self.liquidation_events {
             let d = PyDict::new(py);
             d.set_item("timestamp_ns", e.timestamp_ns)?;
-            d.set_item("symbol", &e.symbol)?;
+            d.set_item(
+                "instrument_id",
+                e.instrument_id.as_deref().unwrap_or(&e.symbol),
+            )?;
             d.set_item(
                 "margin_mode",
                 match e.margin_mode {
@@ -356,7 +387,10 @@ impl PyBacktestResult {
         let list = PyList::empty(py);
         for s in &self.margin_specs_effective {
             let d = PyDict::new(py);
-            d.set_item("symbol", &s.symbol)?;
+            d.set_item(
+                "instrument_id",
+                s.instrument_id.as_deref().unwrap_or(&s.symbol),
+            )?;
             d.set_item("leverage", s.leverage)?;
             d.set_item("margin_mode", &s.margin_mode)?;
             d.set_item("bracket_source", &s.bracket_source)?;
@@ -371,6 +405,26 @@ impl PyBacktestResult {
             self.n_bars, self.n_strategies, self.fills, self.final_nav, self.total_pnl
         )
     }
+}
+
+/// 为新 Python 入口构建严格的统一 ID 注册表。
+///
+/// 完整 `SYMBOL.VENUE` 必须能解析出当前市场的 Instrument 规格；未知股票/
+/// 期货等直接报错。这里不接受 `Instrument::from_symbol` 的 default 兜底。
+fn build_python_registry(
+    instrument_ids: impl IntoIterator<Item = impl AsRef<str>>,
+    mode: &InstrumentMode,
+) -> PyResult<axon_kernel::InstrumentRegistry> {
+    let mut registry = axon_kernel::InstrumentRegistry::new();
+    for id in instrument_ids {
+        let id = id.as_ref();
+        registry
+            .resolve_and_register(id, mode.clone())
+            .map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!("无法注册 instrument_id {id}: {e}"))
+            })?;
+    }
+    Ok(registry)
 }
 
 /// Instrument → Python tuple（与 axon-backtest 的 `instrument_to_tuple` 对齐）
@@ -402,6 +456,19 @@ fn instrument_to_tuple<'py>(py: Python<'py>, inst: &Instrument) -> PyResult<Boun
                 ],
             )
         }
+        // 股票：`("equity", symbol, currency, lot_size, t_plus_one)`
+        Instrument::Equity(e) => PyTuple::new(
+            py,
+            [
+                "equity".into_pyobject(py)?.into_any(),
+                e.symbol.as_str().into_pyobject(py)?.into_any(),
+                e.currency.as_str().into_pyobject(py)?.into_any(),
+                e.lot_size.into_pyobject(py)?.into_any(),
+                pyo3::types::PyBool::new(py, e.t_plus_one)
+                    .to_owned()
+                    .into_any(),
+            ],
+        ),
     }
 }
 
@@ -412,6 +479,7 @@ fn fill_record_dict<'py>(py: Python<'py>, fr: &FillRecord) -> PyResult<Bound<'py
     let d = PyDict::new(py);
     d.set_item("timestamp_ns", fr.timestamp.nanos)?;
     d.set_item("instrument", instrument_to_tuple(py, &fr.instrument)?)?;
+    d.set_item("instrument_id", fr.effective_instrument_id())?;
     d.set_item("taker_order_id", fr.taker_order_id)?;
     d.set_item("maker_order_id", fr.maker_order_id)?;
     d.set_item(
@@ -434,12 +502,13 @@ fn fill_record_dict<'py>(py: Python<'py>, fr: &FillRecord) -> PyResult<Bound<'py
 /// ```python
 /// from axon_quant import strategy, worker
 /// runner = worker.BacktestRunner(initial_cash=100000.0)
-/// runner.add_strategy(strategy.RuleStrategyImpl("ma", "BTCUSDT"))
-/// result = runner.run(bars=[{"timestamp": ns, "open":..., ...}, ...], state_by_symbol={})
+/// runner.add_strategy(strategy.RuleStrategyImpl("ma", "BTCUSDT.BINANCE"))
+/// result = runner.run(bars_by_instrument_id={"BTCUSDT.BINANCE": [...]})
 /// ```
 #[pyclass(name = "BacktestRunner", module = "axon_worker")]
 pub struct PyBacktestRunner {
     inner: Mutex<BacktestRunner>,
+    instrument_mode: InstrumentMode,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -458,17 +527,24 @@ impl PyBacktestRunner {
             pyo3::exceptions::PyRuntimeError::new_err(format!("创建 tokio runtime 失败: {e}"))
         })?;
         let mut runner = BacktestRunner::simple(initial_cash);
+        let mut instrument_mode = InstrumentMode::Spot;
         if futures {
             // 保证金结算方式：`usd_margin`（U 本位，默认）/ `coin_margin`（币本位）；
             // 合约乘数默认 1.0。注意 `contract_size` 目前只是品种元数据 ——
             // axon-backtest 引擎尚未把乘数计入名义价值/盈亏（engine.rs 里挂着 0.8.0 待办），
             // 币本位只有结算方式被如实标注，账务仍是近似。
-            runner = runner.with_futures(parse_settle(settle.as_deref())?, contract_size);
+            let swap_settle = parse_settle(settle.as_deref())?;
+            instrument_mode = InstrumentMode::Swap {
+                settle: swap_settle,
+                contract_size,
+            };
+            runner = runner.with_futures(swap_settle, contract_size);
         }
         // 回测结束 EOD 强制平仓
         runner = runner.with_force_liquidate(force_liquidate);
         Ok(Self {
             inner: Mutex::new(runner),
+            instrument_mode,
             runtime,
         })
     }
@@ -479,14 +555,14 @@ impl PyBacktestRunner {
     /// - `strategy.RuleStrategyImpl` 实例（Rust 内置双均线策略）
     /// - 任意 Python 对象，需实现 `decide(bar_dict)` 或 `on_bar(bar_dict)` 方法，
     ///   返回含 `action_type`/`confidence`/`target_position` 的 dict 或对象
-    #[pyo3(signature = (strategy, name=None, symbol=None))]
+    #[pyo3(signature = (strategy, name=None, instrument_id=None))]
     fn add_strategy(
         &self,
         strategy: &Bound<'_, PyAny>,
         name: Option<String>,
-        symbol: Option<String>,
+        instrument_id: Option<String>,
     ) -> PyResult<()> {
-        let (_, s) = wrap_strategy(strategy, name, symbol)?;
+        let (_, s) = wrap_strategy(strategy, name, instrument_id)?;
 
         self.inner
             .lock()
@@ -502,7 +578,7 @@ impl PyBacktestRunner {
     /// 形如：
     /// ```python
     /// runner.with_margin({
-    ///     "BTC/USDT": {
+    ///     "BTCUSDT-PERP.BINANCE": {
     ///         "leverage": 10.0,
     ///         "mode": "cross",              # "cross" / "isolated"
     ///         "brackets": [{"notional_floor": 0.0, "notional_cap": 50000.0,
@@ -528,38 +604,32 @@ impl PyBacktestRunner {
     /// 单品种与多品种共享账户统一走这一条路径：单品种只需传一个 symbol 的完整
     /// bar 列表（无 `None` 缺口）。
     ///
-    /// - `bars_by_symbol`: `dict[str, list[dict | None]]`，各 symbol 的**等长**逐网格点
-    ///   bar 列表；`None` 表示该网格点无真实 bar（价格由 Rust 侧前向填充参与盯市，
-    ///   但不触发策略决策）
-    /// - `states_by_symbol`: dict[str, dict | list[dict]]；值为 list 时按**逐 bar** 注入
-    ///   （第 i 项对应第 i 个网格点），值为单对象时展开为「每 bar 同值」的便捷用法
-    /// - `funding_by_symbol`: dict[str, dict[int, tuple(rate, mark_price)]]，资金费查找表
+    /// - `bars_by_instrument_id`: 完整 ID → **等长**逐网格 bar 列表；
+    ///   `None` 表示该网格点无真实 bar（价格前向填充，但不触发策略）
+    /// - `states_by_instrument_id`: 完整 ID → 逐 bar state；单对象展开为每 bar 同值
+    /// - `funding_by_instrument_id`: 完整 ID → 资金费时间戳表
     ///   （键为 bar 纳秒时间戳；命中即入队结算）。现货回测传 None 即可
     /// - `capital_budget`: `float | None`，资金约束预算（`initial_cash × leverage`）；
     ///   `None` 表示不启用约束。单品种回测传 None
-    #[pyo3(signature = (bars_by_symbol, states_by_symbol=None, funding_by_symbol=None, capital_budget=None))]
+    #[pyo3(signature = (bars_by_instrument_id, states_by_instrument_id=None, funding_by_instrument_id=None, capital_budget=None))]
     fn run(
         &self,
         py: Python<'_>,
-        bars_by_symbol: &Bound<'_, PyDict>,
-        states_by_symbol: Option<Bound<'_, PyDict>>,
-        funding_by_symbol: Option<Bound<'_, PyDict>>,
+        bars_by_instrument_id: &Bound<'_, PyDict>,
+        states_by_instrument_id: Option<Bound<'_, PyDict>>,
+        funding_by_instrument_id: Option<Bound<'_, PyDict>>,
         capital_budget: Option<f64>,
     ) -> PyResult<PyBacktestResult> {
-        // 1) dict[str, list[dict|None]] → BTreeMap<String, Vec<Option<Bar>>>
-        let bars_map = parse_bars(bars_by_symbol)?;
+        let bars_map = parse_bars(bars_by_instrument_id)?;
         if bars_map.is_empty() {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "bars_by_symbol 不能为空",
+                "bars_by_instrument_id 不能为空",
             ));
         }
         let grid_len = bars_map.values().map(|v| v.len()).max().unwrap_or(0);
-
-        // 2) states_by_symbol（逐 bar；长度不齐时按网格长度补齐「每 bar 同值」）
-        let states = parse_states(states_by_symbol.as_ref(), grid_len)?;
-
-        // 3) funding_by_symbol → BTreeMap<String, BTreeMap<i64, (f64, f64)>>
-        let funding = parse_funding(funding_by_symbol.as_ref())?;
+        let states = parse_states(states_by_instrument_id.as_ref(), grid_len)?;
+        let funding = parse_funding(funding_by_instrument_id.as_ref())?;
+        let registry = build_python_registry(bars_map.keys(), &self.instrument_mode)?;
 
         // 4) block_on 执行 async 回测主循环 —— detach 释放 GIL：
         // 临界区只触碰已物化的 Rust 数据（bars_map/states/funding），多线程可真并行；
@@ -570,12 +640,18 @@ impl PyBacktestRunner {
             let runner = self.inner.lock().map_err(|e| {
                 pyo3::exceptions::PyRuntimeError::new_err(format!("BacktestRunner lock 失败: {e}"))
             })?;
-            Ok(self
-                .runtime
-                .block_on(runner.run(&bars_map, &states, &funding, capital_budget)))
+            self.runtime
+                .block_on(runner.run_with_registry(
+                    &bars_map,
+                    &states,
+                    &funding,
+                    capital_budget,
+                    &registry,
+                ))
+                .map_err(pyo3::exceptions::PyValueError::new_err)
         })?;
 
-        Ok((&result).into())
+        Ok(PyBacktestResult::from_runner(&result))
     }
 }
 
@@ -590,8 +666,10 @@ struct RlStrategySpec {
     model_id: String,
     /// 观测组装规格（与训练侧同一份实现）
     spec: ObservationSpec,
-    /// 本策略负责的品种
-    symbol: Instrument,
+    /// 本策略负责的完整统一身份。
+    instrument_id: String,
+    /// 撮合/行情规格。
+    instrument: Instrument,
     /// 训练时的动作空间（必须覆盖 `[-1, 1]`，见 `ensure_ratio_passthrough`）
     action_space: ActionSpace,
 }
@@ -609,7 +687,7 @@ fn build_rl_spec(
     window_size: usize,
     features: &Bound<'_, PyAny>,
     action_space: Option<&Bound<'_, PyDict>>,
-    symbol: &str,
+    instrument_id: &str,
     mode: &InstrumentMode,
     stats: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<RlStrategySpec> {
@@ -623,11 +701,12 @@ fn build_rl_spec(
             "model_id / spec_version 不能为空",
         ));
     }
-    if !symbol.contains('/') && !symbol.contains('-') {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "symbol 需要 BASE/QUOTE 形式（如 BTC/USDT），收到: {symbol}"
-        )));
-    }
+    let resolved =
+        axon_kernel::resolve_instrument_id(instrument_id, mode.clone()).map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "add_rl_strategy instrument_id 无效: {e}"
+            ))
+        })?;
 
     let mut spec = ObservationSpec::new(window_size, parse_features(features)?)
         .map_err(|e| {
@@ -662,7 +741,8 @@ fn build_rl_spec(
         predict: predict.clone().unbind(),
         model_id: model_id.to_string(),
         spec,
-        symbol: mode.instrument(symbol),
+        instrument_id: resolved.instrument_id,
+        instrument: resolved.instrument,
         action_space,
     })
 }
@@ -776,8 +856,11 @@ fn parse_normalizer_stats(stats: &Bound<'_, PyAny>) -> PyResult<Vec<RunningStats
 /// ```python
 /// from axon_quant import strategy, worker
 /// k = worker.Kernel(initial_cash=100000.0)
-/// k.add_strategy(strategy.RuleStrategyImpl("ma", "BTCUSDT"))
-/// result = k.run(bars_by_symbol={"BTCUSDT": [...]}, states_by_symbol={...})
+/// k.add_strategy(strategy.RuleStrategyImpl("ma", "BTCUSDT.BINANCE"))
+/// result = k.run(
+///     bars_by_instrument_id={"BTCUSDT.BINANCE": [...]},
+///     states_by_instrument_id={...},
+/// )
 /// ```
 #[pyclass(name = "Kernel", module = "axon_worker")]
 pub struct PyKernel {
@@ -787,6 +870,10 @@ pub struct PyKernel {
     interval: String,
     /// 手续费率(已解析默认值并校验,`None` 在构造时即折算为默认值)
     fee_rate: f64,
+    /// 卖出附加费率（A 股印花税）；None = 无附加
+    sell_extra_fee_rate: Option<f64>,
+    /// 买入附加费率（A 股过户费买入侧）；None = 无附加
+    buy_extra_fee_rate: Option<f64>,
     margin_specs: Mutex<HashMap<String, MarginSpec>>,
     /// 已注册策略及其交易 symbol（symbol 用于构造 Host 的品种过滤）
     strategies: Mutex<Vec<(String, Arc<dyn Strategy>)>>,
@@ -801,7 +888,9 @@ pub struct PyKernel {
 #[pymethods]
 impl PyKernel {
     #[new]
-    #[pyo3(signature = (initial_cash=100000.0, futures=false, force_liquidate=false, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None))]
+    // Python 构造参数是稳定 API，新增市场费用开关只能追加；允许参数数量多于 7。
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (initial_cash=100000.0, futures=false, force_liquidate=false, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, equity=false, sell_extra_fee_rate=None, buy_extra_fee_rate=None, equity_currency=None, equity_lot_size=100.0, equity_t_plus_one=true))]
     fn new(
         initial_cash: f64,
         futures: bool,
@@ -810,6 +899,12 @@ impl PyKernel {
         contract_size: f64,
         interval: String,
         fee_rate: Option<f64>,
+        equity: bool,
+        sell_extra_fee_rate: Option<f64>,
+        buy_extra_fee_rate: Option<f64>,
+        equity_currency: Option<String>,
+        equity_lot_size: f64,
+        equity_t_plus_one: bool,
     ) -> PyResult<Self> {
         let runtime = tokio::runtime::Runtime::new().map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("创建 tokio runtime 失败: {e}"))
@@ -829,9 +924,19 @@ impl PyKernel {
             initial_cash,
             force_liquidate,
             // 与 `PyBacktestRunner::new` 同规则：futures 才谈结算方式与乘数
-            instrument_mode: build_instrument_mode(futures, settle.as_deref(), contract_size)?,
+            instrument_mode: build_instrument_mode(
+                futures,
+                settle.as_deref(),
+                contract_size,
+                equity,
+                equity_currency.as_deref(),
+                equity_lot_size,
+                equity_t_plus_one,
+            )?,
             interval,
             fee_rate,
+            sell_extra_fee_rate,
+            buy_extra_fee_rate,
             margin_specs: Mutex::new(HashMap::new()),
             strategies: Mutex::new(Vec::new()),
             rl_strategies: Mutex::new(Vec::new()),
@@ -842,15 +947,15 @@ impl PyKernel {
     }
 
     /// 注册一个策略（包装规则与 `BacktestRunner.add_strategy` 完全一致）
-    #[pyo3(signature = (strategy, name=None, symbol=None))]
+    #[pyo3(signature = (strategy, name=None, instrument_id=None))]
     fn add_strategy(
         &self,
         strategy: &Bound<'_, PyAny>,
         name: Option<String>,
-        symbol: Option<String>,
+        instrument_id: Option<String>,
     ) -> PyResult<()> {
-        let (symbol, s) = wrap_strategy(strategy, name, symbol)?;
-        kernel_lock(&self.strategies, "strategies")?.push((symbol, s));
+        let (instrument_id, s) = wrap_strategy(strategy, name, instrument_id)?;
+        kernel_lock(&self.strategies, "strategies")?.push((instrument_id, s));
         Ok(())
     }
 
@@ -877,7 +982,7 @@ impl PyKernel {
     /// 传了就按特征逐条对齐，条数必须等于特征数。
     // 绑定层签名由 Python 调用方决定（7 个必填 + 2 个可选），拆结构体会破坏现有位置参数
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (predict, model_id, spec_version, window_size, features, action_space=None, symbol="BTC/USDT", stats=None))]
+    #[pyo3(signature = (predict, model_id, spec_version, window_size, features, action_space=None, instrument_id=None, stats=None))]
     fn add_rl_strategy(
         &self,
         predict: &Bound<'_, PyAny>,
@@ -886,9 +991,14 @@ impl PyKernel {
         window_size: usize,
         features: &Bound<'_, PyAny>,
         action_space: Option<&Bound<'_, PyDict>>,
-        symbol: &str,
+        instrument_id: Option<&str>,
         stats: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        let instrument_id = instrument_id.ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(
+                "add_rl_strategy 缺少 instrument_id；不再提供 symbol 默认别名",
+            )
+        })?;
         let spec = build_rl_spec(
             predict,
             model_id,
@@ -896,7 +1006,7 @@ impl PyKernel {
             window_size,
             features,
             action_space,
-            symbol,
+            instrument_id,
             &self.instrument_mode,
             stats,
         )?;
@@ -930,60 +1040,95 @@ impl PyKernel {
 
     /// 参数语义与 `BacktestRunner.run` 完全一致
     ///
-    /// - `bars_by_symbol`: `dict[str, list[dict | None]]`，各 symbol 等长逐网格点
-    /// - `states_by_symbol`: dict[str, dict | list[dict]]；list 按逐 bar 注入，
-    ///   单对象展开为「每 bar 同值」。state 经 `build_frames` 进帧，再由内核
-    ///   按 `(帧时间戳, 品种)` 回填到 `BarClosedEvent.state`
-    /// - `funding_by_symbol`: `dict[str, dict[int, tuple(rate, mark_price)]]`
+    /// - `bars_by_instrument_id`: 完整 ID → 等长逐网格 bar
+    /// - `states_by_instrument_id`: 完整 ID → 逐 bar state；单对象展开为同值
+    /// - `funding_by_instrument_id`: 完整 ID → 资金费时间戳表
     /// - `capital_budget`: `float | None`（`initial_cash × leverage`）
     /// - `journal_path`: `str | None`，首跑录制：传入则把本次运行收到的全部外部
     ///   输入（含当帧逐 bar state）落 journal，供 `LiveRecovery.resume` 崩溃恢复
     ///   重演 / 契约测试构造 fixture。对照重演：`LiveRecovery` 构造参数必须与
     ///   本侧内核参数一致（initial_cash / interval / fee_rate / 品种口径）。
-    #[pyo3(signature = (bars_by_symbol, states_by_symbol=None, funding_by_symbol=None, capital_budget=None, journal_path=None, on_progress=None))]
+    #[pyo3(signature = (bars_by_instrument_id, states_by_instrument_id=None, funding_by_instrument_id=None, capital_budget=None, journal_path=None, on_progress=None))]
     #[allow(clippy::too_many_arguments)] // pyo3 强制参数扁平，无法包结构体
     fn run(
         &self,
         py: Python<'_>,
-        bars_by_symbol: &Bound<'_, PyDict>,
-        states_by_symbol: Option<Bound<'_, PyDict>>,
-        funding_by_symbol: Option<Bound<'_, PyDict>>,
+        bars_by_instrument_id: &Bound<'_, PyDict>,
+        states_by_instrument_id: Option<Bound<'_, PyDict>>,
+        funding_by_instrument_id: Option<Bound<'_, PyDict>>,
         capital_budget: Option<f64>,
         journal_path: Option<String>,
         on_progress: Option<Bound<'_, PyAny>>,
     ) -> PyResult<PyBacktestResult> {
-        let bars_map = parse_bars(bars_by_symbol)?;
+        let bars_map = parse_bars(bars_by_instrument_id)?;
         if bars_map.is_empty() {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "bars_by_symbol 不能为空",
+                "bars_by_instrument_id 不能为空",
             ));
         }
         let grid_len = bars_map.values().map(|v| v.len()).max().unwrap_or(0);
-        let states = parse_states(states_by_symbol.as_ref(), grid_len)?;
-        let funding = parse_funding(funding_by_symbol.as_ref())?;
+        let states = parse_states(states_by_instrument_id.as_ref(), grid_len)?;
+        let funding = parse_funding(funding_by_instrument_id.as_ref())?;
 
-        let frames = build_frames(&bars_map, &self.instrument_mode, Some(&states))
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        let strategies = kernel_lock(&self.strategies, "strategies")?.clone();
+        let mut registry = build_python_registry(bars_map.keys(), &self.instrument_mode)?;
+        for (instrument_id, _) in &strategies {
+            registry
+                .resolve_and_register(instrument_id, self.instrument_mode.clone())
+                .map_err(|e| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "策略 instrument_id {instrument_id} 无法注册: {e}"
+                    ))
+                })?;
+        }
+        for spec in kernel_lock(&self.rl_strategies, "rl strategies")?.iter() {
+            registry
+                .resolve_and_register(&spec.instrument_id, self.instrument_mode.clone())
+                .map_err(|e| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "RL 策略 instrument_id {} 无法注册: {e}",
+                        spec.instrument_id
+                    ))
+                })?;
+        }
+
+        let frames = build_frames_with_registry(
+            &bars_map,
+            &self.instrument_mode,
+            Some(&states),
+            Some(&registry),
+        )
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         // 屏障的期望品种全集 = 本次网格里出现过的全部 instrument
-        let expected_instruments: HashSet<Instrument> = frames
+        let expected_instruments: HashSet<String> = frames
             .iter()
-            .flat_map(|frame| frame.bars.iter().map(|(instrument, _)| instrument.clone()))
+            .flat_map(|frame| {
+                frame
+                    .bars
+                    .iter()
+                    .map(|(instrument_id, _, _)| instrument_id.clone())
+            })
             .collect();
 
         // 先克隆出本次运行需要的状态，避免持锁跑完整段回测
         let strategies = kernel_lock(&self.strategies, "strategies")?.clone();
         let margin_specs = kernel_lock(&self.margin_specs, "margin")?.clone();
+        let margin_specs = crate::backtest::margin_specs_for_registry(&margin_specs, &registry)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let manifest = kernel_lock(&self.manifest, "manifest")?.clone();
 
         let config = KernelConfig {
             initial_cash: self.initial_cash,
             fee_rate: self.fee_rate,
+            sell_extra_fee_rate: self.sell_extra_fee_rate,
+            buy_extra_fee_rate: self.buy_extra_fee_rate,
             force_liquidate: self.force_liquidate,
             margin_specs,
-            instrument_mode: self.instrument_mode,
+            instrument_mode: self.instrument_mode.clone(),
+            instruments_by_id: registry.clone(),
             interval: self.interval.clone(),
             capital_budget,
-            funding_by_symbol: funding,
+            funding_by_instrument_id: funding,
             expected_instruments,
             // rebalance_threshold / seed 走默认值（0.001 / 0.0005 / 5 / 100.0），
             // 与 `BacktestRunner` 的模块常量逐位一致（parity 前提）
@@ -1003,10 +1148,16 @@ impl PyKernel {
         // StrategyHost::on_event 契约只有 Vec<OrderIntent>（无错误通道），
         // 不为此改遍内核 trait 的全部实现。
         let fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        for (symbol, strategy) in &strategies {
-            kernel.add_host(Box::new(BarContextSim::new_with_fatal(
+        for (instrument_id, strategy) in &strategies {
+            let instrument = registry.instrument(instrument_id).cloned().ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "策略 instrument_id {instrument_id} 缺少 Instrument 规格"
+                ))
+            })?;
+            kernel.add_host(Box::new(BarContextSim::with_instrument_id_and_fatal(
                 strategy.clone(),
-                self.instrument_mode.instrument(symbol),
+                instrument_id.clone(),
+                instrument,
                 handle.clone(),
                 fatal.clone(),
             )));
@@ -1019,10 +1170,11 @@ impl PyKernel {
             for spec in rl_strategies.iter() {
                 let backend =
                     PyRatioBackend::new(spec.predict.clone_ref(py), spec.model_id.clone());
-                let host = RLStrategyHost::new(
+                let host = RLStrategyHost::with_instrument_id(
                     Box::new(backend),
                     spec.spec.clone(),
-                    spec.symbol.clone(),
+                    spec.instrument_id.clone(),
+                    spec.instrument.clone(),
                     spec.action_space.clone(),
                 )
                 .map_err(|e| {
@@ -1084,7 +1236,7 @@ impl PyKernel {
         }
 
         let py_result =
-            PyBacktestResult::from_kernel(&result, (strategies.len() + rl_count) as u32);
+            PyBacktestResult::from_kernel(&result, (strategies.len() + rl_count) as u32, &registry);
         *kernel_lock(&self.last_result, "result")? = Some(py_result.clone());
         Ok(py_result)
     }
@@ -1200,6 +1352,8 @@ pub struct PyLiveRecovery {
     accounting: AccountingMode,
     interval: String,
     fee_rate: f64,
+    sell_extra_fee_rate: Option<f64>,
+    buy_extra_fee_rate: Option<f64>,
     strategies: Mutex<Vec<(String, Arc<dyn Strategy>)>>,
     /// 驱动策略 `decide()` 的 runtime；`Kernel` 主回路本身是同步的
     runtime: tokio::runtime::Runtime,
@@ -1210,7 +1364,7 @@ impl PyLiveRecovery {
     /// `shadow_cash` 缺省取 `initial_cash`（首跑 LiveSink 以 initial_cash 入金）
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (initial_cash=100000.0, shadow_cash=None, accounting="cash".to_string(), futures=false, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None))]
+    #[pyo3(signature = (initial_cash=100000.0, shadow_cash=None, accounting="cash".to_string(), futures=false, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, equity=false, sell_extra_fee_rate=None, buy_extra_fee_rate=None))]
     fn new(
         initial_cash: f64,
         shadow_cash: Option<f64>,
@@ -1220,6 +1374,9 @@ impl PyLiveRecovery {
         contract_size: f64,
         interval: String,
         fee_rate: Option<f64>,
+        equity: bool,
+        sell_extra_fee_rate: Option<f64>,
+        buy_extra_fee_rate: Option<f64>,
     ) -> PyResult<Self> {
         if !initial_cash.is_finite() || initial_cash <= 0.0 {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -1264,25 +1421,35 @@ impl PyLiveRecovery {
             shadow_cash: Decimal::from_f64(shadow_cash).ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err("shadow_cash 转 Decimal 失败")
             })?,
-            instrument_mode: build_instrument_mode(futures, settle.as_deref(), contract_size)?,
+            instrument_mode: build_instrument_mode(
+                futures,
+                settle.as_deref(),
+                contract_size,
+                equity,
+                None,
+                100.0,
+                true,
+            )?,
             accounting: accounting_mode,
             interval,
             fee_rate,
+            sell_extra_fee_rate,
+            buy_extra_fee_rate,
             strategies: Mutex::new(Vec::new()),
             runtime,
         })
     }
 
     /// 注册一个宿主策略（包装规则与 `PyKernel.add_strategy` 完全一致）
-    #[pyo3(signature = (strategy, name=None, symbol=None))]
+    #[pyo3(signature = (strategy, name=None, instrument_id=None))]
     fn add_strategy(
         &self,
         strategy: &Bound<'_, PyAny>,
         name: Option<String>,
-        symbol: Option<String>,
+        instrument_id: Option<String>,
     ) -> PyResult<()> {
-        let (symbol, s) = wrap_strategy(strategy, name, symbol)?;
-        kernel_lock(&self.strategies, "strategies")?.push((symbol, s));
+        let (instrument_id, s) = wrap_strategy(strategy, name, instrument_id)?;
+        kernel_lock(&self.strategies, "strategies")?.push((instrument_id, s));
         Ok(())
     }
 
@@ -1318,23 +1485,44 @@ impl PyLiveRecovery {
         })?;
         let manifest_d = manifest_dict(py, &manifest, entries.len())?;
 
+        let mut registry = axon_kernel::InstrumentRegistry::new();
+        for (instrument_id, _) in &strategies {
+            registry
+                .resolve_and_register(instrument_id, self.instrument_mode.clone())
+                .map_err(|e| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "策略 instrument_id {instrument_id} 无法注册: {e}"
+                    ))
+                })?;
+        }
         let config = KernelConfig {
             initial_cash: self.initial_cash,
             fee_rate: self.fee_rate,
-            instrument_mode: self.instrument_mode,
+            sell_extra_fee_rate: self.sell_extra_fee_rate,
+            buy_extra_fee_rate: self.buy_extra_fee_rate,
+            instrument_mode: self.instrument_mode.clone(),
+            instruments_by_id: registry.clone(),
             interval: self.interval.clone(),
             // 屏障期望品种留空：由 restore_frame_metadata 按 journal 条目重建
             //（传了反而压制重建语义，见 set_expected_if_empty）
             ..KernelConfig::default()
         };
-        let sink = LiveSink::for_replay(self.shadow_cash).with_accounting_mode(self.accounting);
+        let sink = LiveSink::for_replay(self.shadow_cash)
+            .with_accounting_mode(self.accounting)
+            .with_instrument_ids(registry.clone());
         let mut kernel = Kernel::new(config, Box::new(sink));
         kernel.set_manifest(manifest);
         let handle = self.runtime.handle().clone();
-        for (symbol, strategy) in &strategies {
-            kernel.add_host(Box::new(BarContextSim::new(
+        for (instrument_id, strategy) in &strategies {
+            let instrument = registry.instrument(instrument_id).cloned().ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "策略 instrument_id {instrument_id} 缺少 Instrument 规格"
+                ))
+            })?;
+            kernel.add_host(Box::new(BarContextSim::with_instrument_id(
                 strategy.clone(),
-                self.instrument_mode.instrument(symbol),
+                instrument_id.clone(),
+                instrument,
                 handle.clone(),
             )));
         }
@@ -1387,14 +1575,275 @@ fn local_snapshot_dict<'py>(
     Ok(d)
 }
 
+fn instrument_symbol(instrument: &Instrument) -> String {
+    format!(
+        "{}/{}",
+        instrument.base().as_str(),
+        instrument.quote().as_str()
+    )
+}
+
+fn py_book<'py>(py: Python<'py>, book: &BookSnapshot) -> PyResult<Bound<'py, PyDict>> {
+    let result = PyDict::new(py);
+    let bids = PyList::empty(py);
+    let asks = PyList::empty(py);
+    for (levels, target) in [(&book.bids, &bids), (&book.asks, &asks)] {
+        for level in levels {
+            let row = PyDict::new(py);
+            row.set_item("price", level.price)?;
+            row.set_item("quantity", level.quantity)?;
+            target.append(row)?;
+        }
+    }
+    result.set_item("timestamp", book.timestamp)?;
+    result.set_item("sequence", book.sequence)?;
+    result.set_item("bids", bids)?;
+    result.set_item("asks", asks)?;
+    Ok(result)
+}
+
+fn py_event_context<'py>(py: Python<'py>, ctx: &HostCtx) -> PyResult<Bound<'py, PyDict>> {
+    let result = PyDict::new(py);
+    let positions = PyDict::new(py);
+    for (instrument_id, quantity) in &ctx.positions {
+        positions.set_item(instrument_id, quantity)?;
+    }
+    let last_price = PyDict::new(py);
+    for (instrument_id, price) in &ctx.last_price {
+        last_price.set_item(instrument_id, price)?;
+    }
+    let books = PyDict::new(py);
+    for (instrument_id, book) in &ctx.books {
+        books.set_item(instrument_id, py_book(py, book)?)?;
+    }
+    result.set_item("equity", ctx.equity)?;
+    result.set_item("positions", positions)?;
+    result.set_item("last_price", last_price)?;
+    result.set_item("books", books)?;
+    result.set_item("event_time_ns", ctx.event_time_ns)?;
+    Ok(result)
+}
+
+fn py_event_base<'py>(
+    py: Python<'py>,
+    event_type: &str,
+    instrument_id: &str,
+    timestamp_ns: i64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let event = PyDict::new(py);
+    event.set_item("type", event_type)?;
+    event.set_item("instrument_id", instrument_id)?;
+    event.set_item("timestamp_ns", timestamp_ns)?;
+    Ok(event)
+}
+
+fn py_order_event<'py>(
+    py: Python<'py>,
+    view: &OrderEventView,
+    instrument_id: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let event = py_event_base(py, "order", instrument_id, view.ts)?;
+    event.set_item("order_id", view.order_id)?;
+    match &view.action {
+        OrderAction::Submitted(order) => {
+            event.set_item("status", "submitted")?;
+            event.set_item("side", format!("{:?}", order.side).to_lowercase())?;
+            event.set_item("quantity", order.quantity.as_f64())?;
+            let price = match &order.order_type {
+                axon_core::OrderType::Limit { price }
+                | axon_core::OrderType::StopLimit { price, .. } => Some(price.as_f64()),
+                _ => None,
+            };
+            event.set_item("price", price)?;
+            event.set_item("order_type", format!("{:?}", order.order_type))?;
+        }
+        OrderAction::Cancelled(_) => event.set_item("status", "cancelled")?,
+        OrderAction::Modified { new_quantity, .. } => {
+            event.set_item("status", "modified")?;
+            event.set_item("new_quantity", new_quantity.as_f64())?;
+        }
+        OrderAction::Rejected { reason, .. } => {
+            event.set_item("status", "rejected")?;
+            event.set_item("reason", reason)?;
+        }
+        _ => {
+            // core 的非穷尽订单状态：未知变体不向 Python 编造状态。
+            event.set_item("status", "unknown")?;
+        }
+    }
+    Ok(event)
+}
+
+fn py_fill_event<'py>(
+    py: Python<'py>,
+    view: &FillEventView,
+    instrument_id: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let event = py_event_base(py, "fill", instrument_id, view.ts)?;
+    event.set_item("price", view.price)?;
+    event.set_item("quantity", view.quantity)?;
+    event.set_item(
+        "side",
+        view.side.map(|side| format!("{side:?}").to_lowercase()),
+    )?;
+    event.set_item("buyer_order_id", view.buyer_order_id)?;
+    event.set_item("seller_order_id", view.seller_order_id)?;
+    event.set_item("fill_id", view.fill_id)?;
+    event.set_item("taker_order_id", view.taker_order_id)?;
+    event.set_item("maker_order_id", view.maker_order_id)?;
+    Ok(event)
+}
+
+/// Python 事件桥：bar 决策仍委托 BarContextSim，其余事件显式 opt-in。
+struct PythonEventHost {
+    bars: BarContextSim,
+    instrument: Instrument,
+    instrument_id: String,
+    callback: Py<PyAny>,
+    name: String,
+    warned_failures: u32,
+}
+
+impl PythonEventHost {
+    fn new(
+        bars: BarContextSim,
+        instrument: Instrument,
+        instrument_id: String,
+        callback: Py<PyAny>,
+    ) -> Self {
+        let name = bars.name().to_string();
+        Self {
+            bars,
+            instrument,
+            instrument_id,
+            callback,
+            name,
+            warned_failures: 0,
+        }
+    }
+
+    fn instrument_matches(
+        &self,
+        instrument_id: Option<&str>,
+        instrument: Option<&Instrument>,
+    ) -> bool {
+        match instrument_id {
+            Some(id) => id == self.instrument_id,
+            // 仅旧 journal / 缺身份事件允许确定性 legacy 规格匹配。
+            None => instrument == Some(&self.instrument),
+        }
+    }
+
+    fn dispatch(&mut self, py: Python<'_>, method: &str, event: Bound<'_, PyDict>, ctx: &HostCtx) {
+        let context = match py_event_context(py, ctx) {
+            Ok(context) => context,
+            Err(error) => {
+                tracing::warn!(host = %self.name, method, %error, "构造 Python 事件上下文失败");
+                return;
+            }
+        };
+        let callback = self.callback.bind(py);
+        if !callback.hasattr(method).unwrap_or(false) {
+            return;
+        }
+        if let Err(error) = callback.call_method1(method, (event, context)) {
+            // 前三次保留完整告警，之后降为 debug；策略异常不能终止 driver。
+            if self.warned_failures < 3 {
+                tracing::warn!(
+                    host = %self.name,
+                    method,
+                    %error,
+                    "Python 事件回调失败，已忽略并继续"
+                );
+                self.warned_failures += 1;
+            } else {
+                tracing::debug!(host = %self.name, method, %error, "Python 事件回调仍失败");
+            }
+        }
+    }
+}
+
+impl StrategyHost for PythonEventHost {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn on_event(
+        &mut self,
+        ev: &axon_kernel::BarClosedEvent<'_>,
+        ctx: &HostCtx,
+    ) -> Vec<axon_kernel::OrderIntent> {
+        self.bars.on_event(ev, ctx)
+    }
+
+    fn on_trade(&mut self, ev: &TradeEvent<'_>, ctx: &HostCtx) -> Vec<axon_kernel::OrderIntent> {
+        if !self.instrument_matches(Some(ev.instrument_id), Some(ev.instrument)) {
+            return Vec::new();
+        }
+        Python::attach(|py| {
+            let Ok(event) = py_event_base(py, "trade", ev.instrument_id, ev.ts) else {
+                return;
+            };
+            let _ = event.set_item("price", ev.price);
+            let _ = event.set_item("quantity", ev.quantity);
+            let _ = event.set_item("is_buy", ev.is_buy);
+            self.dispatch(py, "on_trade", event, ctx);
+        });
+        Vec::new()
+    }
+
+    fn on_quote(&mut self, ev: &QuoteEvent<'_>, ctx: &HostCtx) -> Vec<axon_kernel::OrderIntent> {
+        if !self.instrument_matches(Some(ev.instrument_id), Some(ev.instrument)) {
+            return Vec::new();
+        }
+        Python::attach(|py| {
+            let Ok(event) = py_event_base(py, "quote", ev.instrument_id, ev.ts) else {
+                return;
+            };
+            if let Ok(book) = py_book(py, ev.book) {
+                let _ = event.set_item("book", book);
+            }
+            self.dispatch(py, "on_quote", event, ctx);
+        });
+        Vec::new()
+    }
+
+    fn on_order(&mut self, ev: &OrderEventView, ctx: &HostCtx) -> Vec<axon_kernel::OrderIntent> {
+        if !self.instrument_matches(ev.instrument_id.as_deref(), ev.instrument.as_ref()) {
+            return Vec::new();
+        }
+        Python::attach(|py| {
+            let instrument_id = ev.instrument_id.as_deref().unwrap_or(&self.instrument_id);
+            if let Ok(event) = py_order_event(py, ev, instrument_id) {
+                self.dispatch(py, "on_order", event, ctx);
+            }
+        });
+        Vec::new()
+    }
+
+    fn on_fill(&mut self, ev: &FillEventView, ctx: &HostCtx) -> Vec<axon_kernel::OrderIntent> {
+        if !self.instrument_matches(ev.instrument_id.as_deref(), ev.instrument.as_ref()) {
+            return Vec::new();
+        }
+        Python::attach(|py| {
+            let instrument_id = ev.instrument_id.as_deref().unwrap_or(&self.instrument_id);
+            if let Ok(event) = py_fill_event(py, ev, instrument_id) {
+                self.dispatch(py, "on_fill", event, ctx);
+            }
+        });
+        Vec::new()
+    }
+}
+
 /// 从注册容器组装宿主列表（start / resume 共用）
 ///
 /// RL host 每次调用重建：自带逐 bar 历史窗口，复用会把上一次窗口带进
 /// 下一次观测（与 `PyKernel.run` 同口径）。
 fn live_hosts(driver: &PyLiveDriver, py: Python<'_>) -> PyResult<Vec<Box<dyn StrategyHost>>> {
-    let strategies = kernel_lock(&driver.strategies, "strategies")?.clone();
+    let strategies = clone_driver_strategies(&kernel_lock(&driver.strategies, "strategies")?, py);
     host_chain(
         &driver.instrument_mode,
+        &driver.registry,
         &strategies,
         &driver.rl_strategies,
         driver.runtime.handle().clone(),
@@ -1406,30 +1855,48 @@ fn live_hosts(driver: &PyLiveDriver, py: Python<'_>) -> PyResult<Vec<Box<dyn Str
 ///
 /// 规则策略包 `BarContextSim`（逐 bar 累积上下文，由 handle 驱动异步
 /// decide()）；RL 规格重建 `RLStrategyHost`。
+type RegisteredDriverStrategy = (String, Arc<dyn Strategy>, Option<Py<PyAny>>);
+
 fn host_chain(
-    mode: &InstrumentMode,
-    strategies: &[(String, Arc<dyn Strategy>)],
+    _mode: &InstrumentMode,
+    registry: &axon_kernel::InstrumentRegistry,
+    strategies: &[RegisteredDriverStrategy],
     rl_strategies: &Mutex<Vec<RlStrategySpec>>,
     handle: tokio::runtime::Handle,
     py: Python<'_>,
 ) -> PyResult<Vec<Box<dyn StrategyHost>>> {
-    let mut hosts: Vec<Box<dyn StrategyHost>> = strategies
-        .iter()
-        .map(|(symbol, s)| {
-            Box::new(BarContextSim::new(
-                s.clone(),
-                mode.instrument(symbol),
-                handle.clone(),
-            )) as Box<dyn StrategyHost>
-        })
-        .collect();
+    let mut hosts: Vec<Box<dyn StrategyHost>> = Vec::with_capacity(strategies.len());
+    for (instrument_id, s, callback) in strategies {
+        let instrument = registry.instrument(instrument_id).cloned().ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "策略 instrument_id {instrument_id} 未在驱动合约列表中注册"
+            ))
+        })?;
+        let bars = BarContextSim::with_instrument_id(
+            s.clone(),
+            instrument_id.clone(),
+            instrument.clone(),
+            handle.clone(),
+        );
+        let host: Box<dyn StrategyHost> = match callback {
+            Some(callback) => Box::new(PythonEventHost::new(
+                bars,
+                instrument,
+                instrument_id.clone(),
+                callback.clone_ref(py),
+            )),
+            None => Box::new(bars),
+        };
+        hosts.push(host);
+    }
     let rl_strategies = kernel_lock(rl_strategies, "rl strategies")?;
     for spec in rl_strategies.iter() {
         let backend = PyRatioBackend::new(spec.predict.clone_ref(py), spec.model_id.clone());
-        let host = RLStrategyHost::new(
+        let host = RLStrategyHost::with_instrument_id(
             Box::new(backend),
             spec.spec.clone(),
-            spec.symbol.clone(),
+            spec.instrument_id.clone(),
+            spec.instrument.clone(),
             spec.action_space.clone(),
         )
         .map_err(|e| {
@@ -1441,6 +1908,23 @@ fn host_chain(
         hosts.push(Box::new(host));
     }
     Ok(hosts)
+}
+
+/// paper/live 注册快照需要克隆 Python 对象；只在持有 GIL 时调用。
+fn clone_driver_strategies(
+    strategies: &[RegisteredDriverStrategy],
+    py: Python<'_>,
+) -> Vec<RegisteredDriverStrategy> {
+    strategies
+        .iter()
+        .map(|(symbol, strategy, callback)| {
+            (
+                symbol.clone(),
+                strategy.clone(),
+                callback.as_ref().map(|object| object.clone_ref(py)),
+            )
+        })
+        .collect()
 }
 
 /// 实盘驱动器：统一内核实时原语的 Python 面
@@ -1457,8 +1941,10 @@ fn host_chain(
 pub struct PyLiveDriver {
     /// 装配原料（add_rl_strategy 品种解析 + hosts 组装共用）
     instrument_mode: InstrumentMode,
-    /// 规则策略容器（复刻 PyKernel：攒列表、start/resume 时构造 hosts）
-    strategies: Mutex<Vec<(String, Arc<dyn Strategy>)>>,
+    /// 完整统一 ID ↔ Instrument/raw 映射。
+    registry: axon_kernel::InstrumentRegistry,
+    /// 规则策略容器（攒列表、start/resume 时构造 hosts）；第三项为可选事件对象
+    strategies: Mutex<Vec<RegisteredDriverStrategy>>,
     rl_strategies: Mutex<Vec<RlStrategySpec>>,
     /// 核心 driver；构造期即建成（adapter 封装 + v1 校验在 new 里发生）
     inner: Mutex<LiveDriver>,
@@ -1472,10 +1958,10 @@ impl PyLiveDriver {
     /// 接管其全部异步调用，绑定层不再直接触碰 adapter
     #[allow(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (config, symbols, initial_cash=100000.0, shadow_cash=None, accounting="wallet".to_string(), futures=true, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, existing_positions=None, min_notional=0.0))]
+    #[pyo3(signature = (config, instrument_ids, initial_cash=100000.0, shadow_cash=None, accounting="wallet".to_string(), futures=true, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, existing_positions=None, min_notional=0.0, raw_symbols=None, equity=false))]
     fn new(
         config: PyExchangeConfig,
-        symbols: Vec<String>,
+        instrument_ids: Vec<String>,
         initial_cash: f64,
         shadow_cash: Option<f64>,
         accounting: String,
@@ -1486,6 +1972,8 @@ impl PyLiveDriver {
         fee_rate: Option<f64>,
         existing_positions: Option<String>,
         min_notional: f64,
+        raw_symbols: Option<Vec<String>>,
+        equity: bool,
     ) -> PyResult<Self> {
         if !initial_cash.is_finite() || initial_cash <= 0.0 {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -1532,11 +2020,51 @@ impl PyLiveDriver {
                 "min_notional 必须是有限非负数，收到: {min_notional}"
             )));
         }
-        let instrument_mode = build_instrument_mode(futures, settle.as_deref(), contract_size)?;
+        let instrument_mode = build_instrument_mode(
+            futures,
+            settle.as_deref(),
+            contract_size,
+            equity,
+            None,
+            100.0,
+            true,
+        )?;
+        let mut registry = build_python_registry(&instrument_ids, &instrument_mode)?;
+        if let Some(raws) = &raw_symbols {
+            if raws.len() != instrument_ids.len() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "raw_symbols 数量必须与 instrument_ids 一致",
+                ));
+            }
+            // 显式 raw 仅覆盖交易所代码；ID 与规格不变。
+            for (id, raw) in instrument_ids.iter().zip(raws) {
+                let instrument = registry.instrument(id).cloned().ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!("instrument_id {id} 未注册"))
+                })?;
+                registry
+                    .register(axon_kernel::ResolvedInstrument {
+                        instrument_id: id.clone(),
+                        instrument,
+                        raw_symbol: raw.clone(),
+                    })
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            }
+        }
+        let exchange_symbols = instrument_ids
+            .iter()
+            .map(|id| {
+                registry.raw_symbol(id).map(str::to_string).ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "instrument_id {id} 缺少 raw symbol 映射"
+                    ))
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
         let kernel_config = KernelConfig {
             initial_cash,
             fee_rate,
-            instrument_mode,
+            instrument_mode: instrument_mode.clone(),
+            instruments_by_id: registry.clone(),
             interval: interval.clone(),
             ..KernelConfig::default()
         };
@@ -1563,7 +2091,7 @@ impl PyLiveDriver {
             kernel_config,
             accounting_mode,
             shadow_cash,
-            symbols,
+            exchange_symbols,
             existing_positions,
         )
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
@@ -1571,6 +2099,7 @@ impl PyLiveDriver {
         live.set_min_notional(min_notional);
         Ok(Self {
             instrument_mode,
+            registry,
             strategies: Mutex::new(Vec::new()),
             rl_strategies: Mutex::new(Vec::new()),
             inner: Mutex::new(live),
@@ -1578,16 +2107,22 @@ impl PyLiveDriver {
         })
     }
 
-    /// 注册一个宿主策略（包装规则与 `Kernel.add_strategy` 完全一致）
-    #[pyo3(signature = (strategy, name=None, symbol=None))]
+    /// 注册一个宿主策略；`enable_events=True` 时转发 quote/trade/order/fill。
+    #[pyo3(signature = (strategy, name=None, instrument_id=None, enable_events=false))]
     fn add_strategy(
         &self,
         strategy: &Bound<'_, PyAny>,
         name: Option<String>,
-        symbol: Option<String>,
+        instrument_id: Option<String>,
+        enable_events: bool,
     ) -> PyResult<()> {
-        let (symbol, s) = wrap_strategy(strategy, name, symbol)?;
-        kernel_lock(&self.strategies, "strategies")?.push((symbol, s));
+        let (instrument_id, s) = wrap_strategy(strategy, name, instrument_id)?;
+        let callback = if enable_events {
+            Some(strategy.clone().unbind())
+        } else {
+            None
+        };
+        kernel_lock(&self.strategies, "strategies")?.push((instrument_id, s, callback));
         Ok(())
     }
 
@@ -1596,7 +2131,7 @@ impl PyLiveDriver {
     /// 文档同 `Kernel.add_rl_strategy`：`predict` 是 `(list[float]) -> float`
     /// 的目标占比回调；`stats` 是训练期归一化统计量，条数必须等于特征数。
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (predict, model_id, spec_version, window_size, features, action_space=None, symbol="BTC/USDT", stats=None))]
+    #[pyo3(signature = (predict, model_id, spec_version, window_size, features, action_space=None, instrument_id=None, stats=None))]
     fn add_rl_strategy(
         &self,
         predict: &Bound<'_, PyAny>,
@@ -1605,9 +2140,14 @@ impl PyLiveDriver {
         window_size: usize,
         features: &Bound<'_, PyAny>,
         action_space: Option<&Bound<'_, PyDict>>,
-        symbol: &str,
+        instrument_id: Option<&str>,
         stats: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        let instrument_id = instrument_id.ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(
+                "add_rl_strategy 缺少 instrument_id；不再提供 symbol 默认别名",
+            )
+        })?;
         let spec = build_rl_spec(
             predict,
             model_id,
@@ -1615,7 +2155,7 @@ impl PyLiveDriver {
             window_size,
             features,
             action_space,
-            symbol,
+            instrument_id,
             &self.instrument_mode,
             stats,
         )?;
@@ -1743,15 +2283,23 @@ impl PyLiveDriver {
     ///
     /// `config` 为可省略键的 dict（键见 `risk_config_from_dict`），缺省键用
     /// 引擎默认值；`max_position_value` 是单品种目标仓名义额上限（金额口径），
-    /// `None` 表示不做该检查。resume 恢复路径不装配风控。
-    #[pyo3(signature = (config, max_position_value=None))]
+    /// `None` 表示不做该检查。`event_limits` 为可选的事件驱动额外限制 dict
+    /// （max_intents_per_window / window_ns / max_price_deviation）。
+    /// resume 恢复路径不装配风控。
+    #[pyo3(signature = (config, max_position_value=None, event_limits=None))]
     fn set_risk_config(
         &self,
         config: &Bound<'_, PyDict>,
         max_position_value: Option<f64>,
+        event_limits: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
         let cfg = risk_config_from_dict(config)?;
-        kernel_lock(&self.inner, "live driver")?.set_risk(cfg, max_position_value);
+        let limits = event_limits.map(event_limits_from_dict).transpose()?;
+        let mut driver = kernel_lock(&self.inner, "live driver")?;
+        driver.set_risk(cfg, max_position_value);
+        if let Some(limits) = limits {
+            driver.set_event_risk_limits(limits);
+        }
         Ok(())
     }
 
@@ -1832,8 +2380,10 @@ impl PyLiveDriver {
 pub struct PyPaperDriver {
     /// 装配原料（add_rl_strategy 品种解析 + hosts 组装共用）
     instrument_mode: InstrumentMode,
+    /// 完整统一 ID ↔ Instrument/raw 映射。
+    registry: axon_kernel::InstrumentRegistry,
     /// 规则策略容器（与 PyLiveDriver 同构：攒列表、start 时构造 hosts）
-    strategies: Mutex<Vec<(String, Arc<dyn Strategy>)>>,
+    strategies: Mutex<Vec<RegisteredDriverStrategy>>,
     rl_strategies: Mutex<Vec<RlStrategySpec>>,
     /// 核心 driver；构造期即建成（feed_bar / tick / snapshot 要求已 start）
     inner: Mutex<PaperDriver>,
@@ -1846,15 +2396,23 @@ impl PyPaperDriver {
     /// 纯内存撮合不接交易所，`new` 无 exchange config；默认模拟盘口
     /// （`SeedLiquidity` half_spread=0.0005）保证市价单有对手价可成交
     #[new]
-    #[pyo3(signature = (symbols, initial_cash=100000.0, futures=true, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (instrument_ids, initial_cash=100000.0, futures=true, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, book_recording_path=None, book_replay_path=None, book_replay_rows_per_tick=1, gateway_config=None, rest_bar_source=false, raw_symbols=None, equity=false))]
     fn new(
-        symbols: Vec<String>,
+        instrument_ids: Vec<String>,
         initial_cash: f64,
         futures: bool,
         settle: Option<String>,
         contract_size: f64,
         interval: String,
         fee_rate: Option<f64>,
+        book_recording_path: Option<String>,
+        book_replay_path: Option<String>,
+        book_replay_rows_per_tick: i64,
+        gateway_config: Option<PyExchangeConfig>,
+        rest_bar_source: bool,
+        raw_symbols: Option<Vec<String>>,
+        equity: bool,
     ) -> PyResult<Self> {
         if !initial_cash.is_finite() || initial_cash <= 0.0 {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -1871,38 +2429,145 @@ impl PyPaperDriver {
                 )));
             }
         };
-        let instrument_mode = build_instrument_mode(futures, settle.as_deref(), contract_size)?;
+        let instrument_mode = build_instrument_mode(
+            futures,
+            settle.as_deref(),
+            contract_size,
+            equity,
+            None,
+            100.0,
+            true,
+        )?;
+        let mut registry = build_python_registry(&instrument_ids, &instrument_mode)?;
+        if let Some(raws) = &raw_symbols {
+            if raws.len() != instrument_ids.len() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "raw_symbols 数量必须与 instrument_ids 一致",
+                ));
+            }
+            for (id, raw) in instrument_ids.iter().zip(raws) {
+                let instrument = registry.instrument(id).cloned().ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!("instrument_id {id} 未注册"))
+                })?;
+                registry
+                    .register(axon_kernel::ResolvedInstrument {
+                        instrument_id: id.clone(),
+                        instrument,
+                        raw_symbol: raw.clone(),
+                    })
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            }
+        }
         let config = KernelConfig {
             initial_cash,
             fee_rate,
-            instrument_mode,
+            instrument_mode: instrument_mode.clone(),
+            instruments_by_id: registry.clone(),
             interval: interval.clone(),
             ..KernelConfig::default()
         };
-        // 空 symbols 由 PaperDriver::new 校验拒绝（与 LiveDriver 同文案）
-        let paper = PaperDriver::new(None, config, symbols)
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        if book_recording_path.is_some() && book_replay_path.is_some() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "book_recording_path 与 book_replay_path 不能同时配置",
+            ));
+        }
+        if book_replay_rows_per_tick < 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "book_replay_rows_per_tick 必须是非负整数，收到: {book_replay_rows_per_tick}"
+            )));
+        }
+        // gateway 构造只创建 session（无网络）；真正连接由 Python connect() 完成。
+        // runtime 必须先于 session 创建，生命周期覆盖 driver 的全部使用。
+        let runtime = tokio::runtime::Runtime::new().map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("创建 tokio runtime 失败: {e}"))
+        })?;
+        let session = match gateway_config {
+            Some(gateway_config) => {
+                if book_replay_path.is_some() {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "簿文件回放不能与 gateway 实时行情同时使用",
+                    ));
+                }
+                let session = runtime
+                    .block_on(BinanceSession::new_public_market(
+                        gateway_config.inner,
+                        false,
+                    ))
+                    .map_err(|e| {
+                        pyo3::exceptions::PyValueError::new_err(format!(
+                            "构建公开行情 session 失败: {e}"
+                        ))
+                    })?;
+                session.set_kline_interval(&interval);
+                Some(Arc::new(tokio::sync::Mutex::new(
+                    Box::new(session) as Box<dyn ExchangeSession>
+                )))
+            }
+            None => None,
+        };
+        let raw_symbols = instrument_ids
+            .iter()
+            .map(|id| {
+                registry.raw_symbol(id).map(str::to_string).ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "instrument_id {id} 缺少 raw symbol 映射"
+                    ))
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let mut paper = PaperDriver::new_with_instrument_ids(
+            session,
+            config,
+            instrument_ids,
+            Some(raw_symbols),
+        )
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        paper.set_rest_bar_source(rest_bar_source);
+        if let Some(path) = book_recording_path {
+            paper = paper
+                .with_book_recording(Path::new(&path))
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        }
+        if let Some(path) = book_replay_path {
+            paper = paper
+                .with_book_replay(Path::new(&path), book_replay_rows_per_tick as usize)
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        }
         Ok(Self {
             instrument_mode,
+            registry,
             strategies: Mutex::new(Vec::new()),
             rl_strategies: Mutex::new(Vec::new()),
             inner: Mutex::new(paper),
-            runtime: tokio::runtime::Runtime::new().map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("创建 tokio runtime 失败: {e}"))
-            })?,
+            runtime,
         })
     }
 
-    /// 注册一个宿主策略（包装规则与 `Kernel.add_strategy` 完全一致）
-    #[pyo3(signature = (strategy, name=None, symbol=None))]
+    /// 连接公开行情 gateway；feed_bar/replay 模式为 no-op。
+    fn connect(&mut self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| {
+            kernel_lock(&self.inner, "paper driver")?
+                .connect()
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+        })
+    }
+
+    /// 注册一个宿主策略；`enable_events=True` 时转发 quote/trade/order/fill。
+    #[pyo3(signature = (strategy, name=None, instrument_id=None, enable_events=false))]
     fn add_strategy(
         &self,
         strategy: &Bound<'_, PyAny>,
         name: Option<String>,
-        symbol: Option<String>,
+        instrument_id: Option<String>,
+        enable_events: bool,
     ) -> PyResult<()> {
-        let (symbol, s) = wrap_strategy(strategy, name, symbol)?;
-        kernel_lock(&self.strategies, "strategies")?.push((symbol, s));
+        let (instrument_id, s) = wrap_strategy(strategy, name, instrument_id)?;
+        let callback = if enable_events {
+            Some(strategy.clone().unbind())
+        } else {
+            None
+        };
+        kernel_lock(&self.strategies, "strategies")?.push((instrument_id, s, callback));
         Ok(())
     }
 
@@ -1911,7 +2576,7 @@ impl PyPaperDriver {
     /// `predict` 是 `(list[float]) -> float` 的目标权益占比回调；`stats` 是
     /// 训练期归一化统计量，条数必须等于特征数。
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (predict, model_id, spec_version, window_size, features, action_space=None, symbol="BTC/USDT", stats=None))]
+    #[pyo3(signature = (predict, model_id, spec_version, window_size, features, action_space=None, instrument_id=None, stats=None))]
     fn add_rl_strategy(
         &self,
         predict: &Bound<'_, PyAny>,
@@ -1920,9 +2585,14 @@ impl PyPaperDriver {
         window_size: usize,
         features: &Bound<'_, PyAny>,
         action_space: Option<&Bound<'_, PyDict>>,
-        symbol: &str,
+        instrument_id: Option<&str>,
         stats: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        let instrument_id = instrument_id.ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(
+                "add_rl_strategy 缺少 instrument_id；不再提供 symbol 默认别名",
+            )
+        })?;
         let spec = build_rl_spec(
             predict,
             model_id,
@@ -1930,7 +2600,7 @@ impl PyPaperDriver {
             window_size,
             features,
             action_space,
-            symbol,
+            instrument_id,
             &self.instrument_mode,
             stats,
         )?;
@@ -1940,9 +2610,10 @@ impl PyPaperDriver {
 
     /// 起跑：建内核（PaperSink 虚拟撮合）、注册 hosts（无外部连接，直接 start）
     fn start(&self, py: Python<'_>) -> PyResult<()> {
-        let strategies = kernel_lock(&self.strategies, "strategies")?.clone();
+        let strategies = clone_driver_strategies(&kernel_lock(&self.strategies, "strategies")?, py);
         let hosts = host_chain(
             &self.instrument_mode,
+            &self.registry,
             &strategies,
             &self.rl_strategies,
             self.runtime.handle().clone(),
@@ -1956,12 +2627,12 @@ impl PyPaperDriver {
     /// 手工灌一根收市 bar（feed_bar 驱动模式）
     ///
     /// `timestamp` 为 bar 开市时刻（纳秒），事件时间戳 = 收市时刻（防前视）；
-    /// `symbol` 必须是 `new` 时声明过的品种。调用后需 `tick()` 步进消化。
+    /// `instrument_id` 必须是 `new` 时声明过的统一身份。调用后需 `tick()` 步进。
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (symbol, timestamp, open, high, low, close, volume))]
+    #[pyo3(signature = (instrument_id, timestamp, open, high, low, close, volume))]
     fn feed_bar(
         &mut self,
-        symbol: &str,
+        instrument_id: &str,
         timestamp: i64,
         open: f64,
         high: f64,
@@ -1970,7 +2641,7 @@ impl PyPaperDriver {
         volume: f64,
     ) -> PyResult<()> {
         kernel_lock(&self.inner, "paper driver")?
-            .feed_bar(symbol, timestamp, open, high, low, close, volume)
+            .feed_bar(instrument_id, timestamp, open, high, low, close, volume)
             .map_err(pyo3::exceptions::PyRuntimeError::new_err)
     }
 
@@ -1983,7 +2654,7 @@ impl PyPaperDriver {
 
     /// 运行中账面快照：`{equity, positions}`
     ///
-    /// equity = 现金 + 持仓按最近价盯市；positions key = `BASE/QUOTE`、
+    /// equity = 现金 + 持仓按最近价盯市；positions key = 完整 `instrument_id`、
     /// 值 = 净持仓数量（非零仓才出现在 dict 里）。
     fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let snap = kernel_lock(&self.inner, "paper driver")?
@@ -2040,6 +2711,7 @@ impl PyPaperDriver {
             d.set_item("entry_price", tr.entry_price as f64 / 1e6)?;
             d.set_item("entry_time_ns", tr.entry_time_ns)?;
             d.set_item("instrument", instrument_to_tuple(py, &tr.instrument)?)?;
+            d.set_item("instrument_id", tr.effective_instrument_id())?;
             d.set_item("entry_fill_ids", tr.entry_fill_ids.clone())?;
             d.set_item("exit_fill_ids", tr.exit_fill_ids.clone())?;
             list.append(d)?;
@@ -2056,15 +2728,21 @@ impl PyPaperDriver {
 
     /// 装配 pre-trade 风控（B3，start 前调用；未配置时驱动保持默认无风控行为）
     ///
-    /// 参数语义与 `LiveDriver.set_risk_config` 一致。
-    #[pyo3(signature = (config, max_position_value=None))]
+    /// 参数语义与 `LiveDriver.set_risk_config` 一致（含可选 event_limits）。
+    #[pyo3(signature = (config, max_position_value=None, event_limits=None))]
     fn set_risk_config(
         &self,
         config: &Bound<'_, PyDict>,
         max_position_value: Option<f64>,
+        event_limits: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
         let cfg = risk_config_from_dict(config)?;
-        kernel_lock(&self.inner, "paper driver")?.set_risk(cfg, max_position_value);
+        let limits = event_limits.map(event_limits_from_dict).transpose()?;
+        let mut driver = kernel_lock(&self.inner, "paper driver")?;
+        driver.set_risk(cfg, max_position_value);
+        if let Some(limits) = limits {
+            driver.set_event_risk_limits(limits);
+        }
         Ok(())
     }
 
@@ -2237,6 +2915,38 @@ fn kernel_lock<'a, T>(m: &'a Mutex<T>, what: &str) -> PyResult<MutexGuard<'a, T>
     })
 }
 
+/// 解析可选的事件驱动风控限制 dict（缺省字段 = 关闭/默认窗口）
+fn event_limits_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<EventRiskLimits> {
+    let mut limits = EventRiskLimits::default();
+    for (key, value) in dict.iter() {
+        let key: String = key.extract()?;
+        match key.as_str() {
+            "max_intents_per_window" => {
+                limits.max_intents_per_window = if value.is_none() {
+                    None
+                } else {
+                    Some(value.extract()?)
+                };
+            }
+            "window_ns" => limits.window_ns = value.extract()?,
+            "max_price_deviation" => {
+                limits.max_price_deviation = if value.is_none() {
+                    None
+                } else {
+                    Some(value.extract()?)
+                };
+            }
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "未知事件风控配置键 `{other}`（可用键: max_intents_per_window / \
+                     window_ns / max_price_deviation）"
+                )));
+            }
+        }
+    }
+    Ok(limits)
+}
+
 /// 风控配置 dict → `RiskConfig`（B3）：缺省键用引擎默认值，未知键直接报错
 /// （防调用方拼错键名后静默走默认值）
 fn risk_config_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<RiskConfig> {
@@ -2263,12 +2973,28 @@ fn risk_config_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<RiskConfig> {
     Ok(cfg)
 }
 
-/// futures / settle / contract_size → 品种撮合口径
+/// futures / settle / contract_size / equity(+规格) → 品种撮合口径
 fn build_instrument_mode(
     futures: bool,
     settle: Option<&str>,
     contract_size: f64,
+    equity: bool,
+    equity_currency: Option<&str>,
+    equity_lot_size: f64,
+    equity_t_plus_one: bool,
 ) -> PyResult<InstrumentMode> {
+    if equity {
+        if futures {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "equity 与 futures 不能同时为 true：股票与永续合约是不同品种口径",
+            ));
+        }
+        return Ok(InstrumentMode::Equity {
+            currency: Symbol::from(equity_currency.unwrap_or("CNY")),
+            lot_size: equity_lot_size,
+            t_plus_one: equity_t_plus_one,
+        });
+    }
     if !futures {
         return Ok(InstrumentMode::Spot);
     }
@@ -2337,17 +3063,22 @@ fn parse_states(
     Ok(m)
 }
 
-/// 资金费查找表：`symbol -> (纳秒时间戳 -> (rate, mark_price))`
+/// 资金费查找表：`instrument_id -> (纳秒时间戳 -> (rate, mark_price))`
 type FundingTable = BTreeMap<String, BTreeMap<i64, (f64, f64)>>;
 
-/// `funding_by_symbol` → 资金费查找表（键为 bar 纳秒时间戳）
-fn parse_funding(funding_by_symbol: Option<&Bound<'_, PyDict>>) -> PyResult<FundingTable> {
-    let Some(d) = funding_by_symbol else {
+/// `funding_by_instrument_id` → 资金费查找表（键为 bar 纳秒时间戳）
+fn parse_funding(funding_by_instrument_id: Option<&Bound<'_, PyDict>>) -> PyResult<FundingTable> {
+    let Some(d) = funding_by_instrument_id else {
         return Ok(BTreeMap::new());
     };
     let mut m = BTreeMap::new();
     for (k, v) in d.iter() {
         let key: String = k.extract()?;
+        if !key.contains('.') {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "funding_by_instrument_id 的键必须是完整 instrument_id（如 BTCUSDT-PERP.BINANCE），收到 {key}"
+            )));
+        }
         let sched: BTreeMap<i64, (f64, f64)> = v.extract()?;
         m.insert(key, sched);
     }
@@ -2449,12 +3180,19 @@ fn parse_margin_specs(specs: &Bound<'_, PyDict>) -> PyResult<HashMap<String, Mar
 fn wrap_strategy(
     strategy: &Bound<'_, PyAny>,
     name: Option<String>,
-    symbol: Option<String>,
+    instrument_id: Option<String>,
 ) -> PyResult<(String, Arc<dyn Strategy>)> {
     if let Ok(py_rule) = strategy.extract::<PyRef<'_, PyRuleStrategyImpl>>() {
         let inner = py_rule.inner.clone();
-        let symbol = inner.symbol().to_string();
-        return Ok((symbol, inner));
+        let resolved_id = inner.instrument_id().to_string();
+        if let Some(explicit) = instrument_id
+            && explicit != resolved_id
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "显式 instrument_id {explicit} 与策略自身身份 {resolved_id} 不一致"
+            )));
+        }
+        return Ok((resolved_id, inner));
     }
 
     let name = name.unwrap_or_else(|| {
@@ -2463,17 +3201,28 @@ fn wrap_strategy(
             .and_then(|v| v.extract::<String>())
             .unwrap_or_else(|_| "python_strategy".to_string())
     });
-    let symbol = symbol.unwrap_or_else(|| {
-        strategy
-            .getattr("symbol")
+    // 新协议不读取 strategy.symbol，也不回退 UNKNOWN；缺少统一身份必须显式失败。
+    let instrument_id = match instrument_id {
+        Some(id) => id,
+        None => strategy
+            .getattr("instrument_id")
             .and_then(|v| v.extract::<String>())
-            .unwrap_or_else(|_| "UNKNOWN".to_string())
-    });
+            .map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "策略缺少 instrument_id；新 API 不接受 symbol 作为静默别名",
+                )
+            })?,
+    };
+    if instrument_id.trim().is_empty() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "instrument_id 不能为空",
+        ));
+    }
     Ok((
-        symbol.clone(),
+        instrument_id.clone(),
         Arc::new(PythonStrategyImpl::new(
             name,
-            symbol,
+            instrument_id,
             strategy.clone().unbind(),
         )),
     ))
@@ -2562,7 +3311,7 @@ mod tests {
                 duplicates_missed: 1,
             },
         };
-        let py = PyBacktestResult::from_kernel(&result, 2);
+        let py = PyBacktestResult::from_kernel(&result, 2, &Default::default());
         assert_eq!(py.quality_ohlc_rejected, 7);
         assert_eq!(py.quality_invalid_qty_dropped, 2);
         assert_eq!(py.quality_duplicates_missed, 1);

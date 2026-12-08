@@ -44,12 +44,12 @@
 //! 不按保证金 / 名义价值放宽。若仍有差，把 `totalWalletBalance` /
 //! `totalUnrealizedProfit` / `availableBalance` 与 OMS cash 一起打印出来。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use axon_core::market::Side as CoreSide;
-use axon_core::types::{Instrument, Price, Quantity, SpotInstrument, Symbol};
+use axon_core::types::{Instrument, Price, Quantity, SpotInstrument, SwapSettle, Symbol};
 use axon_core::{Event, OrderAction};
 // 内核 OrderSpec（OrderIntent 载荷）与四域契约 OrderSpec 同名异型，后者取别名区分
 use axon_exchange::ability::ExchangeSession;
@@ -205,6 +205,7 @@ fn testnet_smoke_limit_cancel_market_reconcile() {
     );
     sink.submit(
         OrderIntent::Submit(OrderSpec {
+            instrument_id: btc().legacy_routing_id(),
             instrument: btc(),
             side: CoreSide::Buy,
             quantity: Quantity::from_f64(SMOKE_QTY),
@@ -265,6 +266,7 @@ fn testnet_smoke_limit_cancel_market_reconcile() {
     // ── 4) 市价买单 → 轮询 LiveSink 直到 OMS 收到 Filled ─────────────────
     sink.submit(
         OrderIntent::Submit(OrderSpec {
+            instrument_id: btc().legacy_routing_id(),
             instrument: btc(),
             side: CoreSide::Buy,
             quantity: Quantity::from_f64(SMOKE_QTY),
@@ -381,6 +383,7 @@ fn testnet_smoke_limit_cancel_market_reconcile() {
     // ── 6) 收尾：留一笔未成交挂单，验证 shutdown 会撤单 + disconnect ─────
     sink.submit(
         OrderIntent::Submit(OrderSpec {
+            instrument_id: btc().legacy_routing_id(),
             instrument: btc(),
             side: CoreSide::Buy,
             quantity: Quantity::from_f64(SMOKE_QTY),
@@ -452,7 +455,17 @@ fn testnet_config(api_key: String, api_secret: String) -> ExchangeConfig {
 
 /// 合约 testnet（CloudFront）偶发丢连接 / 握手超时，测试侧对**传输层**错误重试；
 /// 交易所返回的业务错误（非 2xx）不重试 —— 那才是要观察的结果。
-const REST_ATTEMPTS: usize = 4;
+/// 传输层重试次数：testnet 域名在部分网络下会间歇性 TCP reset（curl 实测
+/// 连续失败后可恢复），4 次短退避不足以覆盖抖动。可用环境变量下调。
+const REST_ATTEMPTS: usize = 8;
+/// 退避基数（毫秒）：线性增长并封顶 3s，避免长时间空等。
+const REST_BACKOFF_BASE_MS: u64 = 500;
+const REST_BACKOFF_CAP_MS: u64 = 3_000;
+
+fn retry_sleep(attempt: usize) {
+    let millis = (REST_BACKOFF_BASE_MS * attempt as u64).min(REST_BACKOFF_CAP_MS);
+    sleep(Duration::from_millis(millis));
+}
 
 /// 签名 query 统一带上 recvWindow：testnet 偶发时钟抖动会报 -1021
 fn signed_with_window(params: &str) -> String {
@@ -486,12 +499,24 @@ fn try_send(
             }
             request.send().await
         })
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| sanitize_transport_error(&e.to_string()))?;
     let status = response.status().as_u16();
     let body = runtime
         .block_on(response.json::<Value>())
         .map_err(|e| format!("响应不是 JSON: {e}"))?;
     Ok((status, body))
+}
+
+/// reqwest 的传输错误会带上完整 URL，而签名 query 含 `signature=`。
+/// 输出前把签名值打码，避免测试日志/报告泄漏可重放的请求签名。
+fn sanitize_transport_error(msg: &str) -> String {
+    let Some(start) = msg.find("signature=") else {
+        return msg.to_string();
+    };
+    let value_start = start + "signature=".len();
+    let rest = &msg[value_start..];
+    let value_end = rest.find(['&', ')', ' ']).unwrap_or(rest.len());
+    format!("{}signature=***{}", &msg[..start], &rest[value_end..])
 }
 
 fn check_status(path: &str, status: u16, body: &Value) -> Value {
@@ -526,7 +551,7 @@ fn signed_request(
             Err(err) => {
                 last_err = err;
                 println!("[smoke] {path} 第 {attempt} 次传输失败，重试: {last_err}");
-                sleep(Duration::from_millis(500 * attempt as u64));
+                retry_sleep(attempt);
             }
         }
     }
@@ -555,7 +580,7 @@ fn public_get(runtime: &Runtime, config: &ExchangeConfig, path: &str, query: &st
             Err(err) => {
                 last_err = err;
                 println!("[smoke] {path} 第 {attempt} 次传输失败，重试: {last_err}");
-                sleep(Duration::from_millis(500 * attempt as u64));
+                retry_sleep(attempt);
             }
         }
     }
@@ -809,6 +834,15 @@ fn btc() -> Instrument {
     })
 }
 
+/// 合约 testnet 的内核品种口径：与 LiveDriver 的 USDⓈ-M 永续配置一致。
+fn btc_swap() -> Instrument {
+    axon_kernel::InstrumentMode::Swap {
+        settle: SwapSettle::UsdMargin,
+        contract_size: 1.0,
+    }
+    .instrument(&format!("{BASE}/{QUOTE}"))
+}
+
 fn latest_order_id(sink: &LiveSink) -> OmsOrderId {
     sink.oms()
         .snapshot()
@@ -827,7 +861,7 @@ fn local_snapshot(sink: &LiveSink) -> LocalSnapshot {
         .into_iter()
         .filter_map(|position| {
             let quantity = position.quantity.to_f64()?;
-            (quantity.abs() > f64::EPSILON).then_some((position.symbol, quantity))
+            (quantity.abs() > f64::EPSILON).then_some((position.instrument_id, quantity))
         })
         .collect();
     let fill_ids = sink
@@ -2442,5 +2476,434 @@ fn testnet_e2e_signed_chain() {
     println!(
         "[e2e] 交易所签名链路（含开仓/挂单/撤单/平仓/持仓/流水/用户事件流）{} 步全部通过",
         report.entries.len()
+    );
+}
+
+/// testnet P0 事件地基验证：完整簿取样 + on_quote + OMS 回报驱动的
+/// on_order/on_fill + strategy_positions 与交易所持仓一致。
+///
+/// 数量固定 0.001 BTCUSDT，结束市价平仓并撤单。默认 ignored，需合约 testnet 凭证。
+#[test]
+#[ignore = "需要合约 testnet 网络与 BINANCE_API_KEY / BINANCE_API_SECRET"]
+fn testnet_book_and_strategy_callbacks() {
+    use std::sync::{Arc, Mutex};
+
+    use axon_kernel::{
+        BookSnapshot, HostCtx, InstrumentMode, OrderIntent, StrategyHost, TradeEvent,
+    };
+    use axon_worker::book_sampler::BookSampler;
+    use axon_worker::pump::KernelPump;
+    use tokio::sync::mpsc;
+
+    let api_key = std::env::var("BINANCE_API_KEY").expect("缺少 BINANCE_API_KEY");
+    let api_secret = std::env::var("BINANCE_API_SECRET").expect("缺少 BINANCE_API_SECRET");
+    assert!(!api_key.is_empty() && !api_secret.is_empty());
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let config = testnet_config(api_key, api_secret);
+    // 失败也必须清理：守卫在 panic 展开时撤挂单并平仓，避免遗留真实风险。
+    struct Cleanup<'a> {
+        runtime: &'a Runtime,
+        config: &'a ExchangeConfig,
+        armed: bool,
+    }
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            // Drop 里不能 panic（可能正处于 panic 展开）；清理失败只打印，
+            // 由调用方在正常路径上的显式断言保证"无遗留"。
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cancel_stale_open_orders(self.runtime, self.config);
+                flatten_position(self.runtime, self.config);
+            }));
+            if result.is_err() {
+                println!("[events] 警告：失败清理未完成，请立即检查 testnet 挂单/持仓");
+            }
+        }
+    }
+    let mut cleanup = Cleanup {
+        runtime: &runtime,
+        config: &config,
+        armed: true,
+    };
+    // 前置清理放在任何下单之前；本用例只允许 0.001 的开仓与等额平仓。
+    cancel_stale_open_orders(&runtime, &config);
+    ensure_one_way_mode(&runtime, &config);
+    flatten_position(&runtime, &config);
+
+    // fan-out：网关把 depth/trade 等行情复制给 pump，与 LiveDriver 同一条链路。
+    let (fanout_tx, fanout_rx) = mpsc::channel(4096);
+    let session = runtime
+        .block_on(BinanceSession::new(config.clone()))
+        .expect("session");
+    let gateway = ExchangeGateway::new(Box::new(session))
+        .expect("gateway")
+        .with_market_data_fanout(fanout_tx);
+    let mut gateway = Some(gateway);
+    let mut connected = false;
+    let mut connect_err = String::new();
+    for attempt in 1..=REST_ATTEMPTS {
+        match runtime.block_on(gateway.as_mut().expect("gateway").connect()) {
+            Ok(()) => {
+                connected = true;
+                break;
+            }
+            Err(err) => {
+                connect_err = err;
+                println!("[events] 连接第 {attempt} 次失败: {connect_err}");
+                retry_sleep(attempt);
+            }
+        }
+    }
+    assert!(connected, "testnet 连接失败: {connect_err}");
+    let gateway_ref = gateway.as_mut().expect("gateway");
+    gateway_ref
+        .subscribe(&[ExchangeSymbol::new(SYMBOL)], "1m")
+        .expect("订阅主行情");
+
+    // 1) 完整簿：subscribe_book 返回 session 维护的快照+增量簿
+    let book = gateway_ref
+        .subscribe_book(&ExchangeSymbol::new(SYMBOL))
+        .expect("subscribe_book");
+    let mut sampler = BookSampler::default();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut snapshot: Option<BookSnapshot> = None;
+    while Instant::now() < deadline {
+        if let Some(s) = sampler.sample("BTC/USDT", &book, Instant::now())
+            && s.best_bid().is_some()
+            && s.best_ask().is_some()
+        {
+            snapshot = Some(s);
+            break;
+        }
+        sleep(Duration::from_millis(300));
+    }
+    let snapshot = snapshot.expect("30s 内未拿到非空完整盘口");
+    assert!(snapshot.bids.len() <= 20 && snapshot.asks.len() <= 20);
+    println!(
+        "[events] 簿快照 bid={:?} ask={:?} levels={}/{} seq={:?}",
+        snapshot.best_bid(),
+        snapshot.best_ask(),
+        snapshot.bids.len(),
+        snapshot.asks.len(),
+        snapshot.sequence
+    );
+
+    // 2) Kernel + LiveSink + 真实 pump。策略只计数；订单由测试线程显式提交，
+    //    这样能分别验证「撤单 → on_order」与「成交 → on_fill」。
+    let opening = account_balances(&runtime, &config);
+    let sink = LiveSink::new(Box::new(gateway.take().expect("gateway")), opening.wallet)
+        .with_accounting_mode(AccountingMode::Wallet)
+        .with_instrument_mode(InstrumentMode::Swap {
+            settle: SwapSettle::UsdMargin,
+            contract_size: 1.0,
+        });
+
+    #[derive(Default)]
+    struct Counts {
+        quote: u32,
+        trade: u32,
+        order: u32,
+        fill: u32,
+        last_ctx_position: f64,
+        fill_ctx_position: f64,
+        books_seen: usize,
+    }
+    struct CountingHost {
+        counts: Arc<Mutex<Counts>>,
+    }
+    impl StrategyHost for CountingHost {
+        fn name(&self) -> &str {
+            "testnet-count"
+        }
+        fn on_event(
+            &mut self,
+            _ev: &axon_kernel::BarClosedEvent<'_>,
+            _ctx: &HostCtx,
+        ) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+        fn on_trade(&mut self, ev: &TradeEvent<'_>, ctx: &HostCtx) -> Vec<OrderIntent> {
+            let mut c = self.counts.lock().unwrap();
+            c.trade += 1;
+            c.last_ctx_position = ctx.position(ev.instrument_id).unwrap_or(0.0);
+            Vec::new()
+        }
+        fn on_quote(
+            &mut self,
+            ev: &axon_kernel::QuoteEvent<'_>,
+            ctx: &HostCtx,
+        ) -> Vec<OrderIntent> {
+            let mut c = self.counts.lock().unwrap();
+            c.quote += 1;
+            c.books_seen = ctx.books.len();
+            assert!(
+                ctx.book(ev.instrument_id).is_some(),
+                "on_quote 时 ctx.books 必须已注入同一品种"
+            );
+            Vec::new()
+        }
+        fn on_order(
+            &mut self,
+            ev: &axon_kernel::OrderEventView,
+            ctx: &HostCtx,
+        ) -> Vec<OrderIntent> {
+            let mut c = self.counts.lock().unwrap();
+            c.order += 1;
+            c.last_ctx_position = ctx
+                .position(ev.instrument_id.as_deref().unwrap_or("BTC/USDT"))
+                .unwrap_or(0.0);
+            println!(
+                "[events] on_order order_id={} action={:?}",
+                ev.order_id, ev.action
+            );
+            Vec::new()
+        }
+        fn on_fill(&mut self, ev: &axon_kernel::FillEventView, ctx: &HostCtx) -> Vec<OrderIntent> {
+            let mut c = self.counts.lock().unwrap();
+            c.fill += 1;
+            c.fill_ctx_position = ctx
+                .position(ev.instrument_id.as_deref().unwrap_or("BTC/USDT"))
+                .unwrap_or(0.0);
+            println!(
+                "[events] on_fill price={} qty={} ctx_position={}",
+                ev.price, ev.quantity, c.fill_ctx_position
+            );
+            Vec::new()
+        }
+    }
+
+    let counts = Arc::new(Mutex::new(Counts::default()));
+    let instrument_mode = InstrumentMode::Swap {
+        settle: SwapSettle::UsdMargin,
+        contract_size: 1.0,
+    };
+    let config_kernel = KernelConfig {
+        initial_cash: opening.wallet.to_f64().unwrap_or(0.0),
+        instrument_mode: instrument_mode.clone(),
+        ..KernelConfig::default()
+    };
+    let mut kernel = axon_kernel::Kernel::new(config_kernel, Box::new(sink));
+    kernel.add_host(Box::new(CountingHost {
+        counts: counts.clone(),
+    }));
+    let mut pump = KernelPump::with_instrument_mode(fanout_rx, instrument_mode);
+
+    // 每拍：先 pump 行情入队，再注入完整簿，最后 drain 回报并 step。
+    // 与 LiveDriver 相同，`poll_external` 必须每拍调用，否则队列空时回报不会被拉取。
+    let drive = |kernel: &mut axon_kernel::Kernel,
+                 pump: &mut KernelPump,
+                 sampler: &mut BookSampler,
+                 book: &Arc<tokio::sync::RwLock<axon_book::Book>>| {
+        for event in pump.drain().events {
+            // 测试未开 journal：行情用内存队列即可，避免在 cwd 留下恢复文件。
+            kernel.enqueue_in_memory(event);
+        }
+        sampler.sync_to_kernel(
+            kernel,
+            &HashMap::from([(btc_swap().legacy_routing_id(), book.clone())]),
+            Instant::now(),
+            None,
+        );
+        kernel.poll_external().expect("poll_external");
+        while kernel.step().expect("step") {}
+    };
+
+    // 3) 等真实 depth/trade 推流驱动 on_quote/on_trade（不伪造行情）。
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        drive(&mut kernel, &mut pump, &mut sampler, &book);
+        let c = counts.lock().unwrap();
+        if c.quote > 0 && c.trade > 0 {
+            break;
+        }
+        drop(c);
+        sleep(Duration::from_millis(250));
+    }
+    let (quote, trade) = {
+        let c = counts.lock().unwrap();
+        (c.quote, c.trade)
+    };
+    println!("[events] 行情回调 quote={quote} trade={trade}");
+    assert!(quote > 0, "未收到真实行情 on_quote（depth 推流）");
+    assert!(trade > 0, "未收到真实逐笔 on_trade");
+
+    // 4) 远离盘口的限价买单 → REST 撤单 → WS 终态回报驱动 on_order。
+    //    订单经 sink 提交，宿主回调由 kernel 统一分发。
+    let mark = mark_price(&runtime, &config);
+    let limit_price = limit_price_below(mark);
+    {
+        let sink = kernel
+            .sink_mut()
+            .as_any_mut()
+            .downcast_mut::<LiveSink>()
+            .expect("LiveSink");
+        let mut core = KernelCore::new(&KernelConfig::default());
+        let events = sink
+            .submit(
+                OrderIntent::Submit(OrderSpec {
+                    instrument_id: btc_swap().legacy_routing_id(),
+                    instrument: btc_swap(),
+                    side: CoreSide::Buy,
+                    quantity: Quantity::from_f64(SMOKE_QTY),
+                    price: Some(Price::from_f64(limit_price.to_f64().expect("限价可转 f64"))),
+                }),
+                &mut core,
+                &HostCtx::default(),
+            )
+            .expect("限价单应被 testnet 接受");
+        assert!(events.is_empty(), "live 提交不应立即合成事件");
+    };
+    let oms_id = latest_order_id(
+        kernel
+            .sink()
+            .as_any()
+            .downcast_ref::<LiveSink>()
+            .expect("LiveSink"),
+    );
+    println!(
+        "[events] 限价买单已受理 client=…{} price={limit_price}",
+        tail6(&oms_id.to_string())
+    );
+    // 撤单前确保订单已在交易所侧 NEW（避免竞态：先撤可能报未知订单）。
+    let (status, _) = order_status(&runtime, &config, &oms_id);
+    assert_eq!(status, "NEW", "限价单应停在 NEW（实际 {status}）");
+    // 故意走 REST 撤单而不是 OrderIntent::Cancel：后者会在本地立即合成
+    // Cancelled 事件，无法证明 on_order 来自交易所 WS 终态回报。
+    signed_delete(
+        &runtime,
+        &config,
+        "/fapi/v1/order",
+        &format!("symbol={SYMBOL}&origClientOrderId={oms_id}"),
+    );
+    let deadline = Instant::now() + STREAM_TIMEOUT;
+    while Instant::now() < deadline {
+        drive(&mut kernel, &mut pump, &mut sampler, &book);
+        if counts.lock().unwrap().order > 0 {
+            break;
+        }
+        sleep(Duration::from_millis(250));
+    }
+    let cancel_status = kernel
+        .sink()
+        .as_any()
+        .downcast_ref::<LiveSink>()
+        .expect("LiveSink")
+        .oms()
+        .snapshot()
+        .order_history
+        .iter()
+        .find(|record| record.order.id == oms_id)
+        .map(|record| record.order.status.clone());
+    assert!(
+        matches!(
+            cancel_status,
+            Some(OmsOrderStatus::Cancelled { filled_qty }) if filled_qty == Decimal::ZERO
+        ),
+        "OMS 未在 {}s 内收到 WS Cancelled 回报（当前 {cancel_status:?}）",
+        STREAM_TIMEOUT.as_secs()
+    );
+    assert!(
+        counts.lock().unwrap().order > 0,
+        "未收到 on_order 撤单回调（OMS 终态必须经 kernel 分发）"
+    );
+
+    // 5) 市价买单 → on_fill；等累计成交量达到 0.001（可能分多笔回报）后，
+    //    再核对最终 ctx 持仓，不能要求首个 on_fill 就等于全部数量。
+    {
+        let sink = kernel
+            .sink_mut()
+            .as_any_mut()
+            .downcast_mut::<LiveSink>()
+            .expect("LiveSink");
+        let mut core = KernelCore::new(&KernelConfig::default());
+        sink.submit(
+            OrderIntent::Submit(OrderSpec {
+                instrument_id: btc_swap().legacy_routing_id(),
+                instrument: btc_swap(),
+                side: CoreSide::Buy,
+                quantity: Quantity::from_f64(SMOKE_QTY),
+                price: None,
+            }),
+            &mut core,
+            &HostCtx::default(),
+        )
+        .expect("市价单应被 testnet 接受");
+    }
+    let market_id = latest_order_id(
+        kernel
+            .sink()
+            .as_any()
+            .downcast_ref::<LiveSink>()
+            .expect("LiveSink"),
+    );
+    let expected_qty = Decimal::from_f64(SMOKE_QTY).expect("SMOKE_QTY 可转 Decimal");
+    let deadline = Instant::now() + FILL_TIMEOUT;
+    let mut market_filled = false;
+    while Instant::now() < deadline {
+        drive(&mut kernel, &mut pump, &mut sampler, &book);
+        let filled = kernel
+            .sink()
+            .as_any()
+            .downcast_ref::<LiveSink>()
+            .expect("LiveSink")
+            .oms()
+            .snapshot()
+            .order_history
+            .iter()
+            .find(|record| record.order.id == market_id)
+            .map(|record| match &record.order.status {
+                OmsOrderStatus::Filled { filled_qty, .. } => *filled_qty,
+                OmsOrderStatus::PartiallyFilled { filled_qty, .. } => *filled_qty,
+                _ => Decimal::ZERO,
+            })
+            .unwrap_or(Decimal::ZERO);
+        if filled >= expected_qty {
+            market_filled = true;
+            break;
+        }
+        sleep(Duration::from_millis(250));
+    }
+    assert!(market_filled, "OMS 未在 {FILL_TIMEOUT:?} 内累计成交 0.001");
+    // 再驱动一拍，确保最后一条 Fill 事件已分发给 host。
+    drive(&mut kernel, &mut pump, &mut sampler, &book);
+    let c = counts.lock().unwrap();
+    println!(
+        "[events] quote={} trade={} order={} fill={} fill_ctx_position={} last_ctx_position={}",
+        c.quote, c.trade, c.order, c.fill, c.fill_ctx_position, c.last_ctx_position
+    );
+    assert!(c.fill > 0, "未收到 on_fill 回调（市价单未成交？）");
+    assert!(
+        (c.fill_ctx_position - SMOKE_QTY).abs() < 1e-6,
+        "最后一次 on_fill 的 ctx 持仓应为累计净仓 {}（实际 {}）",
+        SMOKE_QTY,
+        c.fill_ctx_position
+    );
+    drop(c);
+
+    // 6) OMS 持仓覆盖与交易所一致；随后平仓并确认无遗留挂单。
+    let local = kernel
+        .sink()
+        .strategy_positions()
+        .and_then(|positions| positions.get(&btc_swap().legacy_routing_id()).copied())
+        .unwrap_or(0.0);
+    let venue = position_amount(&runtime, &config).to_f64().unwrap_or(0.0);
+    println!("[events] strategy_positions BTC={local} / venue positionAmt={venue}");
+    assert!((local - venue).abs() < 1e-6, "OMS 与交易所持仓不一致");
+
+    flatten_position(&runtime, &config);
+    let after = position_amount(&runtime, &config);
+    assert_eq!(after, Decimal::ZERO, "收尾后仍有持仓: {after}");
+    assert!(open_orders(&runtime, &config).is_empty(), "收尾后仍有挂单");
+    // 正常收尾已完成；关掉守卫，避免 Drop 再发一次无意义的 REST 请求。
+    cleanup.armed = false;
+    println!(
+        "[events] 清理完成，已平仓且无挂单（market client=…{}）",
+        tail6(&market_id.to_string())
     );
 }

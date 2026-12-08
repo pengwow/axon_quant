@@ -51,9 +51,9 @@ def test_rl_host_produces_fills():
         1,
         FEATURES,
         CONTINUOUS_1_1,
-        "BTC/USDT",
+        "BTCUSDT.BINANCE",
     )
-    result = kernel.run(bars_by_symbol={"BTC/USDT": _bars()})
+    result = kernel.run(bars_by_instrument_id={"BTCUSDT.BINANCE": _bars()})
 
     assert calls == [1, 1, 1], "每 bar 一次推理，观测长度 = 1 特征 × 1 窗口"
     assert result.n_bars == 3
@@ -72,7 +72,7 @@ def test_rl_host_rejects_quantizing_action_space():
             1,
             FEATURES,
             {"type": "discrete", "n_quantity_bins": 4},
-            "BTC/USDT",
+            "BTCUSDT.BINANCE",
         )
 
 
@@ -139,10 +139,10 @@ def test_observation_stats_round_trip():
         1,
         ZSCORE_FEATURES,
         CONTINUOUS_1_1,
-        "BTC/USDT",
+        "BTCUSDT.BINANCE",
         stats,
     )
-    kernel.run(bars_by_symbol={"BTC/USDT": _bars()})
+    kernel.run(bars_by_instrument_id={"BTCUSDT.BINANCE": _bars()})
 
     assert seen, "predict 必须被调用"
     assert seen[0][0] == pytest.approx(1.0, rel=1e-9), "close 必须按训练统计量归一化"
@@ -156,6 +156,6 @@ def test_observation_stats_round_trip():
             1,
             ZSCORE_FEATURES,
             CONTINUOUS_1_1,
-            "BTC/USDT",
+            "BTCUSDT.BINANCE",
             stats[:1],
         )

@@ -77,6 +77,15 @@ fn make_market_order(id: u64, instrument: &Instrument, side: Side, qty: f64) -> 
             Quantity::from_f64(qty),
             TimeInForce::IOC,
         ),
+        Instrument::Equity(e) => Order::equity(
+            id,
+            e.symbol.clone(),
+            e.currency.clone(),
+            side,
+            OrderType::Market,
+            Quantity::from_f64(qty),
+            TimeInForce::IOC,
+        ),
     }
 }
 
@@ -93,13 +102,24 @@ fn base_config() -> BacktestEngineConfig {
 }
 
 fn build_orders(orders: &[(u64, &Instrument, Side, f64, i64)]) -> EventQueue {
+    build_orders_with_ids(orders, &HashMap::new())
+}
+
+fn build_orders_with_ids(
+    orders: &[(u64, &Instrument, Side, f64, i64)],
+    ids: &HashMap<u64, &str>,
+) -> EventQueue {
     let mut q = EventQueue::new();
     let mut b = EventBuilder::new(0);
     for (id, inst, side, qty, ts_ns) in orders {
+        let mut order = make_market_order(*id, inst, *side, *qty);
+        if let Some(instrument_id) = ids.get(id) {
+            order.instrument_id = (*instrument_id).to_string();
+        }
         q.push(b.order(
             Timestamp::from_nanos(*ts_ns),
             *id,
-            OrderAction::Submitted(make_market_order(*id, inst, *side, *qty)),
+            OrderAction::Submitted(order),
         ));
     }
     q
@@ -118,19 +138,25 @@ fn build_orders(orders: &[(u64, &Instrument, Side, f64, i64)]) -> EventQueue {
 fn per_leg_different_half_spread() {
     let spot = btc_spot();
     let perp = btc_perp();
-    let q = build_orders(&[
-        (1, &spot, Side::Buy, 0.05, 1_000_000_000),
-        (2, &perp, Side::Buy, 0.05, 2_000_000_000),
-    ]);
+    let spot_id = spot.legacy_routing_id();
+    let perp_id = perp.legacy_routing_id();
+    let ids: HashMap<u64, &str> = HashMap::from([(1, spot_id.as_str()), (2, perp_id.as_str())]);
+    let q = build_orders_with_ids(
+        &[
+            (1, &spot, Side::Buy, 0.05, 1_000_000_000),
+            (2, &perp, Side::Buy, 0.05, 2_000_000_000),
+        ],
+        &ids,
+    );
 
     let mut engine = BacktestEngine::new(base_config(), q);
-    // 0.7.0 新 API: per-leg 独立配线
-    engine.with_seed_liquidity_for(spot.clone(), 0.01, 3, 0.1);
-    engine.with_seed_liquidity_for(perp.clone(), 0.5, 3, 0.1);
+    // 同 label 的 spot/perp 必须用显式 ID 区分种子簿。
+    engine.with_seed_liquidity_for_id(&spot_id, 0.01, 3, 0.1);
+    engine.with_seed_liquidity_for_id(&perp_id, 0.5, 3, 0.1);
 
     // 单 leg begin_bar(走 per-leg):spot 和 perp 各清各自 book
-    engine.begin_bar(100.0, spot.clone());
-    engine.begin_bar(200.0, perp.clone());
+    engine.begin_bar_for_id(&spot_id, 100.0, spot.clone());
+    engine.begin_bar_for_id(&perp_id, 200.0, perp.clone());
     let result = engine.run();
 
     assert_eq!(

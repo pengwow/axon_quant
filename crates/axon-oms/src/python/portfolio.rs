@@ -24,10 +24,10 @@
 //!   读取走 `cash` / `positions` getter 转 dict。
 //!
 //! - `apply_fill` 在 Rust 端签名是 `apply_fill(&mut self, fill: &Fill)`,
-//!   `Fill` 是 5 字段结构(`fill_id` / `symbol` / `price` / `quantity` /
+//!   `Fill` 是 5 字段结构(`fill_id` / `instrument_id` / `price` / `quantity` /
 //!   `fee` / `timestamp`)。Python 端签名简化为:
 //!   ```text
-//!   apply_fill(fill_id, symbol, price, quantity, fee, timestamp=None)
+//!   apply_fill(fill_id, instrument_id, price, quantity, fee, timestamp=None)
 //!   ```
 //!   `timestamp=None` 时用 `Utc::now()`,符合 `Fill::default` 行为。
 //!
@@ -67,8 +67,8 @@ pub struct PyPosition {
 #[pymethods]
 impl PyPosition {
     #[getter]
-    fn symbol(&self) -> String {
-        self.inner.symbol.clone()
+    fn instrument_id(&self) -> String {
+        self.inner.instrument_id.clone()
     }
     #[getter]
     fn quantity(&self) -> String {
@@ -94,7 +94,7 @@ impl PyPosition {
     /// 序列化为 Python `dict`
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
-        d.set_item("symbol", &self.inner.symbol)?;
+        d.set_item("instrument_id", &self.inner.instrument_id)?;
         d.set_item("quantity", self.inner.quantity.to_string())?;
         d.set_item("avg_price", self.inner.avg_price.to_string())?;
         d.set_item("realized_pnl", self.inner.realized_pnl.to_string())?;
@@ -104,8 +104,11 @@ impl PyPosition {
 
     fn __repr__(&self) -> String {
         format!(
-            "Position(symbol={}, quantity={}, avg_price={}, realized_pnl={})",
-            self.inner.symbol, self.inner.quantity, self.inner.avg_price, self.inner.realized_pnl,
+            "Position(instrument_id={}, quantity={}, avg_price={}, realized_pnl={})",
+            self.inner.instrument_id,
+            self.inner.quantity,
+            self.inner.avg_price,
+            self.inner.realized_pnl,
         )
     }
 }
@@ -152,17 +155,16 @@ impl PyPortfolio {
     /// 应用一个 fill 事件
     ///
     /// **签名与 Rust 端对应**:`Fill` 字段是 `fill_id` / `instrument_id` /
-    /// `price` / `quantity` / `fee` / `timestamp`(Python 参数名仍为 `symbol`,
-    /// 映射到 `Fill.instrument_id`)。`quantity` 正=buy,负=sell
+    /// `price` / `quantity` / `fee` / `timestamp`。Python 参数使用统一
+    /// `instrument_id`；`quantity` 正=buy,负=sell
     /// (与 Rust 端 `apply_fill` 行为一致)。
     ///
     /// `timestamp=None` 时用 `Utc::now()`。
-    #[pyo3(signature = (fill_id, symbol, price, quantity, fee, timestamp=None))]
+    #[pyo3(signature = (fill_id, instrument_id, price, quantity, fee, timestamp=None))]
     fn apply_fill(
         &self,
         fill_id: String,
-        // Python-facing 参数名保持 `symbol`(backend 调用方约定);映射到 Rust Fill.instrument_id
-        symbol: String,
+        instrument_id: String,
         price: &Bound<'_, pyo3::types::PyAny>,
         quantity: &Bound<'_, pyo3::types::PyAny>,
         fee: &Bound<'_, pyo3::types::PyAny>,
@@ -183,9 +185,8 @@ impl PyPortfolio {
         };
         let fill = RustFill {
             fill_id,
-            instrument_id: symbol,
-            // 0.6.0 新增:Python 端 `apply_fill` 路径暂未携带结构化 instrument,
-            // 留 None 让老路径继续走字符串 `symbol` 兜底
+            instrument_id,
+            // 独立手工成交没有结构化规格；持仓归属直接使用完整身份字符串。
             instrument: None,
             price,
             quantity,
@@ -274,7 +275,7 @@ pub fn portfolio_to_dict<'py>(
     d.set_item("cash", cash_d)?;
     let pos_d = PyDict::new(py);
     for p in &snap.positions {
-        pos_d.set_item(&p.symbol, wrap_position(p.clone()))?;
+        pos_d.set_item(&p.instrument_id, wrap_position(p.clone()))?;
     }
     d.set_item("positions", pos_d)?;
     d.set_item("as_of", snap.as_of.to_rfc3339())?;
@@ -336,11 +337,11 @@ pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
 // 额外方法(放在主 impl 之外作为 helper，便于测试使用)
 impl PyPortfolio {
     /// 供测试访问单 symbol 持仓(避免暴露 `inner`)
-    pub fn get_position(&self, _py: Python<'_>, symbol: &str) -> Option<PyPosition> {
+    pub fn get_position(&self, _py: Python<'_>, instrument_id: &str) -> Option<PyPosition> {
         self.inner
             .lock()
             .positions
-            .get(symbol)
+            .get(instrument_id)
             .cloned()
             .map(|inner| PyPosition { inner })
     }
@@ -357,14 +358,14 @@ mod tests {
     #[test]
     fn position_getters_match_inner() {
         let pos = RustPosition {
-            symbol: "BTC-USDT".into(),
+            instrument_id: "BTC-USDT".into(),
             quantity: dec!(1.5),
             avg_price: dec!(50000),
             realized_pnl: dec!(250),
             updated_at: Utc::now(),
         };
         let py_pos = PyPosition { inner: pos.clone() };
-        assert_eq!(py_pos.symbol(), "BTC-USDT");
+        assert_eq!(py_pos.instrument_id(), "BTC-USDT");
         assert_eq!(py_pos.quantity(), "1.5");
         assert_eq!(py_pos.avg_price(), "50000");
         assert_eq!(py_pos.realized_pnl(), "250");
@@ -379,7 +380,7 @@ mod tests {
         Python::attach(|py| {
             let pos = PyPosition {
                 inner: RustPosition {
-                    symbol: "ETH-USDT".into(),
+                    instrument_id: "ETH-USDT".into(),
                     quantity: dec!(-2),
                     avg_price: dec!(3000),
                     realized_pnl: dec!(-50),
@@ -388,7 +389,7 @@ mod tests {
             };
             let d = pos.to_dict(py).unwrap();
             assert_eq!(
-                d.get_item("symbol")
+                d.get_item("instrument_id")
                     .unwrap()
                     .unwrap()
                     .extract::<String>()
@@ -484,7 +485,7 @@ mod tests {
             assert_eq!(usdt, "5000.0", "expected '5000.0', got '{usdt}'");
             // 持仓建立
             let pos = p.get_position(py, "BTC-USDT").unwrap();
-            assert_eq!(pos.symbol(), "BTC-USDT");
+            assert_eq!(pos.instrument_id(), "BTC-USDT");
             assert_eq!(pos.quantity(), "0.1");
             assert_eq!(pos.avg_price(), "50000");
         });

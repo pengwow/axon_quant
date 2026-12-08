@@ -672,6 +672,15 @@ impl PyDarkOrder {
                 Quantity::from_f64(self.quantity),
                 tif,
             ),
+            Instrument::Equity(e) => Order::equity(
+                self.order_id,
+                e.symbol.clone(),
+                e.currency.clone(),
+                side,
+                order_type,
+                Quantity::from_f64(self.quantity),
+                tif,
+            ),
         };
         RustDarkOrder::new(
             order,
@@ -1169,6 +1178,13 @@ fn instrument_fields(inst: &Instrument) -> (String, String, String, Option<Strin
                 Some(s.contract_size),
             )
         }
+        Instrument::Equity(e) => (
+            "equity".to_string(),
+            e.symbol.to_string(),
+            e.currency.to_string(),
+            None,
+            None,
+        ),
     }
 }
 
@@ -1391,26 +1407,26 @@ fn snapshot_from_dict<'py>(
     // engines: dict[instrument_label, L2Snapshot dict]
     let engines_obj: Bound<'py, PyDict> = require_dict_field(snap, "engines")?;
     let mut engines: HashMap<Instrument, _> = HashMap::new();
+    let mut engines_by_instrument_id = HashMap::new();
     for (key, value) in engines_obj.iter() {
-        let label = key.extract::<String>()?;
-        let _ = label; // 当前只用 key 位置做语义标记
+        let instrument_id = key.extract::<String>()?;
         let l2_d = value
             .cast::<PyDict>()
             .map_err(|_e| PyValueError::new_err("snapshot.engines values must be dicts"))?;
         let inst_obj: Bound<'py, PyDict> = require_dict_field(l2_d, "instrument")?;
         let instrument = parse_instrument(&inst_obj)?;
         let _ = l2_d; // 暂时不恢复 depth
-        engines.insert(
-            instrument,
-            crate::matching::l3::types::L2Snapshot {
-                instrument: parse_instrument(&inst_obj)?,
-                best_bid: None,
-                best_ask: None,
-                bid_depth: Vec::new(),
-                ask_depth: Vec::new(),
-                trade_count: 0,
-            },
-        );
+        let snapshot = crate::matching::l3::types::L2Snapshot {
+            instrument_id: instrument_id.clone(),
+            instrument: instrument.clone(),
+            best_bid: None,
+            best_ask: None,
+            bid_depth: Vec::new(),
+            ask_depth: Vec::new(),
+            trade_count: 0,
+        };
+        engines.insert(instrument, snapshot.clone());
+        engines_by_instrument_id.insert(instrument_id, snapshot);
     }
 
     // cross_pairs: list[dict] → Vec<CrossPair>
@@ -1426,6 +1442,7 @@ fn snapshot_from_dict<'py>(
 
     Ok(RustMatchingEngineSnapshot {
         engines,
+        engines_by_instrument_id,
         cross_pairs,
         batch_mode,
         timestamp_ns,

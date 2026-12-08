@@ -209,7 +209,7 @@ def make_portfolio_with_positions(
     Args:
         base_currency: 基础货币
         cash: 各币种余额
-        positions: 持仓字典,key 是 symbol,value 是
+        positions: 持仓字典,key 是 ``BASE-QUOTE`` 形式的 symbol,value 是
             ``{"quantity": float, "avg_cost": float, "market_price"?: float}``
         commission_rate: 佣金率
 

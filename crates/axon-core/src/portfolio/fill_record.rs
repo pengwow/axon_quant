@@ -28,6 +28,9 @@ pub struct FillRecord {
     pub timestamp: Timestamp,
     /// fill 所属 instrument(0.6.0 multi-leg 起,backtest 在 `apply_fill` 时注入)
     pub instrument: Instrument,
+    /// 统一身份；旧反序列化记录可能为空，输出时由 `effective_instrument_id` 恢复。
+    #[serde(default)]
+    pub instrument_id: String,
     /// 主动方订单 ID(消耗流动性的吃单方)
     pub taker_order_id: u64,
     /// 被动方订单 ID(提供流动性的挂单方)
@@ -66,6 +69,7 @@ impl FillRecord {
     ) -> Self {
         Self {
             timestamp,
+            instrument_id: instrument.legacy_routing_id(),
             instrument,
             taker_order_id,
             maker_order_id,
@@ -73,6 +77,21 @@ impl FillRecord {
             price,
             quantity,
             fill_id,
+        }
+    }
+
+    /// 设置实际路由 ID（新完整 ID 路径由引擎调用）。
+    pub fn with_instrument_id(mut self, instrument_id: impl Into<String>) -> Self {
+        self.instrument_id = instrument_id.into();
+        self
+    }
+
+    /// 兼容旧记录：字段为空时才使用确定性的 legacy 身份。
+    pub fn effective_instrument_id(&self) -> String {
+        if self.instrument_id.is_empty() {
+            self.instrument.legacy_routing_id()
+        } else {
+            self.instrument_id.clone()
         }
     }
 

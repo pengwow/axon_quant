@@ -184,14 +184,13 @@ impl PyOrderManager {
     ///
     /// **错误**:返回 `OmsError` —— `OrderNotFound` / `InvalidTransition` /
     /// `Portfolio`(底层 portfolio 错误,比如 `InsufficientCash`)。
-    #[pyo3(signature = (order_id, fill_id, symbol, price, quantity, fee, timestamp=None))]
+    #[pyo3(signature = (order_id, fill_id, instrument_id, price, quantity, fee, timestamp=None))]
     #[allow(clippy::too_many_arguments)]
     fn add_fill(
         &self,
         order_id: &str,
         fill_id: String,
-        // Python-facing 参数名保持 `symbol`(backend 调用方约定);映射到 Rust Fill.instrument_id
-        symbol: String,
+        instrument_id: String,
         price: &Bound<'_, pyo3::types::PyAny>,
         quantity: &Bound<'_, pyo3::types::PyAny>,
         fee: &Bound<'_, pyo3::types::PyAny>,
@@ -207,7 +206,7 @@ impl PyOrderManager {
         };
         let fill = crate::types::Fill {
             fill_id,
-            instrument_id: symbol,
+            instrument_id,
             instrument: None,
             price: price_dec,
             quantity: qty_dec,

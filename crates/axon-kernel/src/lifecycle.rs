@@ -18,7 +18,7 @@
 //! 三条与 `BacktestRunner` 必须一致的语义:Hold 沿用上次生效目标;强平后 Hold
 //! 归零;多品种按帧对齐(每帧只决策「本帧有真实 bar」的品种)。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axon_core::Event;
 
@@ -49,6 +49,14 @@ impl BarLifecycle {
         self.orders_submitted
     }
 
+    /// 记录一次回调路径提交的意图
+    ///
+    /// bar 路径在 `on_bar_closed` 内部自增；tick/order/fill 回调不经过该方法，
+    /// 由 `Kernel::submit_callback_intents` 调用本方法，保证计数口径一致。
+    pub fn count_intent(&mut self) {
+        self.orders_submitted += 1;
+    }
+
     /// 处理一帧收市事件:九步编排 → 逐个提交 sink → 返回产出事件
     ///
     /// `ctx` 会在第 3 步之后按账务核心回填(equity / positions / last_price),
@@ -65,14 +73,16 @@ impl BarLifecycle {
         ctx: &mut HostCtx,
         hosts: &mut [Box<dyn StrategyHost>],
         sink: &mut dyn ExecutionSink,
+        positions_override: Option<&HashMap<String, f64>>,
+        last_prices_override: Option<&HashMap<String, f64>>,
     ) -> Result<Vec<Event>, KernelError> {
         self.bars_processed += 1;
         let mut produced = Vec::new();
 
         // 1) 时钟对齐到网格时间戳(bar 起始时间),并更新前向填充价格
         core.set_clock(frame.ts);
-        for (instrument, bar) in &frame.bars {
-            core.update_last_price(instrument, bar.close.as_f64());
+        for (instrument_id, instrument, bar) in &frame.bars {
+            core.update_last_price_for_id(instrument_id, instrument, bar.close.as_f64());
         }
 
         // 2) 强平快照必须在 begin_bar_multi 的自动 rebalance 之前取
@@ -82,29 +92,38 @@ impl BarLifecycle {
         core.begin_bar_multi();
 
         // HostCtx 回填:决策前让 Host 看到本 bar 的账户视图
+        let close_ts = close_time(frame.ts, config.interval.as_str()).unwrap_or(frame.ts);
         ctx.equity = core.equity();
-        ctx.positions = core.positions();
-        ctx.last_price = core.last_price_map();
+        ctx.positions = match positions_override {
+            Some(positions) => positions.clone(),
+            None => core.positions(),
+        };
+        ctx.last_price = match last_prices_override {
+            Some(prices) => prices.clone(),
+            None => core.last_price_map(),
+        };
+        ctx.instrument_specs = core.instruments_map();
+        ctx.event_time_ns = close_ts.nanos;
 
         // 4) 逐 BarClosed 逐 Host 决策(只对本帧有真实 bar 的品种)
         // 标注前提：live 链路的行情订阅粒度 = config.interval（构造方经
         // BinanceAdapter::with_kline_interval 对齐），此处 interval 才是真实
         // bar 周期而非错标；回测/paper 数据源本身就是 config.interval 粒度。
-        let close_ts = close_time(frame.ts, config.interval.as_str()).unwrap_or(frame.ts);
         let mut decided: HashSet<String> = HashSet::new();
         let null_state = serde_json::Value::Null;
-        for (instrument, bar) in &frame.bars {
+        for (instrument_id, instrument, bar) in &frame.bars {
             let view = BarClosedEvent {
                 instrument,
+                instrument_id,
                 interval: config.interval.as_str(),
                 bar,
                 ts: close_ts,
-                state: frame.states.get(instrument).unwrap_or(&null_state),
+                state: frame.states.get(instrument_id).unwrap_or(&null_state),
             };
             for host in hosts.iter_mut() {
                 for intent in host.on_event(&view, ctx) {
-                    if let OrderIntent::SetTarget { instrument, .. } = &intent {
-                        decided.insert(symbol_key(instrument));
+                    if let OrderIntent::SetTarget { instrument_id, .. } = &intent {
+                        decided.insert(instrument_id.clone());
                     }
                     self.orders_submitted += 1;
                     tracing::debug!(
@@ -122,11 +141,11 @@ impl BarLifecycle {
         // Hold:本帧有真实 bar 但没有 Host 给出 SetTarget 的品种。
         // 未命中强平快照时沿用 effective_targets(什么都不做);
         // 命中则清零,避免 Hold 复活刚被强平的仓位。
-        for (instrument, _) in &frame.bars {
-            if decided.contains(&symbol_key(instrument)) {
+        for (instrument_id, instrument, _) in &frame.bars {
+            if decided.contains(instrument_id) {
                 continue;
             }
-            core.resolve_hold(instrument);
+            core.resolve_hold_for_id(instrument_id, instrument);
         }
 
         // 5) 组合资金约束:总名义敞口 ≤ budget,超出则全部目标同比例缩减。
@@ -152,17 +171,18 @@ impl BarLifecycle {
 
         // 7) 资金费结算:仅本帧有真实 bar 的品种,用 grid ts 查表
         let mut funding_pushed = false;
-        for (instrument, _) in &frame.bars {
-            let key = symbol_key(instrument);
-            let Some((rate, mark)) =
-                lookup_funding(&config.funding_by_symbol, &key, frame.ts.nanos)
-            else {
+        for (key, instrument, _) in &frame.bars {
+            let legacy_key = symbol_key(instrument);
+            let raw_key = core.raw_symbol(key).map(str::to_string);
+            let funding =
+                lookup_frame_funding(config, key, &legacy_key, raw_key.as_deref(), frame.ts.nanos);
+            let Some((rate, mark)) = funding else {
                 continue;
             };
             // mark 缺数据时用该品种最近 close 兜底(对齐 `BacktestRunner`)
-            let fallback = core.last_price(instrument).unwrap_or(0.0);
+            let fallback = core.last_price_by_key(key).unwrap_or(0.0);
             let mark_price = if mark > 0.0 { mark } else { fallback };
-            core.push_funding(instrument.clone(), rate, mark_price, frame.ts);
+            core.push_funding_for_id(key, instrument.clone(), rate, mark_price, frame.ts);
             funding_pushed = true;
         }
         if funding_pushed {
@@ -181,6 +201,30 @@ impl BarLifecycle {
 
 /// 资金费查表
 ///
+fn lookup_frame_funding(
+    config: &KernelConfig,
+    key: &str,
+    legacy_key: &str,
+    raw_key: Option<&str>,
+    ts_ns: i64,
+) -> Option<(f64, f64)> {
+    let funding = lookup_funding(&config.funding_by_instrument_id, key, ts_ns);
+    // 只有空 registry 的旧 Rust 路径允许 label/raw 别名。显式 registry 下
+    // BASE/QUOTE 不唯一，回退会让同 raw 跨 venue 共用资金费。
+    if !config.instruments_by_id.is_empty() {
+        return funding;
+    }
+    funding
+        .or_else(|| {
+            (legacy_key != key)
+                .then(|| lookup_funding(&config.funding_by_instrument_id, legacy_key, ts_ns))
+                .flatten()
+        })
+        .or_else(|| {
+            raw_key.and_then(|raw| lookup_funding(&config.funding_by_instrument_id, raw, ts_ns))
+        })
+}
+
 /// 历史数据链路的表以交易所原始 symbol(如 `BTCUSDT`)为 key,而内核内部
 /// 统一用 `"BTC/USDT"`,这里按三种写法依次尝试,避免两侧归一化口径不一致
 /// 导致资金费静默漏结算。
@@ -206,6 +250,7 @@ mod tests {
     use axon_core::{Bar, Instrument, Price, Quantity, Timestamp};
 
     use super::*;
+    use crate::InstrumentMode;
     use crate::core::SeedLiquidity;
     use crate::sink::BacktestSink;
 
@@ -254,6 +299,7 @@ mod tests {
                 return Vec::new(); // Hold
             }
             vec![OrderIntent::SetTarget {
+                instrument_id: ev.instrument_id.to_string(),
                 instrument: ev.instrument.clone(),
                 target_ratio: self.ratio,
             }]
@@ -270,7 +316,7 @@ mod tests {
     ) {
         let mut ctx = HostCtx::default();
         lifecycle
-            .on_bar_closed(frame, config, core, &mut ctx, hosts, sink)
+            .on_bar_closed(frame, config, core, &mut ctx, hosts, sink, None, None)
             .expect("帧编排不应失败");
     }
 
@@ -303,7 +349,7 @@ mod tests {
             &mut lifecycle,
             &GridFrame {
                 ts: Timestamp::from_nanos(0),
-                bars: vec![(btc(), bar(0, 100.0))],
+                bars: vec![(btc().legacy_routing_id(), btc(), bar(0, 100.0))],
                 states: Default::default(),
             },
             &cfg,
@@ -322,7 +368,7 @@ mod tests {
             &mut lifecycle,
             &GridFrame {
                 ts: Timestamp::from_nanos(MIN),
-                bars: vec![(btc(), bar(MIN, 100.0))],
+                bars: vec![(btc().legacy_routing_id(), btc(), bar(MIN, 100.0))],
                 states: Default::default(),
             },
             &cfg,
@@ -372,7 +418,10 @@ mod tests {
             &mut lifecycle,
             &GridFrame {
                 ts: Timestamp::from_nanos(0),
-                bars: vec![(btc(), bar(0, 100.0)), (eth(), bar(0, 100.0))],
+                bars: vec![
+                    (btc().legacy_routing_id(), btc(), bar(0, 100.0)),
+                    (eth().legacy_routing_id(), eth(), bar(0, 100.0)),
+                ],
                 states: Default::default(),
             },
             &cfg,
@@ -384,5 +433,36 @@ mod tests {
         // 每品种 100 数量 × 100 价 = 20000 名义,超 budget 10000 → 各缩到 50
         assert!((core.effective_targets()[&symbol_key(&btc())] - 50.0).abs() < 1e-9);
         assert!((core.effective_targets()[&symbol_key(&eth())] - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn funding_alias_fallback_only_when_registry_is_empty() {
+        let mut cfg = KernelConfig::default();
+        cfg.funding_by_instrument_id.insert(
+            "BTC/USDT".to_string(),
+            BTreeMap::from([(0_i64, (0.0001, 50_000.0))]),
+        );
+        assert_eq!(
+            lookup_frame_funding(&cfg, "BTCUSDT.BINANCE", "BTC/USDT", Some("BTCUSDT"), 0,),
+            Some((0.0001, 50_000.0))
+        );
+
+        cfg.instruments_by_id
+            .resolve_and_register("BTCUSDT.BINANCE", InstrumentMode::Spot)
+            .unwrap();
+        assert_eq!(
+            lookup_frame_funding(&cfg, "BTCUSDT.BINANCE", "BTC/USDT", Some("BTCUSDT"), 0,),
+            None,
+            "显式 registry 下不能回退到跨 venue 共享的 BASE/QUOTE 费率"
+        );
+
+        cfg.funding_by_instrument_id.insert(
+            "BTCUSDT.BINANCE".to_string(),
+            BTreeMap::from([(0_i64, (0.0002, 51_000.0))]),
+        );
+        assert_eq!(
+            lookup_frame_funding(&cfg, "BTCUSDT.BINANCE", "BTC/USDT", Some("BTCUSDT"), 0),
+            Some((0.0002, 51_000.0))
+        );
     }
 }

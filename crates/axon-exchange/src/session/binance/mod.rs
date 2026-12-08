@@ -103,6 +103,10 @@ pub struct BinanceSession {
     /// K 线订阅粒度：能力 trait 面在 &self 上设置（domain/market.rs 的
     /// subscribe），监督任务重连重订阅要读到最新值，故走共享锁
     kline_interval: Arc<std::sync::Mutex<String>>,
+    /// false = paper 公开行情模式：不启动用户流。默认 true，保持 live 行为。
+    user_stream_enabled: bool,
+    /// 是否订阅 kline/markPrice；REST 为唯一 K 线来源时关闭，避免重复 bar。
+    subscribe_kline_and_derivatives: bool,
     /// 统一事件流生产端（用户事件流桥接在 Task 0.5 接线，此前空转）
     event_tx: Sender<ExchangeEvent>,
     /// take_event_rx 的单次配发（Mutex<Option<_>> 支撑 &self 签名）
@@ -117,6 +121,23 @@ pub struct BinanceSession {
 
 impl BinanceSession {
     pub async fn new(config: ExchangeConfig) -> Result<Self> {
+        Self::new_with_market_mode(config, true, true).await
+    }
+
+    /// 构造仅公开行情会话：不启动用户数据流，可选择是否订阅 Kline/衍生品。
+    /// 专供 paper 行情观察；执行/账户查询在该模式下不可用。
+    pub async fn new_public_market(
+        config: ExchangeConfig,
+        subscribe_kline_and_derivatives: bool,
+    ) -> Result<Self> {
+        Self::new_with_market_mode(config, false, subscribe_kline_and_derivatives).await
+    }
+
+    async fn new_with_market_mode(
+        config: ExchangeConfig,
+        user_stream_enabled: bool,
+        subscribe_kline_and_derivatives: bool,
+    ) -> Result<Self> {
         // 事件通道容量与 plan 骨架一致（256）；行情通道沿用冻结壳的 4096。
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
         let (market_tx, market_rx) = tokio::sync::mpsc::channel(4096);
@@ -149,6 +170,8 @@ impl BinanceSession {
             // live 链路须经 set_kline_interval 对齐 KernelConfig.interval，
             // 否则 1h 策略会每分钟收到 1m bar（信号频率放大约 60 倍）
             kline_interval: Arc::new(std::sync::Mutex::new("1m".to_string())),
+            user_stream_enabled,
+            subscribe_kline_and_derivatives,
             event_tx,
             event_rx: Mutex::new(Some(event_rx)),
             books: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -193,6 +216,57 @@ impl BinanceSession {
             .expect("ticker cache poisoned")
             .get(&symbol.to_string())
             .cloned()
+    }
+
+    /// connect 的用户流阶段；公开行情模式不发起任何 listenKey/WS 请求。
+    async fn connect_user_stream_if_enabled(&self) -> Result<()> {
+        if !self.is_futures() || !self.user_stream_enabled {
+            return Ok(());
+        }
+        // 先订阅再启动：watch 的当前值会被立刻读到，不会丢通知。
+        let mut ready = self.user_stream_ready.subscribe();
+        if let Err(err) = self.start_user_stream().await {
+            // user stream 起不来就等于拿不到成交回报，不能假装连接成功。
+            *self.connected.lock().await = false;
+            self.shutdown.notify_waiters();
+            if let Some(handle) = self.market_stream_handle.lock().await.take() {
+                handle.abort();
+            }
+            return Err(err);
+        }
+        // 等回报流真正建立再返回：否则「已连接」之后头几秒的订单回报会静默丢失。
+        let established = tokio::time::timeout(user::USER_STREAM_READY_TIMEOUT, async {
+            ready.wait_for(|value| *value).await.map(|_| ())
+        })
+        .await;
+        let failure = match established {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(format!("user data stream 任务提前退出: {err}")),
+            Err(_) => {
+                let detail = self
+                    .user_stream_last_error
+                    .lock()
+                    .clone()
+                    .map(|e| format!("（最后失败: {e}）"))
+                    .unwrap_or_default();
+                Some(format!(
+                    "user data stream {}s 内未建立{detail}",
+                    user::USER_STREAM_READY_TIMEOUT.as_secs()
+                ))
+            }
+        };
+        if let Some(reason) = failure {
+            *self.connected.lock().await = false;
+            self.shutdown.notify_waiters();
+            if let Some(handle) = self.market_stream_handle.lock().await.take() {
+                handle.abort();
+            }
+            if let Some(handle) = self.user_stream_handle.lock().await.take() {
+                handle.abort();
+            }
+            return Err(ExchangeError::ConnectionFailed(reason));
+        }
+        Ok(())
     }
 }
 
@@ -275,59 +349,8 @@ impl ExchangeSession for BinanceSession {
             return Err(ExchangeError::ConnectionFailed(reason));
         }
 
-        // 合约额外接 user data stream：ORDER_TRADE_UPDATE 是成交 / 撤单回报的唯一来源。
-        // 现货不接（见 start_user_stream 注释），行情路径保持不变。
-        if self.is_futures() {
-            // 先订阅再启动：watch 的当前值会被立刻读到，不会丢通知。
-            let mut ready = self.user_stream_ready.subscribe();
-            if let Err(err) = self.start_user_stream().await {
-                // user stream 起不来就等于拿不到成交回报，不能假装连接成功。
-                *self.connected.lock().await = false;
-                self.shutdown.notify_waiters();
-                // 与下方 established 失败分支同口径：行情监督任务一并停掉，
-                // 失败间隔期内不应留孤儿任务继续重连
-                if let Some(handle) = self.market_stream_handle.lock().await.take() {
-                    handle.abort();
-                }
-                return Err(err);
-            }
-            // 等回报流真正建立再返回：否则「已连接」之后头几秒的订单回报会静默丢失。
-            let established = tokio::time::timeout(user::USER_STREAM_READY_TIMEOUT, async {
-                ready.wait_for(|value| *value).await.map(|_| ())
-            })
-            .await;
-            let failure = match established {
-                Ok(Ok(())) => None,
-                Ok(Err(err)) => Some(format!("user data stream 任务提前退出: {err}")),
-                Err(_) => {
-                    // 超时原因从监督任务里带出来：wss 握手 / listenKey 的真实失败
-                    // 只在监督任务里，错误信息不带原因时排查全靠猜。
-                    let detail = self
-                        .user_stream_last_error
-                        .lock()
-                        .clone()
-                        .map(|e| format!("（最后失败: {e}）"))
-                        .unwrap_or_default();
-                    Some(format!(
-                        "user data stream {}s 内未建立{detail}",
-                        user::USER_STREAM_READY_TIMEOUT.as_secs()
-                    ))
-                }
-            };
-            if let Some(reason) = failure {
-                *self.connected.lock().await = false;
-                self.shutdown.notify_waiters();
-                // 行情监督任务一并停掉：connect 失败后 Python 侧会重试 connect，
-                // 重入保护虽然会 abort 旧任务，但失败间隔期内不应留孤儿任务重连
-                if let Some(handle) = self.market_stream_handle.lock().await.take() {
-                    handle.abort();
-                }
-                if let Some(handle) = self.user_stream_handle.lock().await.take() {
-                    handle.abort();
-                }
-                return Err(ExchangeError::ConnectionFailed(reason));
-            }
-        }
+        // 合约额外接 user data stream；公开行情模式在此直接返回 Ok。
+        self.connect_user_stream_if_enabled().await?;
 
         // 等待连接建立
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -359,7 +382,7 @@ impl ExchangeSession for BinanceSession {
         self.books.lock().expect("books poisoned").clear();
         // 释放 listenKey：服务端在停止续期后仍会保留它一段时间，主动 DELETE 才是干净收尾。
         // listenKey 只走内存，任何分支都不打印它的值。
-        if self.listen_key.lock().take().is_some() {
+        if self.user_stream_enabled && self.listen_key.lock().take().is_some() {
             let _ =
                 user::delete_listen_key(&self.config, &self.client, &self.endpoints.fapi_base_url)
                     .await;
@@ -587,6 +610,71 @@ mod tests {
             <BinanceSession as ExchangeSession>::exchange(&session),
             ExchangeId::Binance
         );
+    }
+
+    #[test]
+    fn public_market_mode_disables_user_stream_and_extra_streams() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut config = base_config();
+            config.api_key.clear();
+            config.api_secret.clear();
+            let session = BinanceSession::new_public_market(config, false)
+                .await
+                .unwrap();
+            assert!(!session.user_stream_enabled);
+            assert!(!session.subscribe_kline_and_derivatives);
+            assert!(session.listen_key.lock().is_none());
+
+            let default_session = BinanceSession::new(base_config()).await.unwrap();
+            assert!(default_session.user_stream_enabled);
+            assert!(default_session.subscribe_kline_and_derivatives);
+        });
+    }
+
+    #[tokio::test]
+    async fn public_user_stream_phase_makes_zero_listen_key_requests() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        for http_method in ["POST", "PUT", "DELETE"] {
+            Mock::given(method(http_method))
+                .and(path("/fapi/v1/listenKey"))
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
+        let mut config = base_config();
+        config.api_key.clear();
+        config.api_secret.clear();
+        config.rest_base_url = server.uri();
+        let session = BinanceSession::new_public_market(config, false)
+            .await
+            .unwrap();
+
+        session.connect_user_stream_if_enabled().await.unwrap();
+        assert!(session.user_stream_handle.lock().await.is_none());
+        assert!(session.listen_key.lock().is_none());
+        // wiremock 在 verify 时确认三种 listenKey 方法均为 0 次。
+        server.verify().await;
+    }
+
+    #[test]
+    fn public_stream_subscription_excludes_kline_and_mark_price() {
+        let streams = BinanceSession::build_streams(&[Symbol::new("BTCUSDT")], "1m", false, false);
+        assert!(streams.iter().any(|s| s.ends_with("@trade")));
+        assert!(streams.iter().any(|s| s.ends_with("@depth@100ms")));
+        assert!(!streams.iter().any(|s| s.contains("@kline_")));
+        assert!(!streams.iter().any(|s| s.contains("@markPrice")));
+
+        let full = BinanceSession::build_streams(&[Symbol::new("BTCUSDT")], "1m", true, true);
+        assert!(full.iter().any(|s| s.contains("@kline_1m")));
+        assert!(full.iter().any(|s| s.contains("@markPrice")));
     }
 
     #[tokio::test]

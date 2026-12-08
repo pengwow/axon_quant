@@ -90,6 +90,17 @@ fn make_limit(id: u64, instrument: &Instrument, side: Side, price: f64, qty: f64
             Quantity::from_f64(qty),
             TimeInForce::GTC,
         ),
+        Instrument::Equity(e) => Order::equity(
+            id,
+            e.symbol.clone(),
+            e.currency.clone(),
+            side,
+            OrderType::Limit {
+                price: Price::from_f64(price),
+            },
+            Quantity::from_f64(qty),
+            TimeInForce::GTC,
+        ),
     }
 }
 
@@ -110,6 +121,15 @@ fn make_market(id: u64, instrument: &Instrument, side: Side, qty: f64) -> Order 
             s.quote.clone(),
             s.settle,
             s.contract_size,
+            side,
+            OrderType::Market,
+            Quantity::from_f64(qty),
+            TimeInForce::IOC,
+        ),
+        Instrument::Equity(e) => Order::equity(
+            id,
+            e.symbol.clone(),
+            e.currency.clone(),
             side,
             OrderType::Market,
             Quantity::from_f64(qty),

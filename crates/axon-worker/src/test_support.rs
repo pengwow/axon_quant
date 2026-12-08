@@ -56,6 +56,8 @@ pub(crate) struct MockExchange {
     /// 下单失败开关：true 时 submit_order 返回连接类错误（演练 place 响应
     /// 失败即「命运未知」场景）
     pub fail_submit: bool,
+    /// 簿订阅失败开关：模拟不支持完整簿的交易所，验证上层降级不阻断主流程
+    pub fail_book_subscribe: bool,
     /// 测试注入「交易所侧」消息的发送端
     message_tx: mpsc::Sender<WsMessage>,
     /// 测试注入统一事件口（`ExchangeEvent`）的发送端克隆
@@ -268,6 +270,25 @@ impl MarketDataStream for MockSession {
             code: -1,
             message: "mock session does not implement instrument_rules".into(),
         })
+    }
+
+    async fn subscribe_book(
+        &self,
+        _symbol: Symbol,
+    ) -> Result<Arc<tokio::sync::RwLock<axon_book::Book>>, ExchangeError> {
+        if self.inner.lock().unwrap().fail_book_subscribe {
+            return Err(ExchangeError::ApiError {
+                code: -1,
+                message: "mock exchange has no full order book".into(),
+            });
+        }
+        Ok(Arc::new(tokio::sync::RwLock::new(axon_book::Book {
+            symbol: _symbol.to_string(),
+            bids: axon_book::BookSide { levels: Vec::new() },
+            asks: axon_book::BookSide { levels: Vec::new() },
+            last_update_id: 0,
+            first_usable_update_id: 0,
+        })))
     }
 }
 
@@ -499,6 +520,7 @@ pub(crate) fn mock_session(
         fetch_order_calls: Vec::new(),
         fetch_order_reply: FetchOrderReply::NotFound,
         fail_submit: false,
+        fail_book_subscribe: false,
         message_tx,
         // 句柄侧的注入端与会话侧 event_sink() 同源同通道
         event_tx: event_tx.clone(),

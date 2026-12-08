@@ -20,7 +20,7 @@ from .. import worker  # noqa: E402
 def run_kernel_backtest(
     bars: Sequence[Mapping],
     predict_fn: Callable[[Any], Any],
-    symbol: str,
+    instrument_id: str,
     interval: str,
     spec: Mapping[str, Any],
     initial_capital: float = 100_000.0,
@@ -47,10 +47,10 @@ def run_kernel_backtest(
         spec["window_size"],
         spec["features"],
         spec["action_space"],
-        symbol,
+        instrument_id,
         stats=stats,
     )
-    result = kernel.run(bars_by_symbol={symbol: bars})
+    result = kernel.run(bars_by_instrument_id={instrument_id: bars})
 
     # 前 15 字段契约与 backend 原实现逐字段一致（含 profit_factor=None、
     # turnover=fills_detail 累加 Σ|price×qty|、缺失置 None）
@@ -62,7 +62,7 @@ def run_kernel_backtest(
     )
     total_pnl = float(result.total_pnl)
     return {
-        "symbol": symbol,                       # 回显入参；对外口径由调用方覆盖
+        "instrument_id": instrument_id,         # 回显统一身份；对外口径由调用方覆盖
         "interval": interval,
         "data_bars": len(bars),                 # 以传入 bars 计数；对外口径由调用方覆盖
         "initial_capital": initial_capital,

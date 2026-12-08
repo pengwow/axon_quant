@@ -263,8 +263,11 @@ from axon_quant.strategy import RuleStrategyImpl
 
 # ─── 规则策略（双均线方向一致性）──────────────────────
 k = Kernel(initial_cash=100_000.0, interval="1m", futures=True)
-k.add_strategy(RuleStrategyImpl(name="ma_rule", symbol="BTCUSDT"))
-result = k.run(bars_by_symbol={"BTCUSDT": bars}, journal_path="/tmp/run.journal")
+k.add_strategy(RuleStrategyImpl(name="ma_rule", instrument_id="BTCUSDT-PERP.BINANCE"))
+result = k.run(
+    bars_by_instrument_id={"BTCUSDT-PERP.BINANCE": bars},
+    journal_path="/tmp/run.journal",
+)
 print(result.final_nav)
 
 # ─── 也可直接给 legacy BacktestRunner ─────────────────
@@ -328,7 +331,7 @@ let route = Arc::new(SwarmRouteStrategyImpl::new(
 
 ### 核心机制
 - **三种装配链共用内核**：
-  - 回测：`PyKernel.run(bars_by_symbol, states_by_symbol, journal_path)` → 内核 `run_history` + `BacktestSink`
+  - 回测：`PyKernel.run(bars_by_instrument_id, states_by_instrument_id, journal_path)` → 内核 `run_history` + `BacktestSink`
   - paper：`PyPaperDriver.start()` → `PaperSink`（L1 撮合），行情走 `feed_bar` 手工灌；`add_strategy` / `add_rl_strategy` 注册宿主
   - live：`PyLiveDriver.connect()` → `start(journal_path)` → 内核 `LiveDriver`（WS 行情泵 + ExchangeGateway + LiveSink）→ `shutdown()`；崩溃恢复走 `LiveRecovery.resume(journal_path)`
 - **KernelPump 事件泵**：把 WS `WsMessage::Ticker` / `WsMessage::Kline` 聚合为内核 `BarClosedEvent`，自动检测并报告 `Gap`（bar 序列不连续）
@@ -358,10 +361,12 @@ import axon_quant.strategy as strategy
 
 # ─── 回测（新路径 PyKernel）──────────────────────────
 k = Kernel(initial_cash=100_000.0, interval="1m", futures=True)
-k.add_strategy(strategy.RuleStrategyImpl("ma", "BTCUSDT"))
-k.with_margin(specs={"BTC/USDT": {...}})          # 可选：注入保证金规格
-result = k.run(bars_by_symbol={"BTCUSDT": bars},
-               journal_path="/tmp/run.journal")  # 录制供重演
+k.add_strategy(strategy.RuleStrategyImpl("ma", "BTCUSDT-PERP.BINANCE"))
+k.with_margin(specs={"BTCUSDT-PERP.BINANCE": {...}})  # 可选：注入保证金规格
+result = k.run(
+    bars_by_instrument_id={"BTCUSDT-PERP.BINANCE": bars},
+    journal_path="/tmp/run.journal",
+)  # 录制供重演
 print(result.final_nav, result.liquidations)
 
 # ─── 回测（legacy 0.18.0 BacktestRunner，冻结路径）───
@@ -2712,7 +2717,7 @@ from axon_quant.worker import Kernel  # PyKernel，内核的 Python 包装
 
 k = Kernel(initial_cash=100_000.0, interval="1m", futures=True)
 k.add_strategy(my_rule_strategy)
-k.run(bars_by_symbol={"BTCUSDT": [...]}, states_by_symbol={...},
+k.run(bars_by_instrument_id={"BTCUSDT-PERP.BINANCE": [...]}, states_by_instrument_id={...},
       journal_path="/tmp/run.journal")  # 录制，供 replay_from
 result = k.result()
 print(result.final_nav)
@@ -2811,7 +2816,7 @@ from axon_quant.worker import Kernel  # PyKernel，内核的 Python 包装
 
 k = Kernel(initial_cash=100_000.0, interval="1m", futures=True)
 k.add_strategy(my_rule_strategy)
-k.run(bars_by_symbol={"BTCUSDT": [...]}, states_by_symbol={...},
+k.run(bars_by_instrument_id={"BTCUSDT-PERP.BINANCE": [...]}, states_by_instrument_id={...},
       journal_path="/tmp/run.journal")  # 录制，供 replay_from
 result = k.result()
 print(result.final_nav)

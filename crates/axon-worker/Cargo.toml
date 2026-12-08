@@ -19,6 +19,7 @@ python = ["dep:pyo3", "dep:tracing-subscriber", "axon-strategy/python", "axon-rl
 
 [dependencies]
 axon-core     = { workspace = true }
+axon-book     = { workspace = true }
 axon-strategy = { workspace = true }
 axon-llm      = { workspace = true, features = ["decision"] }
 axon-backtest = { workspace = true }

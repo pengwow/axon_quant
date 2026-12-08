@@ -53,8 +53,10 @@ class _SeqStrategy:
 
 def _run_once(n_bars: int) -> None:
     runner = worker.BacktestRunner(initial_cash=100_000.0, force_liquidate=True)
-    runner.add_strategy(_SeqStrategy(), symbol="BTC/USDT")
-    result = runner.run(bars_by_symbol={"BTC/USDT": _bars(100.0, n_bars)})
+    runner.add_strategy(_SeqStrategy(), instrument_id="BTCUSDT.BINANCE")
+    result = runner.run(
+        bars_by_instrument_id={"BTCUSDT.BINANCE": _bars(100.0, n_bars)}
+    )
     assert result.n_bars == n_bars
 
 

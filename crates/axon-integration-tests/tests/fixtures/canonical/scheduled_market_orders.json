@@ -1,5 +1,5 @@
 {
-  "reasoning": "0.26.0 initial baseline: single-symbol canonical workloads (spec 2026-11-25 C3)",
+  "reasoning": "0.26.0 initial baseline: single-symbol canonical workloads (spec 2026-11-25 C3)；2026 统一合约身份迁移：新增 positions_by_instrument_id / leg_targets_by_instrument_id，既有数值与事件不变",
   "workload": "scheduled_market_orders",
   "config_hash": "982c73f5eb0f5e1fcca427e44b9d7eca8045181ca7a741bb32dbaad525721615",
   "metrics": {
@@ -133,6 +133,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000012,
         "price": 103.5,
         "quantity": 4.0,
@@ -149,6 +150,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000033,
         "price": 97.5,
         "quantity": 4.0,
@@ -165,6 +167,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000048,
         "price": 104.5,
         "quantity": 5.0,
@@ -181,6 +184,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "maker_order_id": 1000000069,
         "price": 104.5,
         "quantity": 2.0,
@@ -193,11 +197,13 @@
     "final_time": 1700000660000000000,
     "insurance_fund_loss": 0.0,
     "leg_targets": {},
+    "leg_targets_by_instrument_id": {},
     "liquidation_count": 0,
     "liquidation_events": [],
     "margin_applied": false,
     "margin_specs_effective": [],
     "marks": {},
+    "marks_by_instrument_id": {},
     "max_drawdown": 30.326499999999214,
     "max_drawdown_pct": 0.0030326499999999215,
     "nav_peak": 10000.0,
@@ -206,6 +212,9 @@
     "orders_modified": 0,
     "orders_rejected": 0,
     "positions": {
+      "BTC/USDT": 3.0
+    },
+    "positions_by_instrument_id": {
       "BTC/USDT": 3.0
     },
     "price_basis": "close",
@@ -245,6 +254,7 @@
           },
           "kind": "spot"
         },
+        "instrument_id": "BTC/USDT",
         "net_quantity": -4000000,
         "realized_pnl": -24000000,
         "trade": {

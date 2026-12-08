@@ -18,6 +18,7 @@
 //! / [`RiskHandle::set_enabled`]：阈值替换不追溯熔断激活态；停用（bypass）
 //! 顶层短路全放行（含熔断态扩仓），停用期间 pnl 回灌照常累计。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
@@ -30,6 +31,11 @@ use axon_kernel::risk::RiskCheck;
 use axon_risk::config::RiskConfig;
 use axon_risk::engine::{DefaultRiskEngine, RiskEngine};
 use axon_risk::error::RiskResult;
+
+/// 品种的可读标识（风控错误信息用）
+fn instrument_key(instrument: &Instrument) -> String {
+    format!("{}/{}", instrument.base(), instrument.quote())
+}
 
 /// 引擎锁的中毒恢复提取（两处持有方共用）：单次 panic 不应把风控永久锁死
 /// （拒绝服务比带缺陷放行更糟）
@@ -58,12 +64,71 @@ impl SharedRiskState {
     }
 }
 
+/// 事件驱动策略的额外本地限制（可选，默认全关）
+///
+/// 与 `RiskConfig` 的关系：后者已覆盖单笔名义（`max_order_value`）、杠杆、
+/// 回撤、集中度等；本结构只补两类高频/事件场景才需要的规则，避免重复建模。
+/// 时间源统一用 `HostCtx.event_time_ns`（由内核注入），不用墙钟，保证回测/
+/// 重演口径可复现；事件时间缺失（0）时频率检查直接放行并告警一次的职责在
+/// 调用方，这里不猜测时间。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct EventRiskLimits {
+    /// 滑动窗口（纳秒）内允许的最大意图数；`None` = 不限
+    pub max_intents_per_window: Option<usize>,
+    /// 滑动窗口长度（纳秒）；仅在频率上限存在时生效，默认 1 秒
+    pub window_ns: i64,
+    /// 限价单相对参考价（委托价 vs 最新价/簿 mid）的最大偏离比例（如 0.02 = 2%）；
+    /// `None` = 不检查。市价单不适用。
+    pub max_price_deviation: Option<f64>,
+}
+
+impl Default for EventRiskLimits {
+    fn default() -> Self {
+        Self {
+            max_intents_per_window: None,
+            window_ns: 1_000_000_000,
+            max_price_deviation: None,
+        }
+    }
+}
+
+/// 频率窗口状态：只保留窗口内的意图时间戳（VecDeque 头部为最旧）
+#[derive(Debug, Default)]
+struct RateWindow {
+    timestamps: std::collections::VecDeque<i64>,
+}
+
+impl RateWindow {
+    /// 记录并检查一次意图；返回 true = 允许
+    fn check_and_record(&mut self, now_ns: i64, window_ns: i64, max: usize) -> bool {
+        if now_ns <= 0 {
+            // 没有可信事件时间：不做频率判定（避免把同一默认时间的多条意图
+            // 误判为瞬时突发），也不污染窗口。
+            return true;
+        }
+        let cutoff = now_ns.saturating_sub(window_ns);
+        while self.timestamps.front().is_some_and(|ts| *ts < cutoff) {
+            self.timestamps.pop_front();
+        }
+        if self.timestamps.len() >= max {
+            return false;
+        }
+        self.timestamps.push_back(now_ns);
+        true
+    }
+}
+
 /// 引擎背书的 pre-trade 风控（实现内核接缝 `RiskCheck`）
 pub struct EngineRiskCheck {
     /// 与 [`RiskHandle`] 共享同一引擎实例：handle 负责 pnl 回灌 / 跨日清零 / 热更
     engine: Arc<Mutex<DefaultRiskEngine>>,
     /// 与 [`RiskHandle`] 共享的热更通道（名义额上限 + 启停开关）
     shared: SharedRiskState,
+    /// 可选的事件驱动额外限制（频率 / 价格带）
+    event_limits: EventRiskLimits,
+    /// 频率窗口状态（按品种隔离，避免一个品种的突发挤占其他品种额度）
+    rate_windows: HashMap<Instrument, RateWindow>,
 }
 
 /// 共享引擎状态的运行时句柄：回灌当日盈亏（联动熔断）、跨日清零、配置热更
@@ -94,26 +159,94 @@ impl EngineRiskCheck {
             Self {
                 engine: Arc::clone(&engine),
                 shared: shared.clone(),
+                event_limits: EventRiskLimits::default(),
+                rate_windows: HashMap::new(),
             },
             RiskHandle { engine, shared },
         )
     }
 
+    /// 启用事件驱动额外限制（频率 / 价格带）；不调用即全部关闭
+    pub fn with_event_limits(mut self, limits: EventRiskLimits) -> Self {
+        self.event_limits = limits;
+        self
+    }
+
+    /// 频率检查（按品种）。返回拒绝原因；通过时记录本次时间戳。
+    fn check_rate(&mut self, instrument: &Instrument, ctx: &HostCtx) -> Result<(), String> {
+        let Some(max) = self.event_limits.max_intents_per_window else {
+            return Ok(());
+        };
+        let window_ns = if self.event_limits.window_ns > 0 {
+            self.event_limits.window_ns
+        } else {
+            1_000_000_000
+        };
+        let window = self.rate_windows.entry(instrument.clone()).or_default();
+        if window.check_and_record(ctx.event_time_ns, window_ns, max) {
+            Ok(())
+        } else {
+            Err(format!(
+                "订单频率超限：{window_ns}ns 窗口内最多 {max} 个意图（instrument={}）",
+                instrument_key(instrument)
+            ))
+        }
+    }
+
+    /// 价格安全带：限价相对最新价（优先簿 mid，其次 last_price）偏离超限即拒。
+    fn check_price_deviation(&self, spec: &OrderSpec, ctx: &HostCtx) -> Result<(), String> {
+        let Some(max_ratio) = self.event_limits.max_price_deviation else {
+            return Ok(());
+        };
+        let Some(limit_price) = spec.price.map(|p| p.as_f64()) else {
+            return Ok(()); // 市价单无委托价，不适用
+        };
+        if !limit_price.is_finite() || limit_price <= 0.0 {
+            return Err(format!("非法委托价 {limit_price}，拒绝下单"));
+        }
+        let instrument_id = spec.instrument_id.clone();
+        let reference = ctx
+            .books
+            .get(&instrument_id)
+            .and_then(|book| book.mid_price())
+            .or_else(|| {
+                ctx.last_price
+                    .get(&instrument_id)
+                    .copied()
+                    .filter(|p| *p > 0.0)
+            });
+        let Some(reference) = reference else {
+            // 无参考价时无法判断"胖指"：fail-closed 会让启动初期的限价单全部
+            // 被拒，因此这里放行并交由引擎名义/保证金检查兜底。
+            return Ok(());
+        };
+        let deviation = (limit_price - reference).abs() / reference;
+        if deviation > max_ratio {
+            return Err(format!(
+                "限价偏离参考价 {:.2}% 超过上限 {:.2}%（limit={limit_price}, ref={reference:.4}）",
+                deviation * 100.0,
+                max_ratio * 100.0
+            ));
+        }
+        Ok(())
+    }
+
     /// SetTarget 分支：先按权益换算目标数量，减仓放行、扩仓进引擎链
     fn check_set_target(
         &mut self,
+        instrument_id: &str,
         instrument: &Instrument,
         target_ratio: f64,
         ctx: &HostCtx,
     ) -> Result<(), String> {
         // 无报价 / 非正价：无法换算目标数量也无从评险，放行（撮合层处理无价场景）
-        let Some(&price) = ctx.last_price.get(instrument) else {
+        let Some(&price) = ctx.last_price.get(instrument_id) else {
             return Ok(());
         };
         if price <= 0.0 {
             return Ok(());
         }
-        let current = ctx.positions.get(instrument).copied().unwrap_or(0.0);
+        let current = ctx.positions.get(instrument_id).copied().unwrap_or(0.0);
         // 与 BacktestSink 同款的唯一换算点：target_qty = ratio × equity / price
         let target_qty = target_ratio * ctx.equity / price;
         // 平仓放行
@@ -143,14 +276,41 @@ impl EngineRiskCheck {
         )
     }
 
+    /// 判断 Submit 是否为"风险不增加"的减仓/平仓（含跨零但规模不超过现仓
+    /// 的情形按既有语义不算减仓，保持与 check_submit 一致）。
+    fn is_risk_reducing_submit(spec: &OrderSpec, ctx: &HostCtx) -> bool {
+        let qty = spec.quantity.as_f64();
+        let instrument_id = &spec.instrument_id;
+        let current = ctx.positions.get(instrument_id).copied().unwrap_or(0.0);
+        let delta = match spec.side {
+            Side::Buy => qty,
+            Side::Sell => -qty,
+        };
+        let new_qty = current + delta;
+        new_qty == 0.0 || (current * new_qty > 0.0 && new_qty.abs() <= current.abs())
+    }
+
+    /// SetTarget 是否为减仓/平仓（无法换算时返回 None，交由后续逻辑处理）
+    fn is_risk_reducing_target(
+        instrument_id: &str,
+        target_ratio: f64,
+        ctx: &HostCtx,
+    ) -> Option<bool> {
+        let price = ctx
+            .last_price
+            .get(instrument_id)
+            .copied()
+            .filter(|p| *p > 0.0)?;
+        let current = ctx.positions.get(instrument_id).copied().unwrap_or(0.0);
+        let target_qty = target_ratio * ctx.equity / price;
+        Some(target_qty == 0.0 || (current * target_qty > 0.0 && target_qty.abs() <= current.abs()))
+    }
+
     /// Submit 分支：按目标净仓判断减仓 / 扩仓，市价无价单只跑引擎链
     fn check_submit(&mut self, spec: &OrderSpec, ctx: &HostCtx) -> Result<(), String> {
         let qty = spec.quantity.as_f64();
-        // 非正数量是异常规格，交由撮合 / 网关层校验，风控不拦（避免误伤）
-        if qty <= 0.0 {
-            return Ok(());
-        }
-        let current = ctx.positions.get(&spec.instrument).copied().unwrap_or(0.0);
+        let instrument_id = &spec.instrument_id;
+        let current = ctx.positions.get(instrument_id).copied().unwrap_or(0.0);
         let delta = match spec.side {
             Side::Buy => qty,
             Side::Sell => -qty,
@@ -175,7 +335,7 @@ impl EngineRiskCheck {
             .filter(|p| *p > 0.0)
             .or_else(|| {
                 ctx.last_price
-                    .get(&spec.instrument)
+                    .get(instrument_id)
                     .copied()
                     .filter(|p| *p > 0.0)
             });
@@ -231,13 +391,48 @@ impl RiskCheck for EngineRiskCheck {
             return Ok(());
         }
         match intent {
-            // 撤单只动既有挂单，不改变敞口，恒放行
+            // 撤单只动既有挂单、不改变敞口，价格/名义检查不适用。Cancel 仅有
+            // 内核订单号、没有 instrument，无法按品种计入频率窗口，故本阶段
+            // 保持恒放行；交易所级撤单限频由网关侧限流负责。
             OrderIntent::Cancel(_) => Ok(()),
             OrderIntent::SetTarget {
+                instrument_id,
                 instrument,
                 target_ratio,
-            } => self.check_set_target(instrument, *target_ratio, ctx),
-            OrderIntent::Submit(spec) => self.check_submit(spec, ctx),
+            } => {
+                // 输入校验先于一切：非法 ratio 不得进入换算或引擎。
+                if !target_ratio.is_finite() || !(-1.0..=1.0).contains(target_ratio) {
+                    return Err(format!("非法目标权益占比 {target_ratio}（允许 [-1, 1]）"));
+                }
+                // 减仓/平仓是熔断后的逃生通道：跳过频率限制。
+                let reducing = Self::is_risk_reducing_target(instrument_id, *target_ratio, ctx)
+                    .unwrap_or(false);
+                if !reducing {
+                    self.check_rate(instrument, ctx)?;
+                }
+                self.check_set_target(instrument_id, instrument, *target_ratio, ctx)
+            }
+            OrderIntent::Submit(spec) => {
+                // 统一输入校验（无论是否启用价格带/频率）：非法数量或限价
+                // 必须拒绝，不能依赖 Quantity::from_f64 的归零行为。
+                let qty = spec.quantity.as_f64();
+                if !qty.is_finite() || qty <= 0.0 {
+                    return Err(format!("非法下单数量 {qty}：必须为有限正数"));
+                }
+                if let Some(price) = spec.price.map(|p| p.as_f64())
+                    && (!price.is_finite() || price <= 0.0)
+                {
+                    return Err(format!("非法委托价 {price}：必须为有限正数"));
+                }
+                // 减仓/平仓优先判定：跳过频率与价格带，保证熔断/极端行情下
+                // 仍能出场；引擎链内部本身也对减仓放行。
+                let reducing = Self::is_risk_reducing_submit(spec, ctx);
+                if !reducing {
+                    self.check_rate(&spec.instrument, ctx)?;
+                    self.check_price_deviation(spec, ctx)?;
+                }
+                self.check_submit(spec, ctx)
+            }
         }
     }
 }
@@ -287,17 +482,27 @@ fn mirror_portfolio(ctx: &HostCtx) -> Portfolio {
     let mut pf = Portfolio::new(Currency::USDT, 0.0);
     // equity 全额入保证金账户
     pf.deposit(Currency::USDT, ctx.equity);
-    for (instrument, &qty) in &ctx.positions {
+    for (instrument_id, &qty) in &ctx.positions {
         if qty == 0.0 {
             continue;
         }
-        let market = ctx.last_price.get(instrument).copied().filter(|p| *p > 0.0);
+        let market = ctx
+            .last_price
+            .get(instrument_id)
+            .copied()
+            .filter(|p| *p > 0.0);
         if let Some(price) = market {
             // 有报价的仓位才扣盯市市值——无报价仓位对杠杆无贡献（保守侧可接受）
             pf.deposit(Currency::USDT, -(qty * price).abs());
         }
-        let mut pos = Position::with_instrument(
-            instrument.clone(),
+        let Some(instrument_spec) = ctx.instrument_spec(instrument_id).cloned() else {
+            // 无结构化规格时不能构造 Portfolio 仓位；仅跳过该笔镜像，
+            // 名义额/订单级风控仍已执行。正常 Kernel 会提供完整索引。
+            continue;
+        };
+        let mut pos = Position::with_instrument_id(
+            instrument_id.clone().into(),
+            instrument_spec,
             Quantity::from_f64(qty),
             Price::from_f64(market.unwrap_or(0.0)),
         );
@@ -342,6 +547,15 @@ fn build_order(instrument: &Instrument, side: Side, qty: f64, ref_price: Option<
             quantity,
             tif,
         ),
+        Instrument::Equity(e) => Order::equity(
+            0,
+            e.symbol.clone(),
+            e.currency.clone(),
+            side,
+            order_type,
+            quantity,
+            tif,
+        ),
     }
 }
 
@@ -367,27 +581,35 @@ mod tests {
     }
 
     fn ctx(equity: f64, price: f64, current: f64) -> HostCtx {
+        let instrument = btc();
+        let instrument_id = instrument.legacy_routing_id();
         HostCtx {
             positions: if current != 0.0 {
-                HashMap::from([(btc(), current)])
+                HashMap::from([(instrument_id.clone(), current)])
             } else {
                 HashMap::new()
             },
             equity,
-            last_price: HashMap::from([(btc(), price)]),
+            last_price: HashMap::from([(instrument_id.clone(), price)]),
+            instrument_specs: HashMap::from([(instrument_id, instrument)]),
+            ..HostCtx::default()
         }
     }
 
     fn set_target(ratio: f64) -> OrderIntent {
+        let instrument = btc();
         OrderIntent::SetTarget {
-            instrument: btc(),
+            instrument_id: instrument.legacy_routing_id(),
+            instrument,
             target_ratio: ratio,
         }
     }
 
     fn submit(side: Side, qty: f64, price: Option<f64>) -> OrderIntent {
+        let instrument = btc();
         OrderIntent::Submit(OrderSpec {
-            instrument: btc(),
+            instrument_id: instrument.legacy_routing_id(),
+            instrument,
             side,
             quantity: Quantity::from_f64(qty),
             price: price.map(Price::from_f64),
@@ -405,6 +627,7 @@ mod tests {
             positions: HashMap::new(),
             equity: 10_000.0,
             last_price: HashMap::new(),
+            ..HostCtx::default()
         };
         check
             .check(&set_target(0.5), &ctx)
@@ -479,10 +702,14 @@ mod tests {
     fn submit_reduce_passes_priceless_market_only_engine_chain() {
         let (mut check, _h) = make_pair(5_000.0);
         // 无价环境下的减仓：new = 5 − 2 = 3，同向减仓放行
+        let instrument = btc();
+        let instrument_id = instrument.legacy_routing_id();
         let ctx = HostCtx {
-            positions: HashMap::from([(btc(), 5.0)]),
+            positions: HashMap::from([(instrument_id.clone(), 5.0)]),
+            instrument_specs: HashMap::from([(instrument_id, instrument)]),
             equity: 10_000.0,
             last_price: HashMap::new(),
+            ..HostCtx::default()
         };
         check
             .check(&submit(Side::Sell, 2.0, None), &ctx)
@@ -492,6 +719,7 @@ mod tests {
             positions: HashMap::new(),
             equity: 10_000.0,
             last_price: HashMap::new(),
+            ..HostCtx::default()
         };
         check
             .check(&submit(Side::Buy, 100.0, None), &ctx_flat)
@@ -567,5 +795,195 @@ mod tests {
             .check(&set_target(0.1), &ctx(1_000.0, 10.0, 0.0))
             .expect_err("热更收紧后累计亏损接续触发熔断");
         assert!(err.contains("CircuitBreaker"), "实际拒因: {err}");
+    }
+
+    // ---- 事件驱动额外限制：频率 / 价格带 ----
+
+    fn event_ctx(ts_ns: i64, price: f64) -> HostCtx {
+        HostCtx {
+            event_time_ns: ts_ns,
+            ..ctx(1_000_000.0, price, 0.0)
+        }
+    }
+
+    #[test]
+    fn rate_limit_rejects_burst_then_allows_after_window() {
+        let (check, _h) = make_pair(10_000_000.0);
+        let mut check = check.with_event_limits(EventRiskLimits {
+            max_intents_per_window: Some(2),
+            window_ns: 1_000_000_000,
+            max_price_deviation: None,
+        });
+        let intent = submit(Side::Buy, 0.01, Some(100.0));
+
+        assert!(check.check(&intent, &event_ctx(1_000, 100.0)).is_ok());
+        assert!(check.check(&intent, &event_ctx(2_000, 100.0)).is_ok());
+        let err = check
+            .check(&intent, &event_ctx(3_000, 100.0))
+            .expect_err("第 3 个意图必须被频率规则拒绝");
+        assert!(err.contains("频率超限"), "实际拒因: {err}");
+
+        // 窗口滑过（旧时间戳 < now - 1s）后恢复放行
+        assert!(
+            check
+                .check(&intent, &event_ctx(2_000_000_000, 100.0))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn rate_limit_without_event_time_does_not_reject() {
+        let (check, _h) = make_pair(10_000_000.0);
+        let mut check = check.with_event_limits(EventRiskLimits {
+            max_intents_per_window: Some(1),
+            window_ns: 1_000_000_000,
+            max_price_deviation: None,
+        });
+        let intent = submit(Side::Buy, 0.01, Some(100.0));
+        for _ in 0..5 {
+            check
+                .check(&intent, &ctx(1_000_000.0, 100.0, 0.0))
+                .expect("event_time_ns=0 时不做频率判定");
+        }
+    }
+
+    #[test]
+    fn price_collar_rejects_fat_finger_and_accepts_boundary() {
+        let (check, _h) = make_pair(10_000_000.0);
+        let mut check = check.with_event_limits(EventRiskLimits {
+            max_intents_per_window: None,
+            window_ns: 0,
+            max_price_deviation: Some(0.02),
+        });
+
+        // 偏离 5% → 拒
+        let err = check
+            .check(&submit(Side::Buy, 0.01, Some(105.0)), &event_ctx(1, 100.0))
+            .expect_err("5% 偏离超过 2% 安全带");
+        assert!(err.contains("限价偏离"), "实际拒因: {err}");
+
+        // 恰好 2%（浮点误差范围内用 101.9）→ 放行
+        check
+            .check(&submit(Side::Buy, 0.01, Some(101.9)), &event_ctx(2, 100.0))
+            .expect("2% 以内应放行");
+
+        // 市价单无委托价，不适用价格带
+        check
+            .check(&submit(Side::Buy, 0.01, None), &event_ctx(3, 100.0))
+            .expect("市价单不做价格偏离检查");
+    }
+
+    #[test]
+    fn invalid_limit_price_is_rejected_when_collar_enabled() {
+        let (check, _h) = make_pair(10_000_000.0);
+        let mut check = check.with_event_limits(EventRiskLimits {
+            max_intents_per_window: None,
+            window_ns: 0,
+            max_price_deviation: Some(0.02),
+        });
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let err = check
+                .check(&submit(Side::Buy, 0.01, Some(bad)), &event_ctx(1, 100.0))
+                .expect_err("非法委托价必须拒绝");
+            assert!(err.contains("非法委托价"), "bad={bad}, 实际: {err}");
+        }
+    }
+
+    /// I-4：减仓/平仓必须绕过价格带与频率限制（逃生通道）
+    #[test]
+    fn reducing_orders_bypass_collar_and_rate_limit() {
+        let (check, _h) = make_pair(10_000_000.0);
+        let mut check = check.with_event_limits(EventRiskLimits {
+            max_intents_per_window: Some(1),
+            window_ns: 1_000_000_000,
+            max_price_deviation: Some(0.02),
+        });
+        // 持多 1 BTC，参考价 100；Sell 1 @95 平仓，偏离 5%
+        let mut ctx = ctx(1_000_000.0, 100.0, 1.0);
+        ctx.event_time_ns = 1_000;
+        check
+            .check(&submit(Side::Buy, 0.01, Some(100.0)), &ctx)
+            .expect("第一笔加仓占用频率额度");
+
+        let close = submit(Side::Sell, 1.0, Some(95.0));
+        check
+            .check(&close, &ctx)
+            .expect("平仓不得被价格带/频率阻断");
+
+        // 同向减仓（卖 0.5，剩余 0.5）同样放行
+        check
+            .check(&submit(Side::Sell, 0.5, Some(95.0)), &ctx)
+            .expect("减仓不得被价格带/频率阻断");
+    }
+
+    /// I-5：所有非法数量/价格/目标占比在进入规则前拒绝
+    #[test]
+    fn invalid_numeric_inputs_are_rejected_unconditionally() {
+        let (check, _h) = make_pair(10_000_000.0);
+        let mut check = check.with_event_limits(EventRiskLimits::default());
+        let ctx = ctx(1_000_000.0, 100.0, 0.0);
+
+        for qty in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let err = check
+                .check(&submit(Side::Buy, qty, Some(100.0)), &ctx)
+                .expect_err("非法 qty 必须拒绝");
+            assert!(err.contains("非法下单数量"), "qty={qty}: {err}");
+        }
+        for price in [Some(0.0), Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            let err = check
+                .check(&submit(Side::Buy, 1.0, price), &ctx)
+                .expect_err("非法限价必须拒绝");
+            assert!(err.contains("非法委托价"), "price={price:?}: {err}");
+        }
+        for ratio in [f64::NAN, f64::INFINITY, 2.0, -2.0] {
+            let err = check
+                .check(&set_target(ratio), &ctx)
+                .expect_err("非法 target_ratio 必须拒绝");
+            assert!(err.contains("非法目标权益占比"), "ratio={ratio}: {err}");
+        }
+        // 合法边界不被输入校验拒绝（后续引擎可能因其他原因拒绝，这里只确认
+        // 错误信息不是输入校验）
+        for ratio in [-1.0, 1.0] {
+            let result = check.check(&set_target(ratio), &ctx);
+            if let Err(err) = result {
+                assert!(!err.contains("非法目标权益占比"), "ratio={ratio}: {err}");
+            }
+        }
+    }
+
+    /// I-6：EventRiskLimits 的 serde 兼容与默认值
+    #[test]
+    fn event_risk_limits_serde_defaults_and_values() {
+        let empty: EventRiskLimits = serde_json::from_str("{}").expect("空配置应可用");
+        assert_eq!(empty.window_ns, 1_000_000_000);
+        assert!(empty.max_intents_per_window.is_none());
+        assert!(empty.max_price_deviation.is_none());
+
+        let parsed: EventRiskLimits = serde_json::from_str(
+            r#"{"max_intents_per_window":2,"window_ns":500000000,"max_price_deviation":0.02}"#,
+        )
+        .expect("完整配置应可解析");
+        assert_eq!(parsed.max_intents_per_window, Some(2));
+        assert_eq!(parsed.window_ns, 500_000_000);
+        assert_eq!(parsed.max_price_deviation, Some(0.02));
+    }
+
+    #[test]
+    fn existing_risk_config_serde_schema_unchanged() {
+        // 本阶段未改 RiskConfig 字段：现有配置 JSON（序列化形态）必须仍可读回，
+        // 新增 EventRiskLimits 是驱动侧可选结构，不进入该 schema。
+        let config = RiskConfig::default();
+        let value = serde_json::to_value(&config).expect("RiskConfig 应可序列化");
+        let restored: RiskConfig = serde_json::from_value(value).expect("旧配置形态必须可反序列化");
+        assert_eq!(restored.max_order_value, config.max_order_value);
+        assert_eq!(
+            restored.max_leg_pair_net_exposure,
+            config.max_leg_pair_net_exposure
+        );
+
+        // 未配置 EventRiskLimits 时默认全关
+        let limits = EventRiskLimits::default();
+        assert!(limits.max_intents_per_window.is_none());
+        assert!(limits.max_price_deviation.is_none());
     }
 }

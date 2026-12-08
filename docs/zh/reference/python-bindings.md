@@ -354,20 +354,20 @@ except axon_quant.risk.RiskError as e:  # 实际是 Exception 子类
 
 ### `axon_quant.oms`(Stage 4 交付)
 
-订单管理系统(OMS),含订单生命周期管理(提交/撤销/状态机)、fill 事件处理、组合多币种现金 + 多 symbol 持仓、幂等键防重。
+订单管理系统(OMS),含订单生命周期管理(提交/撤销/状态机)、fill 事件处理、组合多币种现金 + 多 instrument_id 持仓、幂等键防重。
 
 | 类 / 工厂 | 说明 |
 |-----------|------|
 | `OrderManager` | OMS 主类:`submit` / `cancel` / `update_status` / `get_order_status` / `batch_submit` / `add_fill` / `snapshot` / `snapshot_balance` / `snapshot_positions` / `active_count` / `history_count` / `deposit` / `withdraw` |
-| `Order` | 订单对象:`symbol` / `side` / `order_type` / `quantity` / `price` / `idempotency_key` |
+| `Order` | OMS 订单对象:`instrument_id` / `side` / `order_type` / `quantity` / `price` / `idempotency_key`（交易所 raw symbol 不写入此统一身份字段） |
 | `OrderStatus` | 订单状态(`kind` 标签模式):`New` / `Acknowledged` / `PartiallyFilled(filled_qty, avg_price)` / `Filled` / `Cancelled` / `Rejected(reason)` / `Expired`,带 `is_terminal()` 判定 |
 | `Side` | 枚举:`Buy` / `Sell` |
 | `OrderType` | 枚举:`Limit` / `Market` |
 | `Portfolio` | 多币种现金 + 持仓容器:`deposit` / `withdraw` / `apply_fill` / `cash` / `positions` / `position_count` / `is_empty` / `to_dict` |
-| `Position` | 单 symbol 持仓:`symbol` / `quantity` / `avg_price` / `realized_pnl` / `updated_at` / `to_dict` |
+| `Position` | 单合约持仓:`instrument_id` / `quantity` / `avg_price` / `realized_pnl` / `updated_at` / `to_dict` |
 | `OmsError` | OMS 异常(继承 `Exception`,**不**继承 `AxonError`,避免 cargo 循环) |
-| `limit_order(symbol, side, quantity, price, idempotency_key=None)` | 工厂函数,返回限价单 `Order` |
-| `market_order(symbol, side, quantity, idempotency_key=None)` | 工厂函数,返回市价单 `Order`(taker 价待撮合确认) |
+| `limit_order(instrument_id, side, quantity, price, idempotency_key=None)` | 工厂函数,返回限价单 `Order` |
+| `market_order(instrument_id, side, quantity, idempotency_key=None)` | 工厂函数,返回市价单 `Order`(taker 价待撮合确认) |
 | `make_order_status(kind, filled_qty=None, avg_price=None, reason=None)` | 工厂函数,从 dict 构造 `OrderStatus` |
 
 #### 示例:订单全生命周期 + 组合更新
@@ -384,7 +384,7 @@ mgr.deposit("USDT", 100_000)
 
 # 2) 提交订单 → 返回 order_id(UUID 36 字符)
 oid = mgr.submit(limit_order(
-    "BTC-USDT", "Buy", quantity=1, price=50_000,
+    "BTCUSDT.BINANCE", "Buy", quantity=1, price=50_000,
     idempotency_key="my-bot-001",
 ))
 print(oid, mgr.active_count())   # 1
@@ -394,7 +394,7 @@ mgr.update_status(oid, make_order_status("Acknowledged"))
 
 # 4) 推 fill 事件(部分成交)→ portfolio 自动更新
 mgr.add_fill(
-    order_id=oid, fill_id="f1", symbol="BTC-USDT",
+    order_id=oid, fill_id="f1", instrument_id="BTCUSDT.BINANCE",
     price=50_000, quantity=0.6, fee=0,
 )
 s = mgr.get_order_status(oid)
@@ -404,13 +404,13 @@ assert s.filled_qty == "0.6"
 # 5) 查组合
 snap = mgr.snapshot_balance()
 assert snap["cash"]["USDT"] == "70000.0"
-pos = snap["positions"]["BTC-USDT"]
+pos = snap["positions"]["BTCUSDT.BINANCE"]
 assert pos.quantity == "0.6"
 assert pos.avg_price == "50000"
 
 # 6) 推满成 fill → 终态
 mgr.add_fill(
-    order_id=oid, fill_id="f2", symbol="BTC-USDT",
+    order_id=oid, fill_id="f2", instrument_id="BTCUSDT.BINANCE",
     price=51_000, quantity=0.4, fee=0,
 )
 assert mgr.get_order_status(oid) is None  # Filled 已从 active 移除
@@ -420,16 +420,16 @@ assert mgr.get_order_status(oid) is None  # Filled 已从 active 移除
 
 ```python
 # 幂等键防重(同 key 重复 submit 会报 DuplicateIdempotencyKey)
-oid_a = mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000, idempotency_key="batch-1"))
+oid_a = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000, idempotency_key="batch-1"))
 try:
-    oid_a2 = mgr.submit(limit_order("BTC-USDT", "Buy", 0.1, 50_000, idempotency_key="batch-1"))
+    oid_a2 = mgr.submit(limit_order("BTCUSDT.BINANCE", "Buy", 0.1, 50_000, idempotency_key="batch-1"))
 except OmsError as e:
     assert e.args[0] == "DuplicateIdempotencyKey"
 
 # 批量下单(循环 submit,失败时抛首个错误)
 oids = mgr.batch_submit([
-    limit_order("ETH-USDT", "Buy", 1, 3_000, idempotency_key="batch-2"),
-    limit_order("SOL-USDT", "Buy", 10, 100, idempotency_key="batch-3"),
+    limit_order("ETHUSDT.BINANCE", "Buy", 1, 3_000, idempotency_key="batch-2"),
+    limit_order("SOLUSDT.BINANCE", "Buy", 10, 100, idempotency_key="batch-3"),
 ])
 assert len(oids) == 2
 ```
@@ -458,11 +458,11 @@ p = Portfolio()
 p.deposit("USDT", 100_000)
 p.deposit("BTC", 1.5)
 p.apply_fill(
-    fill_id="f1", symbol="BTC-USDT",
+    fill_id="f1", instrument_id="BTCUSDT.BINANCE",
     price=50_000, quantity=0.6, fee=0,
 )
 assert p.cash["USDT"] == "70000.0"
-assert p.positions["BTC-USDT"].quantity == "0.6"
+assert p.positions["BTCUSDT.BINANCE"].quantity == "0.6"
 assert p.position_count() == 1
 
 # 出金(余额不足时抛 ValueError)
@@ -480,7 +480,7 @@ d = p.to_dict()  # {"cash": {...}, "positions": {...}, "position_count": 1}
 ```python
 from decimal import Decimal
 
-o = limit_order("BTC-USDT", "Buy", Decimal("0.1"), Decimal("50000.5"))
+o = limit_order("BTCUSDT.BINANCE", "Buy", Decimal("0.1"), Decimal("50000.5"))
 # quantity / price 在 Python 端也是 Decimal 字符串
 ```
 
@@ -1007,19 +1007,19 @@ print(d["action"], d["source"], d["confidence"])
 
 | 类 | 说明 |
 |----|------|
-| `RuleStrategyImpl(name, symbol)` | 内置双均线规则策略(读 `state["features"]` 的 `sma5_vs_sma20` / `ret_1`) |
+| `RuleStrategyImpl(name, instrument_id)` | 内置双均线规则策略(读 `state["features"]` 的 `sma5_vs_sma20` / `ret_1`) |
 
 自定义 Python 策略**无需继承基类**:只需实现 `decide(bar_dict)` 或 `on_bar(bar_dict)`,返回含 `action_type`(`"buy"` / `"sell"` / `"hold"`)/ `confidence` / `target_position` 的 dict 或对象,即可注册到 `BacktestRunner`(legacy)或 `worker.Kernel`(统一内核,`0.22.0` 起)。
 
 #### run 多品种口径(`0.21.0` 起)
 
-`0.19.0` 引入的多品种接口 `run_multi` 已于 `0.21.0` 并入单一 `run`(`BacktestRunner` 与 `Kernel` 同口径,`run` 签名保持兼容):多品种经 `bars_by_symbol` 表达,共享同一资金池;`run_multi` 不再保留。
+`0.19.0` 引入的多品种接口 `run_multi` 已于 `0.21.0` 并入单一 `run`(`BacktestRunner` 与 `Kernel` 同口径,`run` 签名保持兼容):多品种经 `bars_by_instrument_id` 表达,共享同一资金池;`run_multi` 不再保留。
 
 ```python
 result = kernel.run(
-    bars_by_symbol={
-        "BTC/USDT": bars_btc,   # 与 ETH 等长
-        "ETH/USDT": bars_eth,   # 某网格点无真实 bar 用 None 占位(前向填充盯市,不触发决策)
+    bars_by_instrument_id={
+        "BTCUSDT.BINANCE": bars_btc,   # 与 ETH 等长
+        "ETHUSDT.BINANCE": bars_eth,   # 某网格点无真实 bar 用 None 占位(前向填充盯市,不触发决策)
     },
 )
 ```
@@ -1030,23 +1030,23 @@ result = kernel.run(
 
 #### `BacktestRunner`(legacy,`0.18.0` 新增)
 
-> `0.18.0` 引入的 legacy 全 Rust 原生回测编排;**`0.22.0` 起冻结为回退路径**(统一内核可用时建议迁移到 `worker.Kernel`)。`0.21.0` 起 `run_multi` 并入单一 `run`(多品种经 `bars_by_symbol` 表达,见上文 strategy 章节)。
+> `0.18.0` 引入的 legacy 全 Rust 原生回测编排;**`0.22.0` 起冻结为回退路径**(统一内核可用时建议迁移到 `worker.Kernel`)。`0.21.0` 起 `run_multi` 并入单一 `run`(多品种经 `bars_by_instrument_id` 表达,见上文 strategy 章节)。
 
 | 类 / 方法 | 说明 |
 |-----------|------|
 | `BacktestRunner(initial_cash=100000.0, futures=False, force_liquidate=False, settle=None, contract_size=1.0)` | 回测编排器(内部独占 tokio runtime)。`futures=True` 用永续合约品种并支持资金费结算,`settle` 取 `"usd_margin"`(默认)/`"coin_margin"`,`contract_size` 默认 1.0;`force_liquidate=True` 回测结束 EOD 强制市价平仓 |
-| `runner.add_strategy(strategy, name=None, symbol=None)` | 注册策略:支持 `strategy.RuleStrategyImpl` 实例,或任意实现 `decide(bar)` / `on_bar(bar)` 的 Python 对象 |
-| `runner.with_margin(specs)`(`0.21.0` 新增) | 注入每品种保证金规格(空 dict = 不启用保证金模拟),如 `{"BTC/USDT": {"leverage": 10.0, "mode": "cross", "brackets": [...]}}` |
-| `runner.run(bars_by_symbol, states_by_symbol=None, funding_by_symbol=None, capital_budget=None)` | 同步执行回测,返回 `BacktestResult`(`0.21.0` 起单/多品种共用本签名,`run_multi` 不再保留) |
+| `runner.add_strategy(strategy, name=None, instrument_id=None)` | 注册策略:支持 `strategy.RuleStrategyImpl` 实例,或任意实现 `decide(bar)` / `on_bar(bar)` 的 Python 对象 |
+| `runner.with_margin(specs)`(`0.21.0` 新增) | 注入每品种保证金规格(空 dict = 不启用保证金模拟),如 `{"BTCUSDT.BINANCE": {"leverage": 10.0, "mode": "cross", "brackets": [...]}}` |
+| `runner.run(bars_by_instrument_id, states_by_instrument_id=None, funding_by_instrument_id=None, capital_budget=None)` | 同步执行回测,返回 `BacktestResult`(`0.21.0` 起单/多品种共用本签名,`run_multi` 不再保留) |
 | `BacktestResult` | 回测结果 DTO(只由 `run()` 返回,不可直接实例化) |
 
 `run()` 参数:
 
 | 参数 | 说明 |
 |------|------|
-| `bars_by_symbol` | `dict[str, list[dict \| None]]`:各 symbol 的**等长**逐网格点 bar 列表;`None` 表示该网格点无真实 bar(价格由 Rust 侧前向填充参与盯市,但不触发策略决策) |
-| `states_by_symbol` | `dict[str, dict \| list[dict]]`:值为 **list** 时按**逐 bar** 注入(第 i 项对应第 i 个网格点);值为单对象时展开为「每 bar 同值」。Rust 侧会以 `bar["state"]` 透传给 Python 策略 |
-| `funding_by_symbol` | `dict[str, dict[int, tuple(rate, mark_price)]]`:资金费查找表,键为 bar 纳秒时间戳,命中即入队结算(现货传 `None`) |
+| `bars_by_instrument_id` | `dict[str, list[dict \| None]]`:各 symbol 的**等长**逐网格点 bar 列表;`None` 表示该网格点无真实 bar(价格由 Rust 侧前向填充参与盯市,但不触发策略决策) |
+| `states_by_instrument_id` | `dict[str, dict \| list[dict]]`:值为 **list** 时按**逐 bar** 注入(第 i 项对应第 i 个网格点);值为单对象时展开为「每 bar 同值」。Rust 侧会以 `bar["state"]` 透传给 Python 策略 |
+| `funding_by_instrument_id` | `dict[str, dict[int, tuple(rate, mark_price)]]`:资金费查找表,键为 bar 纳秒时间戳,命中即入队结算(现货传 `None`) |
 | `capital_budget` | `float \| None`:资金约束预算(`initial_cash × leverage`),`None` 表示不启用约束;单品种回测传 `None` |
 
 `BacktestResult` 字段(与 `RunResult` 对齐):
@@ -1060,7 +1060,7 @@ result = kernel.run(
 | `trades` | round-trip 交易记录 `list[dict]` |
 | `fills_detail` | 每笔 fill 明细 `list[dict]` |
 | `equity_curve` / `bar_nav_curve` | NAV 曲线 `[(timestamp_ns, nav), ...]` |
-| `final_positions` | 终态持仓 `dict[tuple, float]` |
+| `final_positions` | 终态持仓 `dict[instrument_id, float]`；`trades` / `fills_detail` 同时保留结构化 `instrument` 与完整 `instrument_id` |
 | `duration_secs` / `final_time_ns` / `n_bars` / `n_strategies` / `rebalances_triggered` | 元信息 |
 
 #### 示例:Rust 原生回测(legacy)
@@ -1078,19 +1078,19 @@ bars = [
 
 # 2) 注册 Rust 内置策略
 runner = worker.BacktestRunner(initial_cash=100_000.0)
-runner.add_strategy(strategy.RuleStrategyImpl("dual_ma", "BTC/USDT"))
+runner.add_strategy(strategy.RuleStrategyImpl("dual_ma", "BTCUSDT.BINANCE"))
 result = runner.run(
-    bars_by_symbol={"BTC/USDT": bars},
-    states_by_symbol={"BTC/USDT": {"features": {"sma5_vs_sma20": 0.02, "ret_1": 0.01}}},
+    bars_by_instrument_id={"BTCUSDT.BINANCE": bars},
+    states_by_instrument_id={"BTCUSDT.BINANCE": {"features": {"sma5_vs_sma20": 0.02, "ret_1": 0.01}}},
 )
 print(result.fills, result.final_nav, result.total_pnl)
 
 # 3) 或注册任意 Python 策略(实现 decide(bar) 或 on_bar(bar) 即可)
-runner.add_strategy(MyPythonStrategy(), name="my_py", symbol="BTC/USDT")
-result = runner.run(bars_by_symbol={"BTC/USDT": bars})
+runner.add_strategy(MyPythonStrategy(), name="my_py", instrument_id="BTCUSDT.BINANCE")
+result = runner.run(bars_by_instrument_id={"BTCUSDT.BINANCE": bars})
 ```
 
-> `symbol` 需为 `BASE/QUOTE` 格式(Rust `Instrument::from_symbol` 按 `/` 切分);无分隔符(如 `"BTCUSDT"`)会退化为空 base/quote。
+> 新 Python 入口只接受完整 `instrument_id`（如 `BTCUSDT.BINANCE`、`BTCUSDT-PERP.BINANCE`），并由当前 `futures/settle/contract_size` 解析结构化 `Instrument`。未知股票、期货或未注册 ID 会明确报缺少市场适配器/规格，不再退化为空 Spot；旧 `symbol=` 关键字不保留静默别名。
 
 #### `worker.Kernel`(`0.22.0` 新增)—— 统一交易内核
 
@@ -1099,11 +1099,11 @@ Rust `axon-kernel::Kernel`(回测 / paper / live 共用唯一主回路)的 Pytho
 | 类 / 方法 | 说明 |
 |-----------|------|
 | `Kernel(initial_cash=100000.0, futures=False, force_liquidate=False, settle=None, contract_size=1.0, interval="1m", fee_rate=None)` | 统一交易内核。前五个参数与 `BacktestRunner` 同规则;`interval` 为 bar 周期(默认 `"1m"`);`fee_rate=None` 取引擎默认费率(0.001),非有限/负值在构造期报错 |
-| `kernel.add_strategy(strategy, name=None, symbol=None)` | 注册策略,包装规则与 `BacktestRunner.add_strategy` 完全一致 |
-| `kernel.add_rl_strategy(predict, model_id, spec_version, window_size, features, action_space=None, symbol="BTC/USDT", stats=None)` | 注册 RL 策略:`predict(obs: list[float]) -> float` 返回目标权益占比(内核原样作为 `SetTarget.target_ratio`);`features` 为 `ObservationSpec` 特征配置(与训练侧同一份实现);`action_space` 必须是覆盖 `[-1, 1]` 的连续空间(默认 `{"type": "continuous", "min": -1.0, "max": 1.0}`,离散/更窄空间注册期直接拒绝);`stats` 为训练期归一化统计量,条数必须等于特征数;`symbol` 必须带分隔符(`BTC/USDT` / `BTC-USDT`) |
+| `kernel.add_strategy(strategy, name=None, instrument_id=None)` | 注册策略,包装规则与 `BacktestRunner.add_strategy` 完全一致 |
+| `kernel.add_rl_strategy(predict, model_id, spec_version, window_size, features, action_space=None, instrument_id="BTCUSDT.BINANCE", stats=None)` | 注册 RL 策略:`predict(obs: list[float]) -> float` 返回目标权益占比(内核原样作为 `SetTarget.target_ratio`);`features` 为 `ObservationSpec` 特征配置(与训练侧同一份实现);`action_space` 必须是覆盖 `[-1, 1]` 的连续空间(默认 `{"type": "continuous", "min": -1.0, "max": 1.0}`,离散/更窄空间注册期直接拒绝);`stats` 为训练期归一化统计量,条数必须等于特征数;`instrument_id` 必须是完整 ID；Spot 用 `BTCUSDT.BINANCE`，Swap 用 `BTCUSDT-PERP.BINANCE` |
 | `kernel.with_margin(specs)` | 注入每品种保证金规格(解析逻辑与 `BacktestRunner.with_margin` 共用) |
 | `kernel.set_manifest(config_hash=None, data_hash=None, seed=0)` | 设置重演凭证(透传 `RunManifest`,默认 `code_version` 取 crate 版本) |
-| `kernel.run(bars_by_symbol, states_by_symbol=None, funding_by_symbol=None, capital_budget=None, journal_path=None)` | 同步执行回测,参数语义与 `BacktestRunner.run` 一致;`journal_path` 传入则录制本次外部输入 |
+| `kernel.run(bars_by_instrument_id, states_by_instrument_id=None, funding_by_instrument_id=None, capital_budget=None, journal_path=None)` | 同步执行回测,参数语义与 `BacktestRunner.run` 一致;`journal_path` 传入则录制本次外部输入 |
 | `kernel.result()` | 最近一次运行的结果(未跑过返回 `None`) |
 
 #### 示例:统一内核回测(`0.22.0`)
@@ -1114,15 +1114,15 @@ from axon_quant import strategy, worker
 # bars 构造同上(legacy 示例)
 
 kernel = worker.Kernel(initial_cash=100_000.0)
-kernel.add_strategy(strategy.RuleStrategyImpl("dual_ma", "BTC/USDT"))
+kernel.add_strategy(strategy.RuleStrategyImpl("dual_ma", "BTCUSDT.BINANCE"))
 result = kernel.run(
-    bars_by_symbol={"BTC/USDT": bars},
-    states_by_symbol={"BTC/USDT": {"features": {"sma5_vs_sma20": 0.02, "ret_1": 0.01}}},
+    bars_by_instrument_id={"BTCUSDT.BINANCE": bars},
+    states_by_instrument_id={"BTCUSDT.BINANCE": {"features": {"sma5_vs_sma20": 0.02, "ret_1": 0.01}}},
 )
 print(result.fills, result.final_nav, result.total_pnl)
 
 # 首跑录制:journal 供崩溃恢复重演(LiveRecovery 构造参数必须与本次一致)
-result = kernel.run(bars_by_symbol={"BTC/USDT": bars}, journal_path="/path/live.journal")
+result = kernel.run(bars_by_instrument_id={"BTCUSDT.BINANCE": bars}, journal_path="/path/live.journal")
 ```
 
 #### 实盘 / 模拟盘驱动(`0.22.0` 新增)
@@ -1131,17 +1131,17 @@ result = kernel.run(bars_by_symbol={"BTC/USDT": bars}, journal_path="/path/live.
 
 | 类 / 方法 | 说明 |
 |-----------|------|
-| `LiveDriver(config, symbols, initial_cash=100000.0, shadow_cash=None, accounting="wallet", futures=True, settle=None, contract_size=1.0, interval="1m", fee_rate=None)` | 实盘驱动器。`config` 为 `axon_quant.exchange.ExchangeConfig`(adapter 由内部自建);`shadow_cash` 缺省取 `initial_cash`(对账现金基线)。v1 边界:仅永续合约(Swap)+ 钱包账务,构造期强制校验 |
-| `driver.add_strategy(strategy, name=None, symbol=None)` / `driver.add_rl_strategy(...)` | 注册宿主策略,签名与 `Kernel` 同口径(`add_rl_strategy` 校验链一致) |
+| `LiveDriver(config, instrument_ids, initial_cash=100000.0, shadow_cash=None, accounting="wallet", futures=True, settle=None, contract_size=1.0, interval="1m", fee_rate=None, raw_symbols=None)` | 实盘驱动器。`config` 为 `axon_quant.exchange.ExchangeConfig`(adapter 由内部自建);`shadow_cash` 缺省取 `initial_cash`(对账现金基线)。v1 边界:仅永续合约(Swap)+ 钱包账务,构造期强制校验 |
+| `driver.add_strategy(strategy, name=None, instrument_id=None)` / `driver.add_rl_strategy(...)` | 注册宿主策略,签名与 `Kernel` 同口径(`add_rl_strategy` 校验链一致) |
 | `driver.connect()` / `driver.start(journal_path)` | 连接交易所 → 全新起跑(建内核、挂 journal、注册 hosts)。journal 为事件溯源落盘,崩溃恢复的根基,路径必须是文件(目录 fail-fast) |
 | `driver.tick()` | 推进一拍:泵行情 → 步进内核 → 尾部拉 WS 回报(下一拍消化) |
 | `driver.snapshot()` | 本地账面快照 `{positions, cash, fill_ids}`(需已 start/resume) |
 | `driver.resume(journal_path)` | 崩溃恢复:journal 重演 → 本地快照 → 交易所对账 → 守卫放行;返回 ReconcileReport dict,守卫拒绝时整体可重试 |
 | `driver.shutdown()` | 收尾,请求 sink 终止 |
-| `PaperDriver(symbols, initial_cash=100000.0, futures=True, settle=None, contract_size=1.0, interval="1m", fee_rate=None)` | 模拟盘驱动器:`PaperSink` 虚拟撮合,不下真实单、无 journal / resume,账面重启即重置;默认内置模拟盘口(半点差 0.0005)保证市价单有对手价 |
-| `paper.start()` / `paper.feed_bar(symbol, timestamp, open, high, low, close, volume)` / `paper.tick()` / `paper.snapshot()` / `paper.shutdown()` | 起跑(无外部连接)→ 手工灌收市 bar(`timestamp` 为 bar 开市时刻纳秒,事件时间戳取收市时刻防前视;`symbol` 必须是 `new` 时声明过的品种)→ 步进消化 → 运行中快照 `{equity, positions}` → 收尾(纯内存,幂等 no-op) |
+| `PaperDriver(instrument_ids, initial_cash=100000.0, futures=True, settle=None, contract_size=1.0, interval="1m", fee_rate=None, raw_symbols=None)` | 模拟盘驱动器:`PaperSink` 虚拟撮合,不下真实单、无 journal / resume,账面重启即重置;默认内置模拟盘口(半点差 0.0005)保证市价单有对手价 |
+| `paper.start()` / `paper.feed_bar(instrument_id, timestamp, open, high, low, close, volume)` / `paper.tick()` / `paper.snapshot()` / `paper.shutdown()` | 起跑(无外部连接)→ 手工灌收市 bar(`timestamp` 为 bar 开市时刻纳秒,事件时间戳取收市时刻防前视;`instrument_id` 必须是 `new` 时声明过的完整 ID)→ 步进消化 → 运行中快照 `{equity, positions}` → 收尾(纯内存,幂等 no-op) |
 | `LiveRecovery(initial_cash=100000.0, shadow_cash=None, accounting="cash", futures=False, settle=None, contract_size=1.0, interval="1m", fee_rate=None)` | 崩溃恢复重演器(无交易所连接的纯重演子集):从 journal 重建 OMS 影子账本并抽取本地快照。构造参数必须与首跑内核一致;`shadow_cash` 缺省取 `initial_cash`,须与首跑入金一致;合约必须 `accounting="wallet"` |
-| `rec.add_strategy(strategy, name=None, symbol=None)` | 注册宿主策略(`resume` 前至少一个:journal 行情条目必须经宿主重决策才能恢复 OMS 状态,且决策必须确定) |
+| `rec.add_strategy(strategy, name=None, instrument_id=None)` | 注册宿主策略(`resume` 前至少一个:journal 行情条目必须经宿主重决策才能恢复 OMS 状态,且决策必须确定) |
 | `rec.resume(journal_path)` | 重演 journal,返回 `{positions, cash, fill_ids, manifest}`(前三者为对账 local 槽,可直传 `reconcile`;`manifest` 内含 `entries` = 重演条目数) |
 
 #### 示例:实盘驱动与崩溃恢复(`0.22.0`)
@@ -1150,8 +1150,8 @@ result = kernel.run(bars_by_symbol={"BTC/USDT": bars}, journal_path="/path/live.
 from axon_quant import worker
 
 # 1) 实盘:connect → start(journal) → tick 循环 → shutdown
-driver = worker.LiveDriver(exchange_config, symbols=["BTC/USDT"])
-driver.add_strategy(MyPythonStrategy(), name="main", symbol="BTC/USDT")
+driver = worker.LiveDriver(exchange_config, instrument_ids=["BTCUSDT-PERP.BINANCE"])
+driver.add_strategy(MyPythonStrategy(), name="main", instrument_id="BTCUSDT-PERP.BINANCE")
 driver.connect()
 driver.start("/path/live.journal")       # journal 事件溯源落盘
 while running:
@@ -1161,17 +1161,17 @@ driver.shutdown()
 
 # 2) 崩溃恢复:journal 重演 → 三路对账 → 门禁放行(构造参数须与首跑一致)
 rec = worker.LiveRecovery(initial_cash=100_000.0)
-rec.add_strategy(MyPythonStrategy(), name="main", symbol="BTC/USDT")
+rec.add_strategy(MyPythonStrategy(), name="main", instrument_id="BTCUSDT.BINANCE")
 snap = rec.resume("/path/live.journal")
 report = worker.reconcile(snap, venue_snapshot)   # venue 快照由交易所流水组装
 worker.resume_guard(report)              # 持仓/现金 break → ValueError,禁止自动续跑
 
 # 3) 模拟盘:start → feed_bar → tick → shutdown
-paper = worker.PaperDriver(symbols=["BTC/USDT"], initial_cash=100_000.0)
-paper.add_strategy(MyPythonStrategy(), name="main", symbol="BTC/USDT")
+paper = worker.PaperDriver(instrument_ids=["BTCUSDT-PERP.BINANCE"], initial_cash=100_000.0)
+paper.add_strategy(MyPythonStrategy(), name="main", instrument_id="BTCUSDT-PERP.BINANCE")
 paper.start()
 for bar in closed_bars:
-    paper.feed_bar("BTC/USDT", bar["timestamp"], bar["open"], bar["high"],
+    paper.feed_bar("BTCUSDT-PERP.BINANCE", bar["timestamp"], bar["open"], bar["high"],
                    bar["low"], bar["close"], bar["volume"])
     paper.tick()
 print(paper.snapshot())                  # {equity, positions}

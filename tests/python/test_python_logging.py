@@ -52,16 +52,16 @@ def test_rust_warn_reaches_python_logger():
     logger = logging.getLogger("axon_quant.rust")
     cap = _Capture()
     logger.addHandler(cap)
-    d = worker.PaperDriver(["BTCUSDT"], initial_cash=10_000.0, fee_rate=0.0)
+    d = worker.PaperDriver(["BTCUSDT-PERP.BINANCE"], initial_cash=10_000.0, fee_rate=0.0)
     try:
         logger.setLevel(logging.WARNING)
 
         def boom(_obs):
             raise RuntimeError("boom")
 
-        d.add_rl_strategy(boom, "m1", "v1-rl", 1, FEATURES, CONTINUOUS_1_1, "BTC/USDT")
+        d.add_rl_strategy(boom, "m1", "v1-rl", 1, FEATURES, CONTINUOUS_1_1, "BTCUSDT-PERP.BINANCE")
         d.start()
-        d.feed_bar("BTCUSDT", START, 100.0, 101.0, 99.0, 100.0, 10_000.0)
+        d.feed_bar("BTCUSDT-PERP.BINANCE", START, 100.0, 101.0, 99.0, 100.0, 10_000.0)
         d.tick()
     finally:
         logger.removeHandler(cap)
@@ -82,15 +82,15 @@ def test_python_error_does_not_break_rust_flow():
     old_propagate = logger.propagate
     try:
         logger.propagate = False  # 静默吞掉，模拟 handler 异常/不传播
-        d = worker.PaperDriver(["BTCUSDT"], initial_cash=10_000.0, fee_rate=0.0)
+        d = worker.PaperDriver(["BTCUSDT-PERP.BINANCE"], initial_cash=10_000.0, fee_rate=0.0)
 
         def boom(_obs):
             raise RuntimeError("boom")
 
-        d.add_rl_strategy(boom, "m1", "v1-rl", 1, FEATURES, CONTINUOUS_1_1, "BTC/USDT")
+        d.add_rl_strategy(boom, "m1", "v1-rl", 1, FEATURES, CONTINUOUS_1_1, "BTCUSDT-PERP.BINANCE")
         d.start()
         # predict 失败 → warn 转发被吞 → infer 仍按契约返回 None（Hold），不抛
-        d.feed_bar("BTCUSDT", START, 100.0, 101.0, 99.0, 100.0, 10_000.0)
+        d.feed_bar("BTCUSDT-PERP.BINANCE", START, 100.0, 101.0, 99.0, 100.0, 10_000.0)
         d.tick()
         snap = d.snapshot()
         assert snap["positions"] == {}

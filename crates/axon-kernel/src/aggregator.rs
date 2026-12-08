@@ -66,12 +66,12 @@ const WATERMARK_LAG: i64 = 64;
 /// 一个实例可以同时服务多个 `(instrument, interval)`，互不干扰。
 #[derive(Debug, Default)]
 pub struct BarAggregator {
-    /// 进行中的 bar（key = `(instrument, interval)`）
-    open: HashMap<(Instrument, String), Bar>,
-    /// 已收市的 bar 起始时间（key = `(instrument, interval)`，按时间升序的环形队列）
-    seen: HashMap<(Instrument, String), VecDeque<i64>>,
+    /// 进行中的 bar（key = `(instrument_id, interval)`）
+    open: HashMap<(String, String), Bar>,
+    /// 已收市的 bar 起始时间（key = `(instrument_id, interval)`，按时间升序）
+    seen: HashMap<(String, String), VecDeque<i64>>,
     /// 去重水位线 = 该 key 迄今最大的收市时刻（`bar.timestamp + interval`，纳秒）
-    barriers: HashMap<(Instrument, String), i64>,
+    barriers: HashMap<(String, String), i64>,
     /// 越过水位线、无法判定为重复而放行的迟到 bar 计数
     duplicates_missed: u64,
     /// 负成交量 tick 被夹紧丢弃的数量（既有 `.max(0.0)` 行为的计数化）
@@ -97,13 +97,24 @@ impl BarAggregator {
         interval: &str,
         tick: &Tick,
     ) -> Vec<Event> {
+        self.observe_tick_for_id(&instrument.legacy_routing_id(), instrument, interval, tick)
+    }
+
+    /// 带统一 ID 的 tick 聚合入口；同规格不同 venue 的 bar 状态互不共享。
+    pub fn observe_tick_for_id(
+        &mut self,
+        instrument_id: &str,
+        instrument: &Instrument,
+        interval: &str,
+        tick: &Tick,
+    ) -> Vec<Event> {
         let Some(interval_ns) = interval_to_nanos(interval) else {
             tracing::warn!(interval, "kernel aggregator: 非法 interval，丢弃 tick");
             return Vec::new();
         };
         // 向下取整到周期边界 = tick 所属 bar 的起始时间
         let bar_start = tick.timestamp.nanos.div_euclid(interval_ns) * interval_ns;
-        let key = (instrument.clone(), interval.to_string());
+        let key = (instrument_id.to_string(), interval.to_string());
 
         // 负成交量 tick 是脏数据：累加 / 开新 bar 时按 0 夹紧（行为不变），
         // 这里只把它计数化，供数据质量报告消费（不做拦截）
@@ -133,8 +144,9 @@ impl BarAggregator {
                     .open
                     .remove(&key)
                     .expect("已命中进行中 bar，remove 必须成功");
-                let out = vec![self.finish(&key.0, interval, closed, interval_ns)];
-                if !self.check_duplicate(instrument, interval, bar_start) {
+                let out =
+                    vec![self.finish(instrument_id, instrument, interval, closed, interval_ns)];
+                if !self.check_duplicate(instrument_id, instrument, interval, bar_start) {
                     self.open.insert(key, bar_from_tick(bar_start, tick));
                 }
                 out
@@ -148,7 +160,7 @@ impl BarAggregator {
                 Vec::new()
             }
             None => {
-                if self.check_duplicate(instrument, interval, bar_start) {
+                if self.check_duplicate(instrument_id, instrument, interval, bar_start) {
                     tracing::debug!(
                         instrument = %instrument,
                         interval,
@@ -180,14 +192,35 @@ impl BarAggregator {
         is_closed: bool,
         event_ts: Timestamp,
     ) -> Vec<Event> {
+        self.observe_kline_for_id(
+            &instrument.legacy_routing_id(),
+            instrument,
+            interval,
+            bar,
+            is_closed,
+            event_ts,
+        )
+    }
+
+    /// 带统一 ID 的 K 线聚合入口，数值处理与旧入口完全一致。
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_kline_for_id(
+        &mut self,
+        instrument_id: &str,
+        instrument: &Instrument,
+        interval: &str,
+        bar: Bar,
+        is_closed: bool,
+        event_ts: Timestamp,
+    ) -> Vec<Event> {
         let Some(interval_ns) = interval_to_nanos(interval) else {
             tracing::warn!(interval, "kernel aggregator: 非法 interval，丢弃 kline");
             return Vec::new();
         };
-        let key = (instrument.clone(), interval.to_string());
+        let key = (instrument_id.to_string(), interval.to_string());
 
         if !is_closed {
-            if self.check_duplicate(instrument, interval, bar.timestamp.nanos) {
+            if self.check_duplicate(instrument_id, instrument, interval, bar.timestamp.nanos) {
                 tracing::debug!(
                     instrument = %instrument,
                     interval,
@@ -202,7 +235,8 @@ impl BarAggregator {
                     .open
                     .remove(&key)
                     .expect("已命中进行中 bar，remove 必须成功");
-                let out = vec![self.finish(instrument, interval, closed, interval_ns)];
+                let out =
+                    vec![self.finish(instrument_id, instrument, interval, closed, interval_ns)];
                 self.open.insert(key, bar);
                 return out;
             }
@@ -211,7 +245,7 @@ impl BarAggregator {
             return Vec::new();
         }
 
-        if self.check_duplicate(instrument, interval, bar.timestamp.nanos) {
+        if self.check_duplicate(instrument_id, instrument, interval, bar.timestamp.nanos) {
             tracing::debug!(
                 instrument = %instrument,
                 interval,
@@ -223,11 +257,17 @@ impl BarAggregator {
         // 收市 kline 覆盖同一周期的进行中 bar（tick 聚合的近似值不再需要）
         self.open.remove(&key);
         let ts = close_time(bar.timestamp, interval).unwrap_or(event_ts);
-        vec![self.finish_at(instrument, interval, bar, ts, interval_ns)]
+        vec![self.finish_at(instrument_id, instrument, interval, bar, ts, interval_ns)]
     }
 
     /// 该 `(instrument, interval, bar.timestamp)` 是否已经收市过
     pub fn is_duplicate(&self, key: &(Instrument, String, i64)) -> bool {
+        let instrument_id = key.0.legacy_routing_id();
+        self.seen_contains(&(instrument_id, key.1.clone()), key.2)
+    }
+
+    /// 按统一 ID 查询 `(instrument_id, interval, bar_start)` 是否重复。
+    pub fn is_duplicate_for_id(&self, key: &(String, String, i64)) -> bool {
         self.seen_contains(&(key.0.clone(), key.1.clone()), key.2)
     }
 
@@ -236,7 +276,7 @@ impl BarAggregator {
     /// 调用方(如 [`Self::check_duplicate`])已持有拼好的 key 时用它,避免为了
     /// [`Self::is_duplicate`] 的三元组签名再 clone 一份 `instrument` /
     /// `interval`。公开 API 与查询结果都和 `is_duplicate` 完全一致。
-    fn seen_contains(&self, key: &(Instrument, String), bar_start: i64) -> bool {
+    fn seen_contains(&self, key: &(String, String), bar_start: i64) -> bool {
         self.seen
             .get(key)
             .is_some_and(|stamps| stamps.contains(&bar_start))
@@ -265,8 +305,14 @@ impl BarAggregator {
     ///
     /// 热路径：key 只拼一次（`instrument` clone + `interval` 转 `String` 各一份），
     /// 去重桶与水位线都用这同一份 key 查询。
-    fn check_duplicate(&mut self, instrument: &Instrument, interval: &str, bar_start: i64) -> bool {
-        let key = (instrument.clone(), interval.to_string());
+    fn check_duplicate(
+        &mut self,
+        instrument_id: &str,
+        instrument: &Instrument,
+        interval: &str,
+        bar_start: i64,
+    ) -> bool {
+        let key = (instrument_id.to_string(), interval.to_string());
         if self.seen_contains(&key, bar_start) {
             return true;
         }
@@ -289,28 +335,32 @@ impl BarAggregator {
     /// tick 路径：按周期推导收市时刻后产出事件
     fn finish(
         &mut self,
+        instrument_id: &str,
         instrument: &Instrument,
         interval: &str,
         bar: Bar,
         interval_ns: i64,
     ) -> Event {
         let ts = Timestamp::from_nanos(bar.timestamp.nanos + interval_ns);
-        self.finish_at(instrument, interval, bar, ts, interval_ns)
+        self.finish_at(instrument_id, instrument, interval, bar, ts, interval_ns)
     }
 
     /// 产出收市事件并登记去重
     fn finish_at(
         &mut self,
+        instrument_id: &str,
         instrument: &Instrument,
         interval: &str,
         bar: Bar,
         ts: Timestamp,
         interval_ns: i64,
     ) -> Event {
-        self.mark_seen(instrument, interval, bar.timestamp.nanos, interval_ns);
-        Event::MarketData(MarketDataEvent::new(
+        self.mark_seen(instrument_id, interval, bar.timestamp.nanos, interval_ns);
+        Event::MarketData(MarketDataEvent::with_instrument_id(
             0,
             ts,
+            instrument_id,
+            instrument.clone(),
             MarketDataPayload::BarClosed {
                 instrument: instrument.clone(),
                 interval: interval.to_string(),
@@ -326,14 +376,8 @@ impl BarAggregator {
     /// [`WATERMARK_LAG`]）比 `SEEN_PER_KEY` 的桶长宽一倍以上，因此常态下桶里始终
     /// 留着最近 `SEEN_PER_KEY` 个收市戳（**去重窗口 = 最近 16 个收市戳**）；水位线
     /// 只在单次大幅跳变（> 48 周期）时批量清掉更旧的戳，把长回放的内存钉在上界。
-    fn mark_seen(
-        &mut self,
-        instrument: &Instrument,
-        interval: &str,
-        bar_start: i64,
-        interval_ns: i64,
-    ) {
-        let key = (instrument.clone(), interval.to_string());
+    fn mark_seen(&mut self, instrument_id: &str, interval: &str, bar_start: i64, interval_ns: i64) {
+        let key = (instrument_id.to_string(), interval.to_string());
         // 水位线 = 迄今最大的收市时刻（bar 起始 + 周期），单调推进
         let close = bar_start.saturating_add(interval_ns);
         let barrier = self.barriers.entry(key.clone()).or_insert(close);
@@ -537,7 +581,7 @@ mod tests {
     fn test_late_duplicate_beyond_bucket_is_released_and_counted() {
         let mut agg = BarAggregator::new();
         replay_closed(&mut agg, 20);
-        let key = (btc(), "1m".to_string());
+        let key = (btc().legacy_routing_id(), "1m".to_string());
         assert_eq!(
             agg.seen.get(&key).expect("桶必须存在").len(),
             SEEN_PER_KEY,
@@ -568,7 +612,7 @@ mod tests {
     fn test_duplicate_beyond_watermark_is_pruned_and_released() {
         let mut agg = BarAggregator::new();
         replay_closed(&mut agg, 90);
-        let key = (btc(), "1m".to_string());
+        let key = (btc().legacy_routing_id(), "1m".to_string());
         let barrier = *agg.barriers.get(&key).expect("水位线必须存在");
         assert_eq!(barrier, 91 * MIN, "水位线 = 迄今最大收市时刻");
         let cutoff = barrier - WATERMARK_LAG * MIN;
@@ -593,7 +637,7 @@ mod tests {
     fn test_seen_bucket_is_watermark_bounded() {
         let mut agg = BarAggregator::new();
         replay_closed(&mut agg, 499);
-        let key = (btc(), "1m".to_string());
+        let key = (btc().legacy_routing_id(), "1m".to_string());
         let barrier = *agg.barriers.get(&key).expect("水位线必须存在");
         let cutoff = barrier - WATERMARK_LAG * MIN;
         let bucket = &agg.seen[&key];

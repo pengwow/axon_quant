@@ -307,9 +307,9 @@ pub use axon_kernel::risk::{AllowAllRisk, RiskCheck};
 /// 没有按 id 读整单的接口，每帧 `snapshot()` 又会拷贝全量历史，不能用。
 struct LiveOrder {
     kernel_id: u64,
+    instrument_id: String,
     instrument: Instrument,
     side: OmsSide,
-    symbol: String,
 }
 
 /// 实盘执行出口
@@ -326,12 +326,21 @@ pub struct LiveSink {
     /// 内核侧订单号计数器（`Event::Order` / `Event::Fill` 的 id 空间）
     next_order_id: u64,
     /// `BarClosed` 收盘价，仅作为市价单在 OMS 记录里的参考价
-    last_price: HashMap<Instrument, f64>,
+    last_price: HashMap<String, f64>,
+    /// 本会话涉及的 ID→规格；strategy_positions 直接按 ID 读取 OMS。
+    tracked_instruments: HashMap<String, Instrument>,
+    /// 品种解析口径（spot / swap + settle/contract_size）。初始持仓只有
+    /// 交易所 symbol，必须用与驱动一致的 mode 还原，否则 Swap 会被误判为 Spot。
+    instrument_mode: axon_kernel::InstrumentMode,
+    /// 完整统一 ID ↔ 规格；交易所 raw symbol 仅保存在 `LiveOrder.symbol`。
+    instrument_ids: axon_kernel::InstrumentRegistry,
     /// poll 内攒下的回报状态（内核 `drain_external` 落盘 journal 用）
     pending_update_states: Vec<serde_json::Value>,
     /// poll 拉到、**尚未应用**的回报（两段式落盘后再应用，见 `poll_staged`）
     pending_applies: Vec<VenueUpdate>,
-    /// 单笔订单最小名义价值（USDT，0 = 不预检）
+    /// 待 bar 末执行的回调目标仓（instrument, ratio）；同品种后者覆盖前者。
+    pending_callback_targets: HashMap<String, (Instrument, f64)>,
+    /// 单笔订单最小名义价值（USDT，0 = 关闭）
     ///
     /// 交易所（如 Binance 永续 NOTIONAL 过滤器）会拒绝名义价值低于下限的订单，
     /// 预检避免每根 bar 都打一遍必败请求把 tick 循环刷成 ERROR
@@ -359,8 +368,12 @@ impl LiveSink {
             kernel_index: HashMap::new(),
             next_order_id: 1,
             last_price: HashMap::new(),
+            tracked_instruments: HashMap::new(),
+            instrument_mode: axon_kernel::InstrumentMode::Spot,
+            instrument_ids: axon_kernel::InstrumentRegistry::new(),
             pending_update_states: Vec::new(),
             pending_applies: Vec::new(),
+            pending_callback_targets: HashMap::new(),
             min_notional: 0.0,
         }
     }
@@ -378,11 +391,72 @@ impl LiveSink {
     /// fresh start 时由 [`crate::live_driver::LiveDriver::start`] 注入交易所残留持仓；resume 重演时
     /// 注入 manifest 读回的同一份，保证重演带仓起点与首跑一致。只动持仓不动 cash
     /// （cash 已由 `deposit(shadow_cash)` 钉好）。
-    pub fn with_initial_positions(self, positions: Vec<OmsPosition>) -> Self {
+    /// 设置品种解析口径（必须与驱动 KernelConfig.instrument_mode 一致）
+    pub fn with_instrument_mode(mut self, mode: axon_kernel::InstrumentMode) -> Self {
+        self.instrument_mode = mode;
+        self
+    }
+
+    /// 注入与 KernelConfig 相同的完整 ID 注册表。
+    pub fn with_instrument_ids(mut self, registry: axon_kernel::InstrumentRegistry) -> Self {
+        self.instrument_ids = registry;
+        self
+    }
+
+    /// 旧恢复数据无完整 ID 时使用确定性 legacy 身份；完整 ID 不经过规格反查。
+    fn legacy_account_key(&self, instrument: &Instrument) -> String {
+        instrument.legacy_routing_id()
+    }
+
+    pub fn with_initial_positions(
+        mut self,
+        mut positions: Vec<OmsPosition>,
+    ) -> Result<Self, String> {
+        for position in &mut positions {
+            // 旧恢复数据可能仍是 raw BTCUSDT；只有不含 '.' 的历史键允许旧 mode
+            // 解析。完整 ID 必须命中显式注册表，绝不能回退 default 空 Spot。
+            let (account_id, instrument) = if position.instrument_id.contains('.') {
+                let instrument = self
+                    .instrument_ids
+                    .instrument(&position.instrument_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "缺少市场适配器/Instrument 规格：初始持仓 {} 未注册",
+                            position.instrument_id
+                        )
+                    })?;
+                (position.instrument_id.clone(), instrument)
+            } else if !self.instrument_ids.is_empty() {
+                // 新 registry 下的旧恢复/WS raw 持仓也必须解析到完整 ID；
+                // 零候选与同 raw 多 venue 均 fail-closed，不能退回规格猜测。
+                let raw = position.instrument_id.replace('/', "");
+                let account_id = self
+                    .instrument_ids
+                    .id_for_raw_symbol(&raw)
+                    .map_err(|err| format!("初始持仓无法映射：{err}"))?
+                    .to_string();
+                let instrument = self
+                    .instrument_ids
+                    .instrument(&account_id)
+                    .cloned()
+                    .ok_or_else(|| format!("初始持仓 {account_id} 缺少合约规格"))?;
+                (account_id, instrument)
+            } else {
+                let instrument =
+                    self.instrument_mode
+                        .instrument(&crate::backtest::instrument_key_for(
+                            &position.instrument_id,
+                        ));
+                (self.legacy_account_key(&instrument), instrument)
+            };
+            position.instrument_id = account_id.clone();
+            self.tracked_instruments.insert(account_id, instrument);
+        }
         if !positions.is_empty() {
             self.oms.seed_initial_positions(positions);
         }
-        self
+        Ok(self)
     }
 
     /// 设置 OMS 影子账本的账务模式（默认 [`AccountingMode::Cash`]）
@@ -508,12 +582,11 @@ impl LiveSink {
     /// 当前持仓（数量，正多负空）
     ///
     /// 取自 OMS 影子账本：成交回报按回报方向累计，ack 之前为 0。
-    fn position(&self, instrument: &Instrument) -> f64 {
-        let symbol = symbol_of(instrument);
+    fn position(&self, instrument_id: &str) -> f64 {
         self.oms
             .snapshot_positions()
             .iter()
-            .find(|p| p.symbol == symbol)
+            .find(|p| p.instrument_id == instrument_id)
             .and_then(|p| p.quantity.to_f64())
             .unwrap_or(0.0)
     }
@@ -521,12 +594,21 @@ impl LiveSink {
     /// `SetTarget`：权益占比 → 绝对数量 → 只下差额
     fn submit_target(
         &mut self,
+        instrument_id: &str,
         instrument: &Instrument,
         target_ratio: f64,
         core: &mut KernelCore,
     ) -> Result<Vec<Event>, KernelError> {
-        let Some(price) = core.last_price(instrument) else {
-            tracing::debug!(instrument = ?instrument, "live sink: 无最新价，跳过目标调仓");
+        // 与风控/策略视图同一价格口径：优先使用 sink 实时价（tick/depth），
+        // 缺失时才退回 core 的 bar 收盘价，避免按旧价换算目标数量。
+        let price = self
+            .last_price
+            .get(instrument_id)
+            .copied()
+            .or_else(|| core.last_price_by_key(instrument_id))
+            .filter(|price| *price > 0.0 && price.is_finite());
+        let Some(price) = price else {
+            tracing::debug!(instrument = ?instrument, "live sink: 无有效最新价，跳过目标调仓");
             return Ok(Vec::new());
         };
         let equity = core.equity();
@@ -542,7 +624,7 @@ impl LiveSink {
 
         // 换算公式与 `BacktestSink::submit` 逐字相同：全链路只有这一个换算点。
         let target_quantity = target_ratio * equity / price;
-        let delta = target_quantity - self.position(instrument);
+        let delta = target_quantity - self.position(instrument_id);
         if delta.abs() < MIN_ORDER_QUANTITY {
             tracing::debug!(
                 instrument = ?instrument,
@@ -567,7 +649,7 @@ impl LiveSink {
         } else {
             OmsSide::Sell
         };
-        self.place_order(instrument, side, delta.abs(), None)
+        self.place_order(instrument_id, instrument, side, delta.abs(), None)
     }
 
     /// 下一笔真实订单（市价）
@@ -575,6 +657,7 @@ impl LiveSink {
     /// `limit_price` 为 `None` 时按市价单提交，OMS 记录里带最近收盘价作为参考。
     fn place_order(
         &mut self,
+        instrument_id: &str,
         instrument: &Instrument,
         side: OmsSide,
         quantity: f64,
@@ -590,7 +673,7 @@ impl LiveSink {
             Some(limit) => to_decimal(limit)?,
             None => self
                 .last_price
-                .get(instrument)
+                .get(instrument_id)
                 .copied()
                 .map(to_decimal)
                 .transpose()?
@@ -601,9 +684,8 @@ impl LiveSink {
         } else {
             OmsOrderType::Market
         };
-        let symbol = symbol_of(instrument);
-
-        let mut order = OmsOrder::new(symbol.clone(), side, order_type, quantity, price)
+        // OMS 与成交归因只保存统一 ID；交易所网关在协议边界查询 raw symbol。
+        let mut order = OmsOrder::new(instrument_id.to_string(), side, order_type, quantity, price)
             .with_instrument(instrument.clone())
             .with_idempotency_key(idempotency_key);
         // 覆盖随机 id 为内核序号派生的确定性 id：journal 里的回报按 OMS 订单号
@@ -634,9 +716,9 @@ impl LiveSink {
             oms_id,
             LiveOrder {
                 kernel_id,
+                instrument_id: instrument_id.to_string(),
                 instrument: instrument.clone(),
                 side,
-                symbol,
             },
         );
         self.kernel_index.insert(kernel_id, oms_id);
@@ -723,11 +805,19 @@ impl LiveSink {
         // 先把需要的字段拷出来，结束对 `orders` 的借用，下面才能改其它字段。
         let kernel_id = order.kernel_id;
         let side = order.side;
-        let symbol = order.symbol.clone();
+        let instrument_id = order.instrument_id.clone();
         let instrument = order.instrument.clone();
 
         if update.fill_quantity > Decimal::ZERO {
-            self.apply_fill_update(update, replay, kernel_id, side, symbol, instrument, out);
+            self.apply_fill_update(
+                update,
+                replay,
+                kernel_id,
+                side,
+                instrument_id,
+                instrument,
+                out,
+            );
             return;
         }
 
@@ -771,7 +861,7 @@ impl LiveSink {
         replay: bool,
         kernel_id: u64,
         side: OmsSide,
-        symbol: String,
+        instrument_id: String,
         instrument: Instrument,
         out: &mut Vec<Event>,
     ) {
@@ -807,7 +897,7 @@ impl LiveSink {
         };
         let fill = Fill {
             fill_id: trade_id.clone(),
-            instrument_id: symbol,
+            instrument_id,
             instrument: Some(instrument),
             price: update.fill_price,
             quantity: signed_quantity,
@@ -845,12 +935,41 @@ impl LiveSink {
 }
 
 impl ExecutionSink for LiveSink {
+    fn order_metadata(
+        &self,
+        order_id: u64,
+    ) -> Option<(String, Instrument, axon_core::market::Side)> {
+        let oms_id = self.kernel_index.get(&order_id)?;
+        let order = self.orders.get(oms_id)?;
+        let side = match order.side {
+            OmsSide::Buy => axon_core::market::Side::Buy,
+            OmsSide::Sell => axon_core::market::Side::Sell,
+        };
+        Some((order.instrument_id.clone(), order.instrument.clone(), side))
+    }
+
     fn submit(
         &mut self,
         intent: OrderIntent,
         core: &mut KernelCore,
         ctx: &HostCtx,
     ) -> Result<Vec<Event>, KernelError> {
+        // 先登记品种，使本次及后续 strategy_positions 能投影 OMS 持仓。
+        match &intent {
+            OrderIntent::Submit(spec) => {
+                self.tracked_instruments
+                    .insert(spec.instrument_id.clone(), spec.instrument.clone());
+            }
+            OrderIntent::SetTarget {
+                instrument_id,
+                instrument,
+                ..
+            } => {
+                self.tracked_instruments
+                    .insert(instrument_id.clone(), instrument.clone());
+            }
+            OrderIntent::Cancel(_) => {}
+        }
         // 风控内联点：所有意图（含 SetTarget）先过检查，拒单不下发网关。
         self.risk
             .check(&intent, ctx)
@@ -859,15 +978,22 @@ impl ExecutionSink for LiveSink {
         let timestamp = core.frame_ts();
         match intent {
             OrderIntent::SetTarget {
+                instrument_id,
                 instrument,
                 target_ratio,
-            } => self.submit_target(&instrument, target_ratio, core),
+            } => {
+                // bar 决策的目标比此前 tick 回调暂存的目标更新：丢弃 pending，
+                // 避免 finish_bar 在 bar 目标之后又按陈旧目标重复下单/覆盖。
+                self.pending_callback_targets.remove(&instrument_id);
+                self.submit_target(&instrument_id, &instrument, target_ratio, core)
+            }
             OrderIntent::Submit(spec) => {
                 let side = match spec.side {
                     axon_core::market::Side::Buy => OmsSide::Buy,
                     axon_core::market::Side::Sell => OmsSide::Sell,
                 };
                 self.place_order(
+                    &spec.instrument_id,
                     &spec.instrument,
                     side,
                     spec.quantity.as_f64(),
@@ -879,16 +1005,36 @@ impl ExecutionSink for LiveSink {
     }
 
     fn on_market(&mut self, ev: &Event) -> Result<Vec<Event>, KernelError> {
-        // 只记录带品种的收市价：Tick / 盘口载荷不带 instrument，归因需要
-        // 「活跃品种」这类启发式，对 live 下单没有实质收益，等接 WS 泵时再说。
-        if let Event::MarketData(md) = ev
-            && let MarketDataPayload::BarClosed {
-                instrument, bar, ..
-            } = &md.payload
-            && bar.close.as_f64() > 0.0
-        {
-            self.last_price
-                .insert(instrument.clone(), bar.close.as_f64());
+        // bar 与带可靠 instrument 的 tick/depth 都更新参考价；旧事件无品种
+        // 归因时不猜测，避免多品种串价。
+        if let Event::MarketData(md) = ev {
+            let (instrument_id, price) = match &md.payload {
+                MarketDataPayload::BarClosed {
+                    instrument, bar, ..
+                } => (
+                    md.instrument_id
+                        .clone()
+                        .or_else(|| Some(instrument.legacy_routing_id())),
+                    bar.close.as_f64(),
+                ),
+                MarketDataPayload::Tick(tick) => (
+                    md.instrument_id
+                        .clone()
+                        .or_else(|| md.instrument.as_ref().map(|inst| inst.legacy_routing_id())),
+                    tick.price.as_f64(),
+                ),
+                // 不能用 depth 事件的档位算 mid：交易所 depthUpdate 是增量，
+                // 可能只含变动档，并不代表完整盘口。完整簿 mid 由 BookSampler
+                // 注入 ctx.books；参考价只用 bar 收盘价与逐笔成交价。
+                MarketDataPayload::OrderBookSnapshot(_) => (None, 0.0),
+                _ => (None, 0.0),
+            };
+            if let (Some(instrument_id), price) = (instrument_id, price)
+                && price > 0.0
+                && price.is_finite()
+            {
+                self.last_price.insert(instrument_id, price);
+            }
         }
         Ok(Vec::new())
     }
@@ -948,10 +1094,40 @@ impl ExecutionSink for LiveSink {
         Ok(out)
     }
 
-    fn finish_bar(&mut self, _core: &mut KernelCore) -> Result<Vec<Event>, KernelError> {
-        // 目标调仓在 `submit` 里已经按差额落单；这里不能再走
-        // `apply_effective_targets`，否则内核撮合引擎会再合成一次成交。
+    fn finish_bar(&mut self, core: &mut KernelCore) -> Result<Vec<Event>, KernelError> {
+        // 回调里的 SetTarget 只登记到这里，bar 末统一按差额下单；bar 决策
+        // 自身的 SetTarget 仍在 submit 时立即执行（既有 live 语义）。
+        let targets = std::mem::take(&mut self.pending_callback_targets);
+        for (instrument_id, (instrument, ratio)) in targets {
+            self.submit_target(&instrument_id, &instrument, ratio, core)?;
+        }
+        // 不能调用 `apply_effective_targets`：否则内核撮合引擎会再合成一次成交。
         Ok(Vec::new())
+    }
+
+    fn submit_from_callback(
+        &mut self,
+        intent: OrderIntent,
+        core: &mut KernelCore,
+        ctx: &HostCtx,
+    ) -> Result<Vec<Event>, KernelError> {
+        if let OrderIntent::SetTarget {
+            instrument_id,
+            instrument,
+            target_ratio,
+        } = &intent
+        {
+            // 与 submit 相同的品种登记与风控；通过后只暂存，不下单。
+            self.tracked_instruments
+                .insert(instrument_id.clone(), instrument.clone());
+            self.risk
+                .check(&intent, ctx)
+                .map_err(|reason| KernelError::Sink(format!("risk rejected: {reason}")))?;
+            self.pending_callback_targets
+                .insert(instrument_id.clone(), (instrument.clone(), *target_ratio));
+            return Ok(Vec::new());
+        }
+        self.submit(intent, core, ctx)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -961,15 +1137,19 @@ impl ExecutionSink for LiveSink {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
-}
 
-/// `"BASE/QUOTE"` 形式的 symbol（与内核 `symbol_key` 同口径）
-fn symbol_of(instrument: &Instrument) -> String {
-    format!(
-        "{}/{}",
-        instrument.base().as_str(),
-        instrument.quote().as_str()
-    )
+    fn strategy_positions(&self) -> Option<HashMap<String, f64>> {
+        Some(
+            self.tracked_instruments
+                .keys()
+                .map(|instrument_id| (instrument_id.clone(), self.position(instrument_id)))
+                .collect(),
+        )
+    }
+
+    fn strategy_last_prices(&self) -> Option<HashMap<String, f64>> {
+        Some(self.last_price.clone())
+    }
 }
 
 /// `f64` → `Decimal`（NaN / 溢出直接报错，不做静默截断）
@@ -1096,8 +1276,10 @@ mod tests {
     }
 
     fn spec(side: CoreSide, quantity: f64) -> OrderSpec {
+        let instrument = btc();
         OrderSpec {
-            instrument: btc(),
+            instrument_id: instrument.legacy_routing_id(),
+            instrument,
             side,
             quantity: Quantity::from_f64(quantity),
             price: Some(Price::from_f64(100.0)),
@@ -1153,6 +1335,69 @@ mod tests {
         assert_eq!(sink.orders.len(), 1);
     }
 
+    #[test]
+    fn same_raw_symbol_different_venues_keep_fill_positions_isolated() {
+        let MockHandles {
+            gateway, updates, ..
+        } = mock(0);
+        let mut sink = LiveSink::new(gateway, Decimal::from(1_000_000u32));
+        let mut core = core(100_000.0);
+
+        for (index, (id, quantity)) in [
+            ("BTCUSDT.BINANCE", Decimal::from(2u32)),
+            ("BTCUSDT.OKX", Decimal::from(3u32)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut order_spec = spec(CoreSide::Buy, 5.0);
+            order_spec.instrument_id = id.to_string();
+            sink.submit(
+                OrderIntent::Submit(order_spec),
+                &mut core,
+                &HostCtx::default(),
+            )
+            .expect("下单应成功");
+            let oms_id = *sink
+                .oms
+                .snapshot()
+                .order_history
+                .iter()
+                .find(|record| record.order.instrument_id == id)
+                .map(|record| &record.order.id)
+                .expect("应有对应 OMS 订单");
+            updates.lock().unwrap().push(filled_update(
+                oms_id,
+                &format!("trade-{index}"),
+                quantity,
+            ));
+        }
+
+        let events = sink.poll().expect("poll 不应失败");
+        assert_eq!(events.len(), 2, "两笔回报都应产生 Fill 事件");
+        let mut fill_ids: Vec<_> = sink
+            .oms
+            .snapshot()
+            .order_history
+            .iter()
+            .flat_map(|record| record.fills.iter())
+            .map(|fill| fill.instrument_id.clone())
+            .collect();
+        fill_ids.sort();
+        assert_eq!(fill_ids, ["BTCUSDT.BINANCE", "BTCUSDT.OKX"]);
+
+        let positions = sink.oms.snapshot_positions();
+        let position_quantity = |id: &str| {
+            positions
+                .iter()
+                .find(|position| position.instrument_id == id)
+                .and_then(|position| position.quantity.to_f64())
+                .unwrap_or(0.0)
+        };
+        assert_eq!(position_quantity("BTCUSDT.BINANCE"), 2.0);
+        assert_eq!(position_quantity("BTCUSDT.OKX"), 3.0);
+    }
+
     /// 2) 重复 `trade_id` 回报：OMS 只记账一次，只回流一条 Fill
     #[test]
     fn test_duplicate_trade_id_booked_once() {
@@ -1168,6 +1413,13 @@ mod tests {
         )
         .expect("下单应成功");
         let oms_id = *sink.orders.keys().next().expect("应有订单");
+        let kernel_id = sink.orders.get(&oms_id).expect("订单元数据").kernel_id;
+        let (instrument_id, instrument, side) = sink
+            .order_metadata(kernel_id)
+            .expect("外部成交必须能按内核订单号归因");
+        assert_eq!(instrument_id, btc().legacy_routing_id());
+        assert_eq!(instrument, btc());
+        assert_eq!(side, axon_core::market::Side::Buy);
 
         let update = filled_update(oms_id, "trade-1", Decimal::from(5u32));
         updates.lock().unwrap().push(update.clone());
@@ -1177,12 +1429,13 @@ mod tests {
 
         assert_eq!(events.len(), 1, "重复回报只能产出一条 Fill");
         assert!(matches!(events[0], Event::Fill(_)));
+        assert_eq!(core.fills_len(), 0, "live 外部回报不写账务成交明细");
         assert_eq!(
             sink.oms.snapshot().order_history[0].fills.len(),
             1,
             "OMS 必须只记账一次"
         );
-        assert_eq!(sink.position(&btc()), 5.0);
+        assert_eq!(sink.position(&btc().legacy_routing_id()), 5.0);
     }
 
     /// 3) 非法状态迁移（Filled → Submitted，等价于 Filled → Pending）：
@@ -1254,7 +1507,11 @@ mod tests {
             .expect("重演回报应能入账");
 
         assert!(matches!(events[0], Event::Fill(_)));
-        assert_eq!(sink.position(&btc()), 6.0, "重演必须全额入账（扩容非钳制）");
+        assert_eq!(
+            sink.position(&btc().legacy_routing_id()),
+            6.0,
+            "重演必须全额入账（扩容非钳制）"
+        );
         match sink.oms.get_order_status(oms_id) {
             Some(OmsOrderStatus::Filled { filled_qty, .. }) => {
                 assert_eq!(filled_qty, Decimal::from(6u32));
@@ -1297,11 +1554,12 @@ mod tests {
             timestamp: Timestamp::from_nanos(1_000),
         });
         sink.poll().expect("建仓成交应能落账");
-        assert_eq!(sink.position(&btc()), 10.0);
+        assert_eq!(sink.position(&btc().legacy_routing_id()), 10.0);
 
         // 权益 15 / 价格 1 时 ratio=1.0 → 目标 15，差额 5
         sink.submit(
             OrderIntent::SetTarget {
+                instrument_id: btc().legacy_routing_id(),
                 instrument: btc(),
                 target_ratio: 1.0,
             },
@@ -1324,6 +1582,7 @@ mod tests {
         let mut core = core(15.0);
         core.update_last_price(&btc(), 1.0);
         let intent = OrderIntent::SetTarget {
+            instrument_id: btc().legacy_routing_id(),
             instrument: btc(),
             target_ratio: 1.0,
         };
@@ -1476,7 +1735,11 @@ mod tests {
             "终态成交应回流 Fill 事件"
         );
 
-        assert_eq!(sink.position(&btc()), 5.0, "影子持仓应收敛到交易所成交量");
+        assert_eq!(
+            sink.position(&btc().legacy_routing_id()),
+            5.0,
+            "影子持仓应收敛到交易所成交量"
+        );
         match sink.oms().get_order_status(oms_id) {
             Some(OmsOrderStatus::Filled { filled_qty, .. }) => {
                 assert_eq!(filled_qty, Decimal::from(5));

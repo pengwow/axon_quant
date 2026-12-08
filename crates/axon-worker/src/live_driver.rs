@@ -30,7 +30,7 @@
 //! - 交易所成交流水审计只翻最近 1000 笔（`TRADES_PAGE_LIMIT`），更长的停机窗口
 //!   依赖 `resume_guard` 对账差异告警兜底。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -53,13 +53,14 @@ use axon_oms::{AccountingMode, Position as OmsPosition};
 use axon_risk::RiskConfig;
 
 use crate::backtest::instrument_key_for;
+use crate::book_sampler::{BookRecorder, BookSampler, SharedBook};
 use crate::exchange_gateway::ExchangeGateway;
 use crate::live_sink::LiveSink;
 use crate::pump::{Gap, KernelPump};
 use crate::reconcile::{
     LocalSnapshot, ReconcileConfig, ReconcileReport, VenueSnapshot, reconcile, resume_guard,
 };
-use crate::risk_check::{EngineRiskCheck, RiskHandle};
+use crate::risk_check::{EngineRiskCheck, EventRiskLimits, RiskHandle};
 
 /// 行情 fan-out 通道容量：满即丢新增行情（tick 节奏下不会触顶）
 const FANOUT_CHANNEL_CAPACITY: usize = 4096;
@@ -102,7 +103,7 @@ pub struct LiveDriver {
     /// 行情泵（fanout 接收端在构造时接好）
     pump: KernelPump,
     /// instrument → 交易所 symbol 反查表，缺口补灌按 `gap.instrument` 找 fetch 入参
-    by_instrument: Vec<(Instrument, ExchangeSymbol)>,
+    by_instrument: Vec<(String, Instrument, ExchangeSymbol)>,
     /// REST 专用网关（断线缺口补灌）：与 sink 内主网关共享 session，但不取
     /// `take_market_rx` 单消费者通道，也从不 poll
     rest_gateway: ExchangeGateway,
@@ -111,6 +112,14 @@ pub struct LiveDriver {
     /// B3 风控：start 时注入 LiveSink 的配置（None = 默认 AllowAllRisk，
     /// 行为同接线前）；`f64` 是单品种仓名义额上限，`None` 表示不做名义额检查
     risk: Option<(RiskConfig, Option<f64>)>,
+    /// 事件驱动额外限制（频率/价格带）；仅在注入 risk 时生效
+    event_risk_limits: Option<EventRiskLimits>,
+    /// 各品种完整簿句柄（订阅失败的品种不在表中，策略读不到簿视图）
+    books: HashMap<String, SharedBook>,
+    /// 簿取样与 TTL 状态
+    book_sampler: BookSampler,
+    /// 可选 JSONL 簿录制器
+    book_recorder: Option<BookRecorder>,
     /// start 成功后的引擎句柄，上层经它回灌当日盈亏（联动熔断）/ 跨日清零
     risk_handle: Option<RiskHandle>,
     /// 起跑时对交易所残留持仓的策略（Adopt 接管 / Reject 拒绝）
@@ -165,10 +174,30 @@ impl LiveDriver {
         let by_instrument = symbols
             .iter()
             .map(|sym| {
-                let instrument = config.instrument_mode.instrument(&instrument_key_for(sym));
-                (instrument, ExchangeSymbol(sym.clone()))
+                if config.instruments_by_id.is_empty() {
+                    let instrument = config.instrument_mode.instrument(&instrument_key_for(sym));
+                    let instrument_id = instrument.legacy_routing_id();
+                    Ok((instrument_id, instrument, ExchangeSymbol(sym.clone())))
+                } else {
+                    if sym.contains('.') {
+                        return Err(format!(
+                            "交易所订阅列表收到了完整 instrument_id {sym}；必须先映射为 raw symbol"
+                        ));
+                    }
+                    let instrument_id = config.instruments_by_id.id_for_raw_symbol(sym)?;
+                    let instrument = config
+                        .instruments_by_id
+                        .instrument(instrument_id)
+                        .cloned()
+                        .ok_or_else(|| format!("instrument_id {instrument_id} 缺少规格"))?;
+                    Ok((
+                        instrument_id.to_string(),
+                        instrument,
+                        ExchangeSymbol(sym.clone()),
+                    ))
+                }
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         let symbols = symbols.into_iter().map(ExchangeSymbol).collect();
 
         // fan-out 接收端交给 pump（按构造口径解析品种），发送端交给网关；
@@ -178,9 +207,18 @@ impl LiveDriver {
         // 账户域事件（Balance/Position/MarginCall）上最近值缓存。
         let (fanout_tx, fanout_rx) = mpsc::channel(FANOUT_CHANNEL_CAPACITY);
         let event_rx = session.blocking_lock().take_event_rx();
-        let gateway = ExchangeGateway::shared(session.clone())?.with_market_data_fanout(fanout_tx);
-        let rest_gateway = ExchangeGateway::shared_rest_only(session)?;
-        let pump = KernelPump::with_instrument_mode(fanout_rx, config.instrument_mode);
+        let gateway = ExchangeGateway::shared(session.clone())?
+            .with_instrument_ids(config.instruments_by_id.clone())
+            .with_market_data_fanout(fanout_tx);
+        let rest_gateway = ExchangeGateway::shared_rest_only(session)?
+            .with_instrument_ids(config.instruments_by_id.clone());
+        let pump_routes = by_instrument
+            .iter()
+            .map(|(instrument_id, instrument, raw)| {
+                (instrument_id.clone(), instrument.clone(), raw.0.clone())
+            });
+        let pump = KernelPump::with_instrument_mode(fanout_rx, config.instrument_mode.clone())
+            .with_instrument_routes(pump_routes);
         Ok(Self {
             config,
             shadow_cash,
@@ -193,6 +231,10 @@ impl LiveDriver {
             kernel: None,
             risk: None,
             risk_handle: None,
+            event_risk_limits: None,
+            books: HashMap::new(),
+            book_sampler: BookSampler::default(),
+            book_recorder: None,
             existing_positions,
             min_notional: 0.0,
             event_rx,
@@ -214,6 +256,23 @@ impl LiveDriver {
     /// 非消耗版装配（pyo3 绑定层复用）：driver 已在锁里，无法走 consuming builder
     pub fn set_risk(&mut self, config: RiskConfig, max_position_value: Option<f64>) {
         self.risk = Some((config, max_position_value));
+    }
+
+    /// 设置事件驱动额外限制（频率/价格带）；需先 `with_risk`/`set_risk`。
+    /// resume 恢复路径不装配策略，因此该配置不影响恢复对账语义。
+    pub fn set_event_risk_limits(&mut self, limits: EventRiskLimits) {
+        self.event_risk_limits = Some(limits);
+    }
+
+    /// 启用盘口 JSONL 录制（追加写；仅 seq 推进时记录）。打开失败返回错误，
+    /// 写入过程中失败只熔断录制，不影响交易。
+    pub fn with_book_recording(
+        mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, String> {
+        let recorder = BookRecorder::open(path).map_err(|e| format!("打开簿录制文件失败: {e}"))?;
+        self.book_recorder = Some(recorder);
+        Ok(self)
     }
 
     /// 非消耗版装配（pyo3 绑定层复用）：设置单笔订单最小名义价值预检（USDT，0 = 关闭）
@@ -239,6 +298,35 @@ impl LiveDriver {
         let outcome = gateway
             .connect_sync()
             .and_then(|()| gateway.subscribe(&self.symbols, &self.config.interval));
+        // 簿订阅是策略只读视图的增强项：交易所不支持/订阅失败只告警，不阻断
+        // 主流程（bar 与下单不依赖簿）。
+        if outcome.is_ok() {
+            for symbol in &self.symbols {
+                match gateway.subscribe_book(symbol) {
+                    Ok(book) => {
+                        let instrument_id = if self.config.instruments_by_id.is_empty() {
+                            let instrument = self
+                                .config
+                                .instrument_mode
+                                .instrument(&crate::backtest::instrument_key_for(&symbol.0));
+                            instrument.legacy_routing_id()
+                        } else {
+                            match self.config.instruments_by_id.id_for_raw_symbol(&symbol.0) {
+                                Ok(id) => id.to_string(),
+                                Err(err) => {
+                                    tracing::warn!(%err, symbol = %symbol.0, "簿订阅无法映射唯一 instrument_id，跳过");
+                                    continue;
+                                }
+                            }
+                        };
+                        self.books.insert(instrument_id, book);
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, symbol = %symbol.0, "簿订阅失败，策略簿视图不可用")
+                    }
+                }
+            }
+        }
         // 成败都放回：调用方对失败可整体重试
         self.gateway = Some(gateway);
         outcome
@@ -287,7 +375,7 @@ impl LiveDriver {
         // 抄进影子账本。采集与解析都在 sink 构造（gateway move 进 sink）之前完成，
         // 失败时网关放回可整体重试
         let adopted = match self.existing_positions {
-            ExistingPositions::Adopt => collect_positions(&gateway)
+            ExistingPositions::Adopt => collect_positions(&gateway, &self.config.instruments_by_id)
                 .and_then(|collected| seed_positions(&collected).map(|oms| (collected, oms))),
             ExistingPositions::Reject => {
                 check_no_positions(&gateway).map(|()| (Vec::new(), Vec::new()))
@@ -303,12 +391,18 @@ impl LiveDriver {
         };
         let sink = LiveSink::new(Box::new(gateway), shadow_cash)
             .with_accounting_mode(self.accounting)
+            .with_instrument_mode(self.config.instrument_mode.clone())
+            .with_instrument_ids(self.config.instruments_by_id.clone())
             .with_initial_positions(oms_positions)
+            .map_err(|e| format!("初始化 live 持仓失败: {e}"))?
             .with_min_notional(self.min_notional);
         // B3：有风控配置则装配 EngineRiskCheck 并留出句柄供 pnl 回灌；
         // 无配置保持 AllowAllRisk（opt-in，行为不变）
         let sink = if let Some((risk_config, max_position_value)) = self.risk.take() {
-            let (check, handle) = EngineRiskCheck::new(risk_config, max_position_value);
+            let (mut check, handle) = EngineRiskCheck::new(risk_config, max_position_value);
+            if let Some(limits) = self.event_risk_limits.take() {
+                check = check.with_event_limits(limits);
+            }
             self.risk_handle = Some(handle);
             sink.with_risk(Box::new(check))
         } else {
@@ -422,7 +516,10 @@ impl LiveDriver {
         // ② 重演期用假网关的 sink（避免重演的 place_order 打真实交易所）
         let sink = LiveSink::for_replay(replay_cash)
             .with_accounting_mode(accounting)
-            .with_initial_positions(replay_positions);
+            .with_instrument_mode(config.instrument_mode.clone())
+            .with_instrument_ids(config.instruments_by_id.clone())
+            .with_initial_positions(replay_positions)
+            .map_err(|e| format!("恢复 live 持仓失败: {e}"))?;
         // ③ 建内核并重演
         let mut kernel = Kernel::new(config.clone(), Box::new(sink));
         kernel.set_manifest(manifest);
@@ -451,7 +548,13 @@ impl LiveDriver {
         let since_ms = entries
             .first()
             .map(|entry| entry.event.timestamp().nanos / 1_000_000);
-        let venue = fetch_venue_snapshot(gateway, symbols, since_ms)?;
+        let venue = fetch_venue_snapshot(
+            gateway,
+            symbols,
+            since_ms,
+            &config.instruments_by_id,
+            &config.instrument_mode,
+        )?;
         // ⑥⑦ 对账 + 守卫
         let report = reconcile(&local, &venue, &ReconcileConfig::default());
         if let Err(e) = resume_guard(&report) {
@@ -516,6 +619,13 @@ impl LiveDriver {
             )?;
         }
         // 3. 步进消化（含上一 tick 回流的回报事件）
+        // 3.05 取样完整簿注入 ctx（try_read 失败不阻塞）；录制仅在 seq 推进时写。
+        self.book_sampler.sync_to_kernel(
+            kernel,
+            &self.books,
+            std::time::Instant::now(),
+            self.book_recorder.as_mut(),
+        );
         while kernel.step().map_err(kerr)? {}
         // 3.5 统一事件口：SessionRebuilt 触发排空 + 全量对账，账户域事件上
         //    缓存，Order 回报直通簿记（自由函数：调用点把 self 拆成不相交字段借用）
@@ -524,6 +634,8 @@ impl LiveDriver {
             kernel,
             &self.rest_gateway,
             &self.symbols,
+            &self.config.instruments_by_id,
+            &self.config.instrument_mode,
             self.reconcile_since_ms,
             &mut self.events,
         );
@@ -610,12 +722,12 @@ fn backfill_gap(
     pump: &mut KernelPump,
     gateway: &ExchangeGateway,
     kernel: &mut Kernel,
-    by_instrument: &[(Instrument, ExchangeSymbol)],
+    by_instrument: &[(String, Instrument, ExchangeSymbol)],
     gap: &Gap,
 ) -> Result<(), String> {
-    let Some((_, symbol)) = by_instrument
+    let Some((_, _, symbol)) = by_instrument
         .iter()
-        .find(|(instrument, _)| *instrument == gap.instrument)
+        .find(|(instrument_id, _, _)| *instrument_id == gap.instrument_id)
     else {
         tracing::warn!(instrument = ?gap.instrument, "kernel live: 缺口品种不在声明表里，跳过补灌");
         return Ok(());
@@ -681,7 +793,10 @@ fn check_no_positions(gateway: &ExchangeGateway) -> Result<(), String> {
 /// `fetch_venue_snapshot` 严格一致（对账恒等式靠这个一致性成立）。
 /// ponytail: 双向持仓互抵后均价取最后一腿，属启发式；单向真实持仓（常态）
 /// 该值即交易所 avg_entry_price，精确。
-fn collect_positions(gateway: &ExchangeGateway) -> Result<Vec<ManifestPosition>, String> {
+fn collect_positions(
+    gateway: &ExchangeGateway,
+    registry: &axon_kernel::InstrumentRegistry,
+) -> Result<Vec<ManifestPosition>, String> {
     // key → (带符号净额, 均价)
     let mut net: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
     for position in gateway.positions()? {
@@ -689,7 +804,17 @@ fn collect_positions(gateway: &ExchangeGateway) -> Result<Vec<ManifestPosition>,
             ExchangeSide::Buy => position.quantity,
             ExchangeSide::Sell => -position.quantity,
         };
-        let key = instrument_key_for(&position.symbol.0);
+        // manifest 存 BASE/QUOTE（非 registry 路径）：`with_initial_positions`
+        // 播种时会按 instrument_mode 重新派生 `legacy_routing_id()` 作为 OMS
+        // 持仓 key，这里若直接写 legacy_routing_id 会被二次加后缀
+        let key = if registry.is_empty() {
+            instrument_key_for(&position.symbol.0)
+        } else {
+            registry
+                .id_for_raw_symbol(&position.symbol.0)
+                .map_err(|err| format!("交易所持仓无法映射：{err}"))?
+                .to_string()
+        };
         let entry = net
             .entry(key)
             .or_insert((Decimal::ZERO, position.avg_entry_price));
@@ -699,8 +824,8 @@ fn collect_positions(gateway: &ExchangeGateway) -> Result<Vec<ManifestPosition>,
     Ok(net
         .into_iter()
         .filter(|(_, (quantity, _))| quantity.abs().to_f64().unwrap_or(0.0) > f64::EPSILON)
-        .map(|(symbol, (quantity, avg_price))| ManifestPosition {
-            symbol,
+        .map(|(instrument_id, (quantity, avg_price))| ManifestPosition {
+            instrument_id,
             quantity: quantity.to_string(),
             avg_price: avg_price.to_string(),
         })
@@ -717,17 +842,18 @@ fn seed_positions(manifest_positions: &[ManifestPosition]) -> Result<Vec<OmsPosi
             let quantity = p.quantity.parse::<Decimal>().map_err(|_| {
                 format!(
                     "manifest 持仓数量不是合法十进制数: {} {}",
-                    p.symbol, p.quantity
+                    p.instrument_id, p.quantity
                 )
             })?;
             let avg_price = p.avg_price.parse::<Decimal>().map_err(|_| {
                 format!(
                     "manifest 持仓均价不是合法十进制数: {} {}",
-                    p.symbol, p.avg_price
+                    p.instrument_id, p.avg_price
                 )
             })?;
             Ok(OmsPosition {
-                symbol: p.symbol.clone(),
+                // 旧 journal 的 raw/legacy 值仅用于恢复；新 manifest 已写完整 ID。
+                instrument_id: p.instrument_id.clone(),
                 quantity,
                 avg_price,
                 realized_pnl: Decimal::ZERO,
@@ -748,6 +874,8 @@ fn fetch_venue_snapshot(
     gateway: &ExchangeGateway,
     symbols: &[ExchangeSymbol],
     since_ms: Option<i64>,
+    registry: &axon_kernel::InstrumentRegistry,
+    instrument_mode: &InstrumentMode,
 ) -> Result<VenueSnapshot, String> {
     // 持仓：Buy 为正、Sell 为负，同品种双向互抵后取净额
     let mut positions: BTreeMap<String, f64> = BTreeMap::new();
@@ -756,7 +884,19 @@ fn fetch_venue_snapshot(
             ExchangeSide::Buy => position.quantity,
             ExchangeSide::Sell => -position.quantity,
         };
-        let key = instrument_key_for(&position.symbol.0);
+        // 键口径必须与本地 OMS 侧一致：本地持仓 key 是内核 leg 的
+        // `legacy_routing_id()`（区分 Spot/Swap/settle），旧路径若退回
+        // `instrument_key_for` 的 BASE/QUOTE 就会与本地对不上，对账必然假阳性。
+        let key = if registry.is_empty() {
+            instrument_mode
+                .instrument(&instrument_key_for(&position.symbol.0))
+                .legacy_routing_id()
+        } else {
+            registry
+                .id_for_raw_symbol(&position.symbol.0)
+                .map_err(|err| format!("交易所持仓无法对账：{err}"))?
+                .to_string()
+        };
         *positions.entry(key).or_insert(0.0) += signed.to_f64().unwrap_or(0.0);
     }
     // 与 LocalSnapshot 同样的近零过滤，避免 round-trip 残差干扰对账
@@ -797,7 +937,7 @@ fn fetch_venue_snapshot(
 struct AccountEventCache {
     /// asset → 最近钱包余额（Balance 事件的 wallet 全量值，非增量）
     balances: BTreeMap<String, Decimal>,
-    /// BASE/QUOTE → 最近持仓数量（带符号，Buy 正 / Sell 负）
+    /// 统一 instrument_id → 最近持仓数量（旧 Rust 空 registry 才用 BASE/QUOTE）
     positions: BTreeMap<String, Decimal>,
     /// 最近一次追加保证金告警（全量持仓列表）
     last_margin_call: Option<MarginCallAlert>,
@@ -808,14 +948,27 @@ impl AccountEventCache {
         self.balances.insert(update.asset, update.wallet);
     }
 
-    fn on_position(&mut self, update: PositionUpdate) {
+    fn on_position(
+        &mut self,
+        update: PositionUpdate,
+        registry: &axon_kernel::InstrumentRegistry,
+    ) -> Result<(), String> {
+        let instrument_id = if registry.is_empty() {
+            instrument_key_for(&update.symbol.0)
+        } else {
+            registry
+                .id_for_raw_symbol(&update.symbol.0)
+                .map_err(|err| format!("WS 持仓无法映射统一身份：{err}"))?
+                .to_string()
+        };
         self.positions.insert(
-            instrument_key_for(&update.symbol.0),
+            instrument_id,
             match update.side {
                 ExchangeSide::Buy => update.quantity,
                 ExchangeSide::Sell => -update.quantity,
             },
         );
+        Ok(())
     }
 
     fn on_margin_call(&mut self, alert: MarginCallAlert) {
@@ -879,11 +1032,14 @@ fn with_dangling_orders(
 /// events 三个可变字段与 rest_gateway / symbols 两个共享字段，self 方法
 /// 会立刻撞借用检查（与 `backfill_gap` 同一模式）。事件在本拍尾部
 /// `poll_external` 之前消费，使直通簿记与排空对账的行序与事件到达序一致。
+#[allow(clippy::too_many_arguments)]
 fn consume_session_events(
     event_rx: Option<&mut mpsc::Receiver<ExchangeEvent>>,
     kernel: &mut Kernel,
     rest_gateway: &ExchangeGateway,
     symbols: &[ExchangeSymbol],
+    registry: &axon_kernel::InstrumentRegistry,
+    instrument_mode: &InstrumentMode,
     since_ms: Option<i64>,
     state: &mut SessionEventState,
 ) {
@@ -914,7 +1070,7 @@ fn consume_session_events(
                 // ② 全量快照对账：本地账面 vs 交易所现拉（持仓 / 现金 / 成交
                 //    流水窗口从 run 起点起），口径与 resume 对账完全一致
                 let attempt = LiveDriver::local_snapshot(kernel).and_then(|local| {
-                    fetch_venue_snapshot(rest_gateway, symbols, since_ms)
+                    fetch_venue_snapshot(rest_gateway, symbols, since_ms, registry, instrument_mode)
                         .map(|venue| (local, venue))
                 });
                 match attempt {
@@ -991,7 +1147,12 @@ fn consume_session_events(
                 sink.ingest_order_update(update);
             }
             ExchangeEvent::Balance(update) => state.account_cache.on_balance(update),
-            ExchangeEvent::Position(update) => state.account_cache.on_position(update),
+            ExchangeEvent::Position(update) => {
+                if let Err(err) = state.account_cache.on_position(update, registry) {
+                    // 缓存只用于诊断；无法唯一映射时禁止写入猜测键，避免污染对账视图。
+                    tracing::error!("{err}");
+                }
+            }
             ExchangeEvent::MarginCall(alert) => state.account_cache.on_margin_call(alert),
             ExchangeEvent::DepthDepleted { symbol, reason } => {
                 // M3 消费：深度耗尽时暂停该品种下单并告警；M1 只留占位分支
@@ -1151,6 +1312,7 @@ mod tests {
             let ratio = CYCLE_RATIOS[self.idx.min(CYCLE_RATIOS.len() - 1)];
             self.idx += 1;
             vec![OrderIntent::SetTarget {
+                instrument_id: ev.instrument_id.to_string(),
                 instrument: ev.instrument.clone(),
                 target_ratio: ratio,
             }]
@@ -1267,7 +1429,7 @@ mod tests {
 
     /// 合成交易所侧快照（网关已 move 进内核，从 mock 状态直接按
     /// `fetch_venue_snapshot` 同口径合成）
-    fn manual_venue(handle: &MockHandle) -> VenueSnapshot {
+    fn manual_venue(handle: &MockHandle, instrument_mode: &InstrumentMode) -> VenueSnapshot {
         let state = handle.state();
         let mut positions: BTreeMap<String, f64> = BTreeMap::new();
         for position in &state.positions {
@@ -1275,8 +1437,14 @@ mod tests {
                 ExchangeSide::Buy => position.quantity,
                 ExchangeSide::Sell => -position.quantity,
             };
+            // 键口径与 `fetch_venue_snapshot` / `LocalSnapshot` 一致：
+            // 用 `legacy_routing_id()`（区分 Spot/Swap/settle），否则对账假阳性
             *positions
-                .entry(instrument_key_for(&position.symbol.0))
+                .entry(
+                    instrument_mode
+                        .instrument(&instrument_key_for(&position.symbol.0))
+                        .legacy_routing_id(),
+                )
                 .or_insert(0.0) += signed.to_f64().unwrap_or(0.0);
         }
         positions.retain(|_, q| q.abs() > f64::EPSILON);
@@ -1328,7 +1496,7 @@ mod tests {
         assert!((position - 30.0).abs() < 1e-9, "position = {position}");
 
         // 本地对账：终态一致即 clean
-        let venue = manual_venue(&handle);
+        let venue = manual_venue(&handle, &live_config().instrument_mode);
         let report = reconcile(&local, &venue, &ReconcileConfig::default());
         assert!(report.is_clean(), "对账应 clean: {report:?}");
         resume_guard(&report).expect("守卫应放行");
@@ -1413,7 +1581,7 @@ mod tests {
             local.positions.values().all(|q| q.abs() < 1e-9),
             "持仓应已清零: {local:?}"
         );
-        let venue = manual_venue(&handle_b);
+        let venue = manual_venue(&handle_b, &live_config().instrument_mode);
         let report = reconcile(&local, &venue, &ReconcileConfig::default());
         assert!(report.is_clean(), "终态对账应 clean: {report:?}");
 
@@ -1562,7 +1730,7 @@ mod tests {
         let local = driver.snapshot().expect("snapshot");
         let position = local.positions.values().next().expect("应接管到持仓");
         assert!((position - 30.0).abs() < 1e-9, "position = {position}");
-        let venue = manual_venue(&handle);
+        let venue = manual_venue(&handle, &live_config().instrument_mode);
         let report = reconcile(&local, &venue, &ReconcileConfig::default());
         assert!(report.is_clean(), "带仓起点对账应 clean: {report:?}");
         resume_guard(&report).expect("守卫应放行");
@@ -1571,7 +1739,8 @@ mod tests {
         let (manifest, _) = Journal::open(&journal).expect("journal 可读");
         let initial = manifest.initial_positions.expect("应记录初始持仓");
         assert_eq!(initial.len(), 1);
-        assert_eq!(initial[0].symbol, "BTC/USDT");
+        // manifest 存 BASE/QUOTE（非 registry 路径），播种时再派生 legacy_routing_id
+        assert_eq!(initial[0].instrument_id, "BTC/USDT");
         assert_eq!(initial[0].quantity, "30");
         assert_eq!(initial[0].avg_price, "100");
 
@@ -1805,7 +1974,7 @@ mod tests {
 
         // mock 真相同步后整体对账 clean：两条路径共用 last_filled 增量基准
         record_venue_fill(&handle, "t-1", side, quantity, timestamp_ms);
-        let venue = manual_venue(&handle);
+        let venue = manual_venue(&handle, &live_config().instrument_mode);
         let report = reconcile(&local, &venue, &ReconcileConfig::default());
         assert!(report.is_clean(), "对账应 clean: {report:?}");
 

@@ -11,8 +11,8 @@
 //! ┌─────────────────────────────────────────┐
 //! │ 1. engine.clock.set(bar.timestamp)       │
 //! │ 2. 所有策略 → decide() → action→target   │
-//! │    engine.set_target_position(inst, tgt) │
-//! │ 3. engine.begin_bar_multi(legs)          │
+//! │    engine.set_target_position_for_id(…) │
+//! │ 3. engine.begin_bar_multi_for_id(legs)  │
 //! │    → seed_liquidity + rebalance_to_target│
 //! └─────────────────────────────────────────┘
 //!   │
@@ -195,6 +195,44 @@ impl BacktestRunner {
         funding_by_symbol: &BTreeMap<String, BTreeMap<i64, (f64, f64)>>,
         capital_budget: Option<f64>,
     ) -> BacktestResult {
+        self.run_inner(
+            bars_by_symbol,
+            states_by_symbol,
+            funding_by_symbol,
+            capital_budget,
+            None,
+        )
+        .await
+        .expect("legacy BacktestRunner 输入应满足内部品种不变量")
+    }
+
+    /// 新 Python 入口：所有 bars/states/策略使用完整 instrument_id。
+    pub async fn run_with_registry(
+        &self,
+        bars_by_instrument_id: &BTreeMap<String, Vec<Option<Bar>>>,
+        states_by_instrument_id: &BTreeMap<String, Vec<serde_json::Value>>,
+        funding_by_instrument_id: &BTreeMap<String, BTreeMap<i64, (f64, f64)>>,
+        capital_budget: Option<f64>,
+        registry: &axon_kernel::InstrumentRegistry,
+    ) -> Result<BacktestResult, String> {
+        self.run_inner(
+            bars_by_instrument_id,
+            states_by_instrument_id,
+            funding_by_instrument_id,
+            capital_budget,
+            Some(registry),
+        )
+        .await
+    }
+
+    async fn run_inner(
+        &self,
+        bars_by_symbol: &BTreeMap<String, Vec<Option<Bar>>>,
+        states_by_symbol: &BTreeMap<String, Vec<serde_json::Value>>,
+        funding_by_symbol: &BTreeMap<String, BTreeMap<i64, (f64, f64)>>,
+        capital_budget: Option<f64>,
+        registry: Option<&axon_kernel::InstrumentRegistry>,
+    ) -> Result<BacktestResult, String> {
         // 网格长度：调用方保证所有 symbol 等长
         let grid_len = bars_by_symbol.values().map(|v| v.len()).max().unwrap_or(0);
         assert!(grid_len > 0, "bars_by_symbol must not be empty");
@@ -203,24 +241,90 @@ impl BacktestRunner {
         }
 
         let initial_cash = self.initial_cash;
-        // 保证金与资金预算互斥：启用保证金时停用预算缩放，否则杠杆会被预算按比例抵消。
-        let margin_enabled = !self.margin_specs.is_empty();
-        let budget = if margin_enabled { None } else { capital_budget };
-
-        // 1) 收集策略涉及的所有 symbol（去重）
-        let unique_symbols: Vec<String> = {
-            let mut set = BTreeMap::new();
-            for s in &self.strategies {
-                set.entry(s.symbol().to_string()).or_insert_with(|| ());
-            }
-            set.into_keys().collect()
+        // margin_specs 先 clone；registry 路径走 margin_specs_for_registry 校验，
+        // 非 registry 路径则等 instruments 构造完后用映射表转成 legacy_routing_id key。
+        let margin_specs_raw = self.margin_specs.clone();
+        let funding_by_symbol = match registry {
+            Some(registry) => funding_for_registry(funding_by_symbol, registry)?,
+            None => funding_by_symbol.clone(),
         };
 
-        // 2) 为每个 symbol 预构造 Instrument
+        // 1) registry 模式处理全部行情 ID，并校验策略路由；旧模式仅收集策略 ID。
+        let unique_symbols: Vec<String> = match registry {
+            Some(registry) => {
+                for strategy in &self.strategies {
+                    let id = strategy.instrument_id();
+                    if !bars_by_symbol.contains_key(id) {
+                        return Err(format!(
+                            "策略 instrument_id {id} 不在 bars_by_instrument_id 中"
+                        ));
+                    }
+                    if registry.instrument(id).is_none() {
+                        return Err(format!("缺少市场适配器/Instrument 规格：策略 {id} 未注册"));
+                    }
+                }
+                bars_by_symbol.keys().cloned().collect()
+            }
+            None => {
+                let mut set = BTreeMap::new();
+                for s in &self.strategies {
+                    set.entry(s.instrument_id().to_string())
+                        .or_insert_with(|| ());
+                }
+                set.into_keys().collect()
+            }
+        };
+
+        // 2) 为每个统一 ID 查找显式 Instrument；registry 模式拒绝 default 空合约。
         let instruments: BTreeMap<String, Instrument> = unique_symbols
             .iter()
-            .map(|sym| (sym.clone(), self.make_instrument(sym)))
-            .collect();
+            .map(|id| {
+                let instrument = match registry {
+                    Some(registry) => registry.instrument(id).cloned().ok_or_else(|| {
+                        format!("缺少市场适配器/Instrument 规格：instrument_id {id} 未注册")
+                    })?,
+                    None => self.make_instrument(id),
+                };
+                Ok((id.clone(), instrument))
+            })
+            .collect::<Result<_, String>>()?;
+
+        // 2a) 辅助闭包：把 BacktestRunner 内部的 label 格式 symbol 转成
+        // BacktestEngine 内部 state key 口径。
+        // - registry 路径：保留用户传入的完整 ID（可能含 venue 后缀如
+        //   "BTCUSDT.BINANCE"），不走 legacy_routing_id() 以免丢 venue 信息
+        // - 非 registry 路径：统一用 instrument.legacy_routing_id() 派生，
+        //   和 Order 构造口径一致（Order 自动填这个值）
+        let eng_id = |sym: &str| -> String {
+            if registry.is_some() {
+                sym.to_string()
+            } else {
+                instruments
+                    .get(sym)
+                    .map(|i| i.legacy_routing_id())
+                    .unwrap_or_else(|| sym.to_string())
+            }
+        };
+
+        // 2b) margin_specs key 转换——registry 路径校验完整 ID，非 registry 路径
+        // 用 instruments 映射表把 label 格式（"LTC/USDT"）转成 legacy_routing_id
+        // 格式（"LTC/USDT:SWAP(usd_margin)"），与 BacktestEngine 内部 state key 对齐。
+        let margin_specs: HashMap<String, MarginSpec> = match registry {
+            Some(registry) => margin_specs_for_registry(&margin_specs_raw, registry)?,
+            None => margin_specs_raw
+                .into_iter()
+                .map(|(raw_key, spec)| {
+                    let new_key = instruments
+                        .get(&raw_key)
+                        .map(|inst| inst.legacy_routing_id())
+                        .unwrap_or(raw_key.clone()); // 未知 key 原样保留（防御）
+                    (new_key, spec)
+                })
+                .collect(),
+        };
+        // 保证金与资金预算互斥：启用保证金时停用预算缩放，否则杠杆会被预算按比例抵消。
+        let margin_enabled = !margin_specs.is_empty();
+        let budget = if margin_enabled { None } else { capital_budget };
 
         // 3) 构造 BacktestEngine（单账户：所有 instrument 共享同一笔 initial_cash）
         let first_ts = unique_symbols
@@ -241,11 +345,16 @@ impl BacktestRunner {
                 initial_cash,
                 fee_config: FeeConfig::default(),
                 force_liquidate: self.force_liquidate,
-                // key 已是 "BASE/QUOTE" 字符串，引擎侧不再做 Instrument 转换
-                margin_specs: self.margin_specs.clone(),
+                // 引擎内部保证金表仍以 "BASE/QUOTE" 为键；完整 ID 在 run 入口转换，
+                // 结果输出再经 instrument_ids 映射回统一身份。
+                margin_specs,
             },
             EventQueue::new(),
         );
+        if registry.is_some() {
+            // 新 Python 路径的保证金、持仓与排序均使用完整 ID；旧 runner 保持原口径。
+            engine = engine.with_full_instrument_ids();
+        }
         // 与 run() 完全一致的撮合配置（parity 常量见模块顶部）
         engine.with_auto_rebalance(REBALANCE_THRESHOLD);
         engine.with_seed_liquidity(SEED_HALF_SPREAD, SEED_DEPTH_LEVELS, SEED_SIZE_PER_LEVEL);
@@ -283,19 +392,20 @@ impl BacktestRunner {
                 HashSet::new()
             };
 
-            // 4c) begin_bar_multi：只含已有价格的 instrument（尚未上市者不参与）
-            let legs: Vec<(Instrument, f64)> = unique_symbols
+            // 4c) begin_bar_multi_for_id：只含已有价格的 instrument（尚未上市者不参与）。
+            // 必须带完整 ID，否则同 raw 的 spot/perp 或跨 venue 会在引擎内合并。
+            let legs: Vec<(String, Instrument, f64)> = unique_symbols
                 .iter()
                 .filter_map(|sym| {
                     let px = *last_price.get(sym)?;
-                    Some((instruments.get(sym)?.clone(), px))
+                    Some((eng_id(sym), instruments.get(sym)?.clone(), px))
                 })
                 .collect();
-            engine.begin_bar_multi(legs);
+            engine.begin_bar_multi_for_id(legs);
 
             // 4d) 逐策略决策：仅当本网格点该 symbol 有真实 bar
             for strategy in &self.strategies {
-                let sym = strategy.symbol();
+                let sym = strategy.instrument_id();
                 let Some(bar) = bars_by_symbol.get(sym).and_then(|v| v[grid_idx].as_ref()) else {
                     continue;
                 };
@@ -307,7 +417,7 @@ impl BacktestRunner {
                     .unwrap_or(serde_json::Value::Null);
 
                 let ctx = BarContext {
-                    symbol: sym,
+                    instrument_id: sym,
                     bar_index: grid_idx as u64,
                     timestamp_ns: bar.timestamp.nanos as u64,
                     bar,
@@ -329,7 +439,9 @@ impl BacktestRunner {
 
                 if let Ok(ref dec) = decision {
                     let target = if dec.action == axon_llm::decision::Action::Hold {
-                        if liquidated_before.contains(&instrument_key_for(sym)) {
+                        if liquidated_before.contains(&eng_id(sym))
+                            || liquidated_before.contains(&instrument_key_for(sym))
+                        {
                             // 刚被强平的品种不能靠 Hold 沿用旧目标复活
                             0.0
                         } else {
@@ -365,7 +477,7 @@ impl BacktestRunner {
                     continue;
                 };
                 let target = *effective_targets.get(sym).unwrap_or(&0.0);
-                engine.set_target_position(inst.clone(), target);
+                engine.set_target_position_for_id(&eng_id(sym), inst.clone(), target);
             }
 
             // 4g) 显式 rebalance：语义与 run() 完全一致（guarded by bar_id）
@@ -382,7 +494,19 @@ impl BacktestRunner {
                 {
                     continue;
                 }
-                let Some(sched) = funding_by_symbol.get(sym) else {
+                let Some(inst) = instruments.get(sym) else {
+                    continue;
+                };
+                // registry 模式的资金费表只能按完整 ID 查找：同 raw 跨 venue
+                // 的 label 都是 BASE/QUOTE，回退会让缺失的一方误用另一方费率。
+                let sched = if registry.is_some() {
+                    funding_by_symbol.get(sym)
+                } else {
+                    funding_by_symbol
+                        .get(sym)
+                        .or_else(|| funding_by_symbol.get(&inst.label()))
+                };
+                let Some(sched) = sched else {
                     continue;
                 };
                 let Some(&(rate, mark)) = sched.get(&bar_ts_ns) else {
@@ -392,7 +516,7 @@ impl BacktestRunner {
                     let fallback = last_price.get(sym).copied().unwrap_or(0.0);
                     // mark 缺数据时用该品种最近 close 兜底（对齐 run 的 bar.close 兜底）
                     let mark_price = if mark > 0.0 { mark } else { fallback };
-                    engine.push_funding(inst.clone(), rate, mark_price, ts);
+                    engine.push_funding_for_id(&eng_id(sym), inst.clone(), rate, mark_price, ts);
                     funding_pushed = true;
                 }
             }
@@ -416,8 +540,9 @@ impl BacktestRunner {
             .iter()
             .map(|(inst, qty)| (inst.clone(), *qty))
             .collect();
+        let positions_by_instrument_id = run_result.positions_by_instrument_id.clone();
 
-        BacktestResult {
+        Ok(BacktestResult {
             events_processed: run_result.events_processed,
             orders_accepted: run_result.orders_accepted,
             orders_rejected: run_result.orders_rejected,
@@ -443,6 +568,7 @@ impl BacktestRunner {
             fills_detail: run_result.fills_detail,
             rebalances_triggered: run_result.rebalances_triggered,
             final_positions,
+            positions_by_instrument_id,
             n_bars: grid_len as u64,
             n_strategies: self.strategies.len() as u32,
             liquidation_events: run_result.liquidation_events.clone(),
@@ -452,7 +578,7 @@ impl BacktestRunner {
             margin_specs_effective: run_result.margin_specs_effective,
             liquidation_count: run_result.liquidation_count,
             shortfall_count: run_result.shortfall_count,
-        }
+        })
     }
 }
 
@@ -469,6 +595,42 @@ fn action_to_target(act: axon_llm::decision::Action) -> f64 {
         Short => -1.0,
         Hold => 0.0,
     }
+}
+
+/// 新 Python 入口的保证金表以完整 instrument_id 为键；引擎内部 tracker
+/// 仍按 `Instrument::label()`（BASE/QUOTE）查找，因此只在运行入口转换。
+pub(crate) fn margin_specs_for_registry(
+    specs: &HashMap<String, MarginSpec>,
+    registry: &axon_kernel::InstrumentRegistry,
+) -> Result<HashMap<String, MarginSpec>, String> {
+    specs
+        .iter()
+        .map(|(instrument_id, spec)| {
+            registry
+                .instrument(instrument_id)
+                .ok_or_else(|| format!("保证金规格引用了未注册 instrument_id {instrument_id}"))?;
+            // 引擎持仓/逐仓/强平现已统一使用账户 ID，不能再降级为 BASE/QUOTE。
+            Ok((instrument_id.clone(), spec.clone()))
+        })
+        .collect()
+}
+
+/// 新入口的 funding 表以完整 ID 为键；这里只校验 ID 已注册并复制 schedule。
+/// 不再生成 `Instrument::label()` 别名，避免同 raw 跨 venue 共用一份费率。
+pub(crate) type FundingScheduleMap = BTreeMap<String, BTreeMap<i64, (f64, f64)>>;
+
+pub(crate) fn funding_for_registry(
+    funding: &FundingScheduleMap,
+    registry: &axon_kernel::InstrumentRegistry,
+) -> Result<FundingScheduleMap, String> {
+    let mut converted = BTreeMap::new();
+    for (instrument_id, schedule) in funding {
+        registry
+            .instrument(instrument_id)
+            .ok_or_else(|| format!("资金费表引用了未注册 instrument_id {instrument_id}"))?;
+        converted.insert(instrument_id.clone(), schedule.clone());
+    }
+    Ok(converted)
 }
 
 /// 把 "BTCUSDT" / "BTC-USDT" 归一化为引擎/保证金模块使用的 "BTC/USDT"
@@ -549,6 +711,8 @@ pub struct BacktestResult {
     pub rebalances_triggered: u64,
     /// 终态持仓快照（`Instrument` → qty），只保留非零持仓
     pub final_positions: Vec<(Instrument, f64)>,
+    /// 统一 instrument_id → 非零终态持仓。
+    pub positions_by_instrument_id: HashMap<String, f64>,
     /// 回测 bar 数
     pub n_bars: u64,
     /// 策略数
@@ -611,12 +775,71 @@ fn parse_base_symbol(market: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axon_backtest::margin::MarginMode;
     use axon_core::market::bar::Bar;
     use axon_core::time::Timestamp;
     use axon_core::types::{Price, Quantity};
+    use axon_kernel::InstrumentMode;
     use axon_strategy::impl_::RuleStrategyImpl;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    fn empty_margin_spec() -> MarginSpec {
+        MarginSpec {
+            leverage: 1.0,
+            mode: MarginMode::Cross,
+            brackets: Vec::new(),
+            bracket_source: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn registry_converts_id_margin_and_funding_without_default_fallback() {
+        let mode = InstrumentMode::Swap {
+            settle: axon_core::types::SwapSettle::UsdMargin,
+            contract_size: 1.0,
+        };
+        let mut registry = axon_kernel::InstrumentRegistry::new();
+        registry
+            .resolve_and_register("BTCUSDT-PERP.BINANCE", mode)
+            .unwrap();
+
+        let margin = HashMap::from([("BTCUSDT-PERP.BINANCE".to_string(), empty_margin_spec())]);
+        let converted = margin_specs_for_registry(&margin, &registry).unwrap();
+        assert!(converted.contains_key("BTCUSDT-PERP.BINANCE"));
+        assert!(!converted.contains_key("BTC/USDT"));
+
+        let funding = BTreeMap::from([("BTCUSDT-PERP.BINANCE".to_string(), BTreeMap::new())]);
+        let converted = funding_for_registry(&funding, &registry).unwrap();
+        assert!(converted.contains_key("BTCUSDT-PERP.BINANCE"));
+        assert!(!converted.contains_key("BTC/USDT"));
+
+        let unknown = HashMap::from([("600000.XSHG".to_string(), empty_margin_spec())]);
+        assert!(margin_specs_for_registry(&unknown, &registry).is_err());
+    }
+
+    #[test]
+    fn registry_funding_does_not_share_same_raw_across_venues() {
+        let mode = InstrumentMode::Swap {
+            settle: axon_core::types::SwapSettle::UsdMargin,
+            contract_size: 1.0,
+        };
+        let mut registry = axon_kernel::InstrumentRegistry::new();
+        for venue in ["BINANCE", "OKX"] {
+            registry
+                .resolve_and_register(&format!("BTCUSDT-PERP.{venue}"), mode.clone())
+                .unwrap();
+        }
+        let funding = BTreeMap::from([(
+            "BTCUSDT-PERP.BINANCE".to_string(),
+            BTreeMap::from([(0_i64, (0.0001, 50_000.0))]),
+        )]);
+        let converted = funding_for_registry(&funding, &registry).unwrap();
+        assert_eq!(converted.len(), 1);
+        assert!(converted.contains_key("BTCUSDT-PERP.BINANCE"));
+        assert!(!converted.contains_key("BTCUSDT-PERP.OKX"));
+        assert!(!converted.contains_key("BTC/USDT"));
+    }
 
     /// 构造 5 根上涨趋势 Bar（BTC/USDT，1min 间隔，price 100→105）
     fn make_bars() -> Vec<Bar> {
@@ -1044,7 +1267,7 @@ mod tests {
                 "open_then_hold"
             }
 
-            fn symbol(&self) -> &str {
+            fn instrument_id(&self) -> &str {
                 &self.symbol
             }
 

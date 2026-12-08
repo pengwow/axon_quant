@@ -159,8 +159,11 @@ pub struct LiquidateAction {
 pub struct LiquidationEvent {
     /// 事件时间戳(纳秒,取模拟时钟)
     pub timestamp_ns: i64,
-    /// 品种 key("BTC/USDT")
+    /// 内部保证金 key（旧 Rust 路径为 "BTC/USDT"）。
     pub symbol: String,
+    /// 完整统一合约身份；旧直接引擎调用未注册映射时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_id: Option<String>,
     /// 逐仓 / 全仓
     pub margin_mode: MarginMode,
     /// 强平前所在档位(0-based)

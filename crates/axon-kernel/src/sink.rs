@@ -36,6 +36,20 @@ pub trait ExecutionSink: Send {
         ctx: &HostCtx,
     ) -> Result<Vec<Event>, KernelError>;
 
+    /// 回调路径提交意图（默认与 bar 路径相同）。
+    ///
+    /// LiveSink 覆写本方法：事件回调里的 `SetTarget` 只登记、不立即下单，
+    /// 等下一次 `finish_bar` 再统一调仓，与 backtest/paper 的时序一致；
+    /// `Submit`/`Cancel` 仍即时执行。
+    fn submit_from_callback(
+        &mut self,
+        intent: OrderIntent,
+        core: &mut KernelCore,
+        ctx: &HostCtx,
+    ) -> Result<Vec<Event>, KernelError> {
+        self.submit(intent, core, ctx)
+    }
+
     /// 行情到达时更新内部状态（live 更新盘口 / 挂单簿），返回产出的事件
     fn on_market(&mut self, ev: &Event) -> Result<Vec<Event>, KernelError>;
 
@@ -48,6 +62,31 @@ pub trait ExecutionSink: Send {
     /// `set_target_position + rebalance_to_target` 在这里统一执行一次 ——
     /// 多品种同一帧只允许一次 rebalance，否则资金约束与 NAV 采样会重复。
     fn finish_bar(&mut self, core: &mut KernelCore) -> Result<Vec<Event>, KernelError>;
+
+    /// 查询内核订单号对应的品种与方向（可选）。
+    ///
+    /// 主回路只对 Python 等外部宿主做精确路由；默认 None 表示无法归因，
+    /// 不得用当前 active 品种猜测。live sink 保留订单元数据实现此查询。
+    fn order_metadata(&self, _order_id: u64) -> Option<(String, Instrument, axon_core::Side)> {
+        None
+    }
+
+    /// 策略/风控可见的持仓覆盖（可选）。
+    ///
+    /// 回测/paper 的账务在 `KernelCore`，返回 None 即可；live 的真实成交只进入
+    /// OMS，core 是影子账，若仍用 core 持仓会让"减仓"被误判为"开仓"。
+    /// LiveSink 返回按内核 Instrument 归一的 OMS 净仓。
+    fn strategy_positions(&self) -> Option<HashMap<String, f64>> {
+        None
+    }
+
+    /// 策略/风控可见的最新价覆盖（可选）。
+    ///
+    /// `KernelCore` 的最新价主要由 bar 收盘更新；paper/live 的实时 tick 只
+    /// 先进 sink。若不覆盖，回调与价格带风控会继续看到上一根 bar 的收盘价。
+    fn strategy_last_prices(&self) -> Option<HashMap<String, f64>> {
+        None
+    }
 
     /// 是否由 sink 记录外部交易所回报（live 档 = `true`）
     ///
@@ -180,10 +219,11 @@ impl ExecutionSink for BacktestSink {
             // 唯一换算点：权益占比 → 绝对数量。只登记，不立即 rebalance；
             // 同一帧多个品种的目标在 finish_bar 里一次性落地。
             OrderIntent::SetTarget {
+                instrument_id,
                 instrument,
                 target_ratio,
             } => {
-                let Some(price) = core.last_price(&instrument) else {
+                let Some(price) = core.last_price_by_key(&instrument_id) else {
                     tracing::debug!(
                         instrument = ?instrument,
                         "backtest sink: 无最新价，跳过目标登记"
@@ -199,7 +239,16 @@ impl ExecutionSink for BacktestSink {
                     return Ok(Vec::new());
                 }
                 let quantity = target_ratio * core.equity() / price;
-                core.set_effective_target(&instrument, quantity);
+                // A 股目标仓位向下取整到 100 股整手（不足一手则空仓）；
+                // 显式 Submit 订单的非整手数量由引擎 handle_submit 拒绝。
+                let quantity = match &instrument {
+                    axon_core::Instrument::Equity(e) => {
+                        let lot = e.lot_size.max(1.0);
+                        (quantity / lot).floor() * lot
+                    }
+                    _ => quantity,
+                };
+                core.set_effective_target_for_id(&instrument_id, &instrument, quantity);
                 Ok(Vec::new())
             }
             // 指定数量下单：直接进引擎队列并排空，账务/统计口径与
@@ -232,7 +281,18 @@ impl ExecutionSink for BacktestSink {
                         spec.quantity,
                         tif,
                     ),
+                    axon_core::Instrument::Equity(e) => Order::equity(
+                        order_id,
+                        e.symbol.clone(),
+                        e.currency.clone(),
+                        spec.side,
+                        order_type,
+                        spec.quantity,
+                        tif,
+                    ),
                 };
+                let mut order = order;
+                order.instrument_id = spec.instrument_id;
                 let event = Event::Order(OrderEvent {
                     seq: 0,
                     // 用网格时间戳而不是收市时刻：引擎 dispatch 会把时钟设为
@@ -292,9 +352,9 @@ pub struct PaperSink {
     /// L1 撮合 + 全量账务（与回测同一实现）
     inner: BacktestSink,
     /// 各品种最新报价（BarClosed 的 close / Tick 的价 / 盘口 mid）
-    last_price: HashMap<Instrument, f64>,
-    /// 最近一根收市 bar 的品种——Tick / Depth 载荷不带 instrument，用它归因
-    active: Option<Instrument>,
+    last_price: HashMap<String, f64>,
+    /// 最近一根收市 bar 的 `(instrument_id, spec)`；仅用于无显式 ID 的旧事件。
+    active: Option<(String, Instrument)>,
     /// pre-trade 风控（宿主应用接线点；无配置时 [`AllowAllRisk`] 放行）
     risk: Box<dyn RiskCheck>,
 }
@@ -333,13 +393,17 @@ impl PaperSink {
         self
     }
 
-    /// 记录一条报价（仅对 `active` 品种生效）
-    fn record(&mut self, price: f64) {
+    /// 记录一条报价；`instrument` 优先使用事件自带的可靠归因，None 时退回
+    /// `active`（最近 BarClosed 品种，兼容旧格式/单品种手工事件）。
+    fn record(&mut self, instrument_id: Option<&str>, price: f64) {
         if !price.is_finite() || price <= 0.0 {
             return;
         }
-        if let Some(instrument) = &self.active {
-            self.last_price.insert(instrument.clone(), price);
+        let target = instrument_id
+            .map(str::to_string)
+            .or_else(|| self.active.as_ref().map(|(id, _)| id.clone()));
+        if let Some(instrument_id) = target {
+            self.last_price.insert(instrument_id, price);
         }
     }
 }
@@ -357,10 +421,14 @@ impl ExecutionSink for PaperSink {
             .map_err(|reason| KernelError::Sink(format!("risk rejected: {reason}")))?;
         // 目标换算点仍是 BacktestSink；先把 paper 记到的最新报价写进账务核心，
         // 换算与盯市都用它，而不是回测路径的前向填充价。
-        if let OrderIntent::SetTarget { instrument, .. } = &intent
-            && let Some(price) = self.last_price.get(instrument).copied()
+        if let OrderIntent::SetTarget {
+            instrument_id,
+            instrument,
+            ..
+        } = &intent
+            && let Some(price) = self.last_price.get(instrument_id).copied()
         {
-            core.update_last_price(instrument, price);
+            core.update_last_price_for_id(instrument_id, instrument, price);
         }
         self.inner.submit(intent, core, ctx)
     }
@@ -371,14 +439,23 @@ impl ExecutionSink for PaperSink {
                 MarketDataPayload::BarClosed {
                     instrument, bar, ..
                 } => {
-                    self.active = Some(instrument.clone());
-                    self.record(bar.close.as_f64());
+                    let instrument_id = md
+                        .instrument_id
+                        .clone()
+                        .unwrap_or_else(|| instrument.legacy_routing_id());
+                    self.active = Some((instrument_id.clone(), instrument.clone()));
+                    self.record(Some(&instrument_id), bar.close.as_f64());
                 }
-                MarketDataPayload::Tick(tick) => self.record(tick.price.as_f64()),
-                MarketDataPayload::OrderBookSnapshot(book) => {
-                    if let Some(mid) = book.mid_price() {
-                        self.record(mid.as_f64());
-                    }
+                // Tick/Depth 的 instrument 由 pump 从 WS symbol 填入；多品种
+                // 交错时不得再用 active 猜测，否则 ETH 行情会改写 BTC 报价。
+                MarketDataPayload::Tick(tick) => {
+                    let active_id = self.active.as_ref().map(|(id, _)| id.clone());
+                    let instrument_id = md.instrument_id.clone().or(active_id);
+                    self.record(instrument_id.as_deref(), tick.price.as_f64());
+                }
+                MarketDataPayload::OrderBookSnapshot(_) => {
+                    // 增量 depth 不代表完整盘口，不能用其局部档位计算 mid；
+                    // 完整簿由 worker 的 BookSampler 注入 ctx.books。
                 }
                 // 其它载荷（Bar）与 paper 的报价驱动无关
                 _ => {}
@@ -402,6 +479,10 @@ impl ExecutionSink for PaperSink {
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+
+    fn strategy_last_prices(&self) -> Option<HashMap<String, f64>> {
+        Some(self.last_price.clone())
     }
 }
 
@@ -433,6 +514,7 @@ mod tests {
         let mut sink = BacktestSink::new();
         sink.submit(
             OrderIntent::SetTarget {
+                instrument_id: btc().legacy_routing_id(),
                 instrument: btc(),
                 target_ratio: 0.5,
             },
@@ -455,6 +537,7 @@ mod tests {
         let mut sink = BacktestSink::new();
         sink.submit(
             OrderIntent::SetTarget {
+                instrument_id: btc().legacy_routing_id(),
                 instrument: btc(),
                 target_ratio: 1.0,
             },
@@ -551,6 +634,7 @@ mod tests {
 
         sink.submit(
             OrderIntent::SetTarget {
+                instrument_id: btc().legacy_routing_id(),
                 instrument: btc(),
                 target_ratio: 0.5,
             },
@@ -571,5 +655,55 @@ mod tests {
     fn test_paper_sink_poll_is_empty() {
         let mut sink = PaperSink::new();
         assert!(sink.poll().expect("poll 不应失败").is_empty());
+    }
+
+    /// I-2：多品种交错时，Tick 的 instrument 优先于 active（最近 bar 品种）
+    #[test]
+    fn test_paper_sink_tick_uses_event_instrument_not_active() {
+        let eth = Instrument::Spot(SpotInstrument {
+            base: Symbol::from("ETH"),
+            quote: Symbol::from("USDT"),
+        });
+        let mut sink = PaperSink::new();
+
+        // BTC bar 使 active = BTC
+        let btc_bar = Bar {
+            timestamp: Timestamp::from_nanos(0),
+            open: Price::from_f64(100.0),
+            high: Price::from_f64(100.0),
+            low: Price::from_f64(100.0),
+            close: Price::from_f64(100.0),
+            volume: Quantity::from_f64(1.0),
+        };
+        sink.on_market(&market(
+            60_000_000_000,
+            MarketDataPayload::BarClosed {
+                instrument: btc(),
+                interval: "1m".to_string(),
+                bar: btc_bar,
+            },
+        ))
+        .unwrap();
+
+        // 带 ETH instrument 的 tick：只能更新 ETH
+        let eth_tick = Event::MarketData(MarketDataEvent::with_instrument(
+            0,
+            Timestamp::from_nanos(90_000_000_000),
+            eth.clone(),
+            MarketDataPayload::Tick(Tick::new(
+                Timestamp::from_nanos(90_000_000_000),
+                Price::from_f64(2000.0),
+                Quantity::from_f64(1.0),
+                Side::Buy,
+            )),
+        ));
+        sink.on_market(&eth_tick).unwrap();
+
+        assert_eq!(sink.last_price.get(&eth.legacy_routing_id()), Some(&2000.0));
+        assert_eq!(
+            sink.last_price.get(&btc().legacy_routing_id()),
+            Some(&100.0),
+            "ETH tick 不得改写 BTC 报价"
+        );
     }
 }

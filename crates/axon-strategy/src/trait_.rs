@@ -13,7 +13,8 @@ use axon_llm::decision::Action;
 ///
 /// 把 bar window、features、timestamp 等一次性打包传入，避免多次 Option 嵌套解引用。
 pub struct BarContext<'a> {
-    pub symbol: &'a str,
+    /// 统一合约身份（完整 `SYMBOL.VENUE`）。
+    pub instrument_id: &'a str,
     pub bar_index: u64,
     pub timestamp_ns: u64,
     /// 当前 bar（OHLCV），Python 策略适配器需要完整 bar 数据
@@ -53,8 +54,8 @@ pub trait Strategy: Send + Sync {
     /// 策略名（用于日志/多策略编排时的身份标识）
     fn name(&self) -> &str;
 
-    /// 交易标的（用于 BacktestRunner 路由到对应的 EventQueue / PositionState）
-    fn symbol(&self) -> &str;
+    /// 统一合约身份（用于路由；新 Python 路径为完整 `SYMBOL.VENUE`）。
+    fn instrument_id(&self) -> &str;
 
     /// 核心入口：给 bar window 的 state，返回决策 Action
     async fn decide(&self, ctx: &BarContext<'_>) -> Result<StrategyDecision, StrategyError>;
