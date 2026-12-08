@@ -215,6 +215,24 @@ impl KernelCore {
     /// 引擎的初始时钟置 0,真正的起始时间由 [`Self::set_clock`] 在每帧第一步
     /// 写入(`load_frames` 也会把时钟预置到首帧),因此空跑时 `final_time` 为 0。
     pub fn new(config: &KernelConfig) -> Self {
+        // 非完整 ID 路径：margin_specs 的 key 必须与引擎内部 state key 同口径
+        // （`legacy_routing_id()`，区分 Spot/Swap/settle）。否则保证金 tracker
+        // 的品种键与持仓快照键对不上，强平判定永远拿不到名义价值（静默失效）。
+        // 完整 ID 路径由调用方直接传完整 ID，无需转换。
+        let margin_specs = if config.instruments_by_id.is_empty() {
+            config
+                .margin_specs
+                .iter()
+                .map(|(key, spec)| {
+                    (
+                        config.instrument_mode.instrument(key).legacy_routing_id(),
+                        spec.clone(),
+                    )
+                })
+                .collect()
+        } else {
+            config.margin_specs.clone()
+        };
         let mut engine = BacktestEngine::new(
             BacktestEngineConfig {
                 clock: SimulatedClock::new(Timestamp::from_nanos(0)),
@@ -227,7 +245,7 @@ impl KernelCore {
                     buy_extra_rate: config.buy_extra_fee_rate,
                 },
                 force_liquidate: config.force_liquidate,
-                margin_specs: config.margin_specs.clone(),
+                margin_specs,
             },
             EventQueue::new(),
         );

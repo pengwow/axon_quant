@@ -548,7 +548,13 @@ impl LiveDriver {
         let since_ms = entries
             .first()
             .map(|entry| entry.event.timestamp().nanos / 1_000_000);
-        let venue = fetch_venue_snapshot(gateway, symbols, since_ms, &config.instruments_by_id)?;
+        let venue = fetch_venue_snapshot(
+            gateway,
+            symbols,
+            since_ms,
+            &config.instruments_by_id,
+            &config.instrument_mode,
+        )?;
         // ⑥⑦ 对账 + 守卫
         let report = reconcile(&local, &venue, &ReconcileConfig::default());
         if let Err(e) = resume_guard(&report) {
@@ -629,6 +635,7 @@ impl LiveDriver {
             &self.rest_gateway,
             &self.symbols,
             &self.config.instruments_by_id,
+            &self.config.instrument_mode,
             self.reconcile_since_ms,
             &mut self.events,
         );
@@ -797,6 +804,9 @@ fn collect_positions(
             ExchangeSide::Buy => position.quantity,
             ExchangeSide::Sell => -position.quantity,
         };
+        // manifest 存 BASE/QUOTE（非 registry 路径）：`with_initial_positions`
+        // 播种时会按 instrument_mode 重新派生 `legacy_routing_id()` 作为 OMS
+        // 持仓 key，这里若直接写 legacy_routing_id 会被二次加后缀
         let key = if registry.is_empty() {
             instrument_key_for(&position.symbol.0)
         } else {
@@ -865,6 +875,7 @@ fn fetch_venue_snapshot(
     symbols: &[ExchangeSymbol],
     since_ms: Option<i64>,
     registry: &axon_kernel::InstrumentRegistry,
+    instrument_mode: &InstrumentMode,
 ) -> Result<VenueSnapshot, String> {
     // 持仓：Buy 为正、Sell 为负，同品种双向互抵后取净额
     let mut positions: BTreeMap<String, f64> = BTreeMap::new();
@@ -873,8 +884,13 @@ fn fetch_venue_snapshot(
             ExchangeSide::Buy => position.quantity,
             ExchangeSide::Sell => -position.quantity,
         };
+        // 键口径必须与本地 OMS 侧一致：本地持仓 key 是内核 leg 的
+        // `legacy_routing_id()`（区分 Spot/Swap/settle），旧路径若退回
+        // `instrument_key_for` 的 BASE/QUOTE 就会与本地对不上，对账必然假阳性。
         let key = if registry.is_empty() {
-            instrument_key_for(&position.symbol.0)
+            instrument_mode
+                .instrument(&instrument_key_for(&position.symbol.0))
+                .legacy_routing_id()
         } else {
             registry
                 .id_for_raw_symbol(&position.symbol.0)
@@ -1022,6 +1038,7 @@ fn consume_session_events(
     rest_gateway: &ExchangeGateway,
     symbols: &[ExchangeSymbol],
     registry: &axon_kernel::InstrumentRegistry,
+    instrument_mode: &InstrumentMode,
     since_ms: Option<i64>,
     state: &mut SessionEventState,
 ) {
@@ -1052,7 +1069,7 @@ fn consume_session_events(
                 // ② 全量快照对账：本地账面 vs 交易所现拉（持仓 / 现金 / 成交
                 //    流水窗口从 run 起点起），口径与 resume 对账完全一致
                 let attempt = LiveDriver::local_snapshot(kernel).and_then(|local| {
-                    fetch_venue_snapshot(rest_gateway, symbols, since_ms, registry)
+                    fetch_venue_snapshot(rest_gateway, symbols, since_ms, registry, instrument_mode)
                         .map(|venue| (local, venue))
                 });
                 match attempt {
@@ -1411,7 +1428,7 @@ mod tests {
 
     /// 合成交易所侧快照（网关已 move 进内核，从 mock 状态直接按
     /// `fetch_venue_snapshot` 同口径合成）
-    fn manual_venue(handle: &MockHandle) -> VenueSnapshot {
+    fn manual_venue(handle: &MockHandle, instrument_mode: &InstrumentMode) -> VenueSnapshot {
         let state = handle.state();
         let mut positions: BTreeMap<String, f64> = BTreeMap::new();
         for position in &state.positions {
@@ -1419,8 +1436,14 @@ mod tests {
                 ExchangeSide::Buy => position.quantity,
                 ExchangeSide::Sell => -position.quantity,
             };
+            // 键口径与 `fetch_venue_snapshot` / `LocalSnapshot` 一致：
+            // 用 `legacy_routing_id()`（区分 Spot/Swap/settle），否则对账假阳性
             *positions
-                .entry(instrument_key_for(&position.symbol.0))
+                .entry(
+                    instrument_mode
+                        .instrument(&instrument_key_for(&position.symbol.0))
+                        .legacy_routing_id(),
+                )
                 .or_insert(0.0) += signed.to_f64().unwrap_or(0.0);
         }
         positions.retain(|_, q| q.abs() > f64::EPSILON);
@@ -1472,7 +1495,7 @@ mod tests {
         assert!((position - 30.0).abs() < 1e-9, "position = {position}");
 
         // 本地对账：终态一致即 clean
-        let venue = manual_venue(&handle);
+        let venue = manual_venue(&handle, &live_config().instrument_mode);
         let report = reconcile(&local, &venue, &ReconcileConfig::default());
         assert!(report.is_clean(), "对账应 clean: {report:?}");
         resume_guard(&report).expect("守卫应放行");
@@ -1557,7 +1580,7 @@ mod tests {
             local.positions.values().all(|q| q.abs() < 1e-9),
             "持仓应已清零: {local:?}"
         );
-        let venue = manual_venue(&handle_b);
+        let venue = manual_venue(&handle_b, &live_config().instrument_mode);
         let report = reconcile(&local, &venue, &ReconcileConfig::default());
         assert!(report.is_clean(), "终态对账应 clean: {report:?}");
 
@@ -1706,7 +1729,7 @@ mod tests {
         let local = driver.snapshot().expect("snapshot");
         let position = local.positions.values().next().expect("应接管到持仓");
         assert!((position - 30.0).abs() < 1e-9, "position = {position}");
-        let venue = manual_venue(&handle);
+        let venue = manual_venue(&handle, &live_config().instrument_mode);
         let report = reconcile(&local, &venue, &ReconcileConfig::default());
         assert!(report.is_clean(), "带仓起点对账应 clean: {report:?}");
         resume_guard(&report).expect("守卫应放行");
@@ -1715,6 +1738,7 @@ mod tests {
         let (manifest, _) = Journal::open(&journal).expect("journal 可读");
         let initial = manifest.initial_positions.expect("应记录初始持仓");
         assert_eq!(initial.len(), 1);
+        // manifest 存 BASE/QUOTE（非 registry 路径），播种时再派生 legacy_routing_id
         assert_eq!(initial[0].instrument_id, "BTC/USDT");
         assert_eq!(initial[0].quantity, "30");
         assert_eq!(initial[0].avg_price, "100");
@@ -1949,7 +1973,7 @@ mod tests {
 
         // mock 真相同步后整体对账 clean：两条路径共用 last_filled 增量基准
         record_venue_fill(&handle, "t-1", side, quantity, timestamp_ms);
-        let venue = manual_venue(&handle);
+        let venue = manual_venue(&handle, &live_config().instrument_mode);
         let report = reconcile(&local, &venue, &ReconcileConfig::default());
         assert!(report.is_clean(), "对账应 clean: {report:?}");
 
