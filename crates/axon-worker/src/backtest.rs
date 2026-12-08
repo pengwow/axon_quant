@@ -289,6 +289,16 @@ impl BacktestRunner {
             })
             .collect::<Result<_, String>>()?;
 
+        // 2a) 辅助闭包：把 BacktestRunner 内部的 label 格式 symbol 转成
+        // BacktestEngine 内部 state key 口径（legacy_routing_id 格式，
+        // 区分 Spot/Swap/settle）。Order 构造时也走同一口径，两边必须一致。
+        let eng_id = |sym: &str| {
+            instruments
+                .get(sym)
+                .map(|i| i.legacy_routing_id())
+                .unwrap_or_else(|| sym.to_string())
+        };
+
         // 2b) margin_specs key 转换——registry 路径校验完整 ID，非 registry 路径
         // 用 instruments 映射表把 label 格式（"LTC/USDT"）转成 legacy_routing_id
         // 格式（"LTC/USDT:SWAP(usd_margin)"），与 BacktestEngine 内部 state key 对齐。
@@ -381,7 +391,7 @@ impl BacktestRunner {
                 .iter()
                 .filter_map(|sym| {
                     let px = *last_price.get(sym)?;
-                    Some((sym.clone(), instruments.get(sym)?.clone(), px))
+                    Some((eng_id(sym), instruments.get(sym)?.clone(), px))
                 })
                 .collect();
             engine.begin_bar_multi_for_id(legs);
@@ -422,7 +432,7 @@ impl BacktestRunner {
 
                 if let Ok(ref dec) = decision {
                     let target = if dec.action == axon_llm::decision::Action::Hold {
-                        if liquidated_before.contains(sym)
+                        if liquidated_before.contains(&eng_id(sym))
                             || liquidated_before.contains(&instrument_key_for(sym))
                         {
                             // 刚被强平的品种不能靠 Hold 沿用旧目标复活
@@ -460,7 +470,7 @@ impl BacktestRunner {
                     continue;
                 };
                 let target = *effective_targets.get(sym).unwrap_or(&0.0);
-                engine.set_target_position_for_id(sym, inst.clone(), target);
+                engine.set_target_position_for_id(&eng_id(sym), inst.clone(), target);
             }
 
             // 4g) 显式 rebalance：语义与 run() 完全一致（guarded by bar_id）
@@ -499,7 +509,7 @@ impl BacktestRunner {
                     let fallback = last_price.get(sym).copied().unwrap_or(0.0);
                     // mark 缺数据时用该品种最近 close 兜底（对齐 run 的 bar.close 兜底）
                     let mark_price = if mark > 0.0 { mark } else { fallback };
-                    engine.push_funding_for_id(sym, inst.clone(), rate, mark_price, ts);
+                    engine.push_funding_for_id(&eng_id(sym), inst.clone(), rate, mark_price, ts);
                     funding_pushed = true;
                 }
             }
