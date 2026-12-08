@@ -947,11 +947,15 @@ impl BacktestEngine {
     }
 
     /// 保证金 tracker 的配置/动作键。
+    ///
+    /// 非 full-ID 路径下必须用 `legacy_routing_id()`（区分 Spot/Swap/settle），
+    /// 才能和 state HashMap 的 key 对齐；`display_instrument_id` 只用于
+    /// 对外输出，不得用作内部 map key。
     fn margin_key_for(&self, instrument_id: &str, instrument: &Instrument) -> String {
         if self.has_full_instrument_ids {
             instrument_id.to_string()
         } else {
-            self.display_instrument_id(instrument)
+            instrument.legacy_routing_id()
         }
     }
 
@@ -3299,7 +3303,7 @@ impl BacktestEngine {
             .find(|pos| {
                 pos.instrument
                     .as_ref()
-                    .is_some_and(|inst| instrument_key(inst) == account_id)
+                    .is_some_and(|inst| inst.legacy_routing_id() == account_id)
             })
             .and_then(|pos| pos.instrument.clone())
     }
@@ -7410,7 +7414,7 @@ mod tests {
                 bracket_source: "default".into(),
             };
             self.margin = Some(MarginTracker::new(HashMap::from([(
-                instrument_key(instrument),
+                instrument.legacy_routing_id(),
                 spec,
             )])));
         }
