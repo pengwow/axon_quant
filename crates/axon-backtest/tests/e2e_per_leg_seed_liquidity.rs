@@ -138,9 +138,9 @@ fn build_orders_with_ids(
 fn per_leg_different_half_spread() {
     let spot = btc_spot();
     let perp = btc_perp();
-    let spot_id = "BTC/USDT:SPOT";
-    let perp_id = "BTC/USDT:SWAP";
-    let ids = HashMap::from([(1, spot_id), (2, perp_id)]);
+    let spot_id = spot.legacy_routing_id();
+    let perp_id = perp.legacy_routing_id();
+    let ids: HashMap<u64, &str> = HashMap::from([(1, spot_id.as_str()), (2, perp_id.as_str())]);
     let q = build_orders_with_ids(
         &[
             (1, &spot, Side::Buy, 0.05, 1_000_000_000),
