@@ -84,7 +84,7 @@ impl FileBookReplay {
                 continue;
             }
             saw_line = true;
-            if parse_line(&line, mode, registry.as_ref()).is_ok() {
+            if parse_line(&line, &mode, registry.as_ref()).is_ok() {
                 valid += 1;
                 break;
             }
@@ -144,7 +144,7 @@ impl FileBookReplay {
             if line.trim().is_empty() {
                 continue;
             }
-            match parse_line(&line, self.mode, self.registry.as_ref()) {
+            match parse_line(&line, &self.mode, self.registry.as_ref()) {
                 Ok((instrument_id, instrument, snapshot)) => {
                     self.records += 1;
                     out.push((instrument_id, instrument, snapshot));
@@ -166,7 +166,7 @@ impl FileBookReplay {
 /// 不接受 `BTCUSDT` 这类无分隔符形式，避免把 quote 币种猜错。
 fn parse_line(
     line: &str,
-    mode: InstrumentMode,
+    mode: &InstrumentMode,
     registry: Option<&InstrumentRegistry>,
 ) -> Result<(String, axon_core::Instrument, BookSnapshot), String> {
     let record: BookRecordV1 =

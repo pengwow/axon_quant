@@ -2685,7 +2685,7 @@ fn testnet_book_and_strategy_callbacks() {
     };
     let config_kernel = KernelConfig {
         initial_cash: opening.wallet.to_f64().unwrap_or(0.0),
-        instrument_mode,
+        instrument_mode: instrument_mode.clone(),
         ..KernelConfig::default()
     };
     let mut kernel = axon_kernel::Kernel::new(config_kernel, Box::new(sink));

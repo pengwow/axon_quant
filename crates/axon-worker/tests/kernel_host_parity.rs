@@ -143,7 +143,7 @@ fn run_case(
         initial_cash: cfg.initial_cash,
         force_liquidate: cfg.force_liquidate,
         margin_specs: cfg.margin_specs.clone(),
-        instrument_mode: mode,
+        instrument_mode: mode.clone(),
         ..KernelConfig::default()
     };
     let mut kernel = Kernel::new(config, Box::new(BacktestSink::new()));

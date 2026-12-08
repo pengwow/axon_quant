@@ -203,8 +203,9 @@ impl PaperDriver {
                 // fan-out 接收端交给 pump，发送端交给网关（与 LiveDriver 同构）
                 let (fanout_tx, fanout_rx) = mpsc::channel(FANOUT_CHANNEL_CAPACITY);
                 let gateway = ExchangeGateway::shared(session)?.with_market_data_fanout(fanout_tx);
-                let pump = KernelPump::with_instrument_mode(fanout_rx, config.instrument_mode)
-                    .with_instrument_routes(pump_routes);
+                let pump =
+                    KernelPump::with_instrument_mode(fanout_rx, config.instrument_mode.clone())
+                        .with_instrument_routes(pump_routes);
                 (Some(gateway), Some(pump))
             }
             None => (None, None),
@@ -320,13 +321,13 @@ impl PaperDriver {
         let replay = if self.config.instruments_by_id.is_empty() {
             crate::book_replay::FileBookReplay::open(
                 path,
-                self.config.instrument_mode,
+                self.config.instrument_mode.clone(),
                 rows_per_tick,
             )?
         } else {
             crate::book_replay::FileBookReplay::open_with_registry(
                 path,
-                self.config.instrument_mode,
+                self.config.instrument_mode.clone(),
                 self.config.instruments_by_id.clone(),
                 rows_per_tick,
             )?

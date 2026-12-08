@@ -794,7 +794,7 @@ mod tests {
         let mut registry = axon_kernel::InstrumentRegistry::new();
         for venue in ["BINANCE", "OKX"] {
             registry
-                .resolve_and_register(&format!("BTCUSDT-PERP.{venue}"), mode)
+                .resolve_and_register(&format!("BTCUSDT-PERP.{venue}"), mode.clone())
                 .unwrap();
         }
         let funding = BTreeMap::from([(

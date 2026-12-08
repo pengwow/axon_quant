@@ -274,7 +274,7 @@ fn run_case(
         initial_cash: cfg.initial_cash,
         force_liquidate: cfg.force_liquidate,
         margin_specs: cfg.margin_specs.clone(),
-        instrument_mode: mode,
+        instrument_mode: mode.clone(),
         funding_by_instrument_id: cfg.funding.clone(),
         capital_budget: cfg.capital_budget,
         ..KernelConfig::default()

@@ -167,7 +167,7 @@ pub fn run_shadow(
         input.capital_budget,
     ));
 
-    let mode = kernel.config().instrument_mode;
+    let mode = kernel.config().instrument_mode.clone();
     let frames = match build_frames(&input.bars_by_symbol, &mode, Some(&input.states_by_symbol)) {
         Ok(frames) => frames,
         Err(e) => {

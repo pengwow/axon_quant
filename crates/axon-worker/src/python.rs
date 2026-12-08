@@ -28,7 +28,7 @@ use axon_core::OrderAction;
 use axon_core::market::bar::Bar;
 use axon_core::portfolio::{FillRecord, TradeRecord};
 use axon_core::time::Timestamp;
-use axon_core::types::{Instrument, Price, Quantity, SwapSettle};
+use axon_core::types::{Instrument, Price, Quantity, SwapSettle, Symbol};
 use axon_exchange::ability::session::ExchangeSession;
 use axon_exchange::python::config::PyExchangeConfig;
 use axon_exchange::session::binance::BinanceSession;
@@ -413,14 +413,16 @@ impl PyBacktestResult {
 /// 期货等直接报错。这里不接受 `Instrument::from_symbol` 的 default 兜底。
 fn build_python_registry(
     instrument_ids: impl IntoIterator<Item = impl AsRef<str>>,
-    mode: InstrumentMode,
+    mode: &InstrumentMode,
 ) -> PyResult<axon_kernel::InstrumentRegistry> {
     let mut registry = axon_kernel::InstrumentRegistry::new();
     for id in instrument_ids {
         let id = id.as_ref();
-        registry.resolve_and_register(id, mode).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("无法注册 instrument_id {id}: {e}"))
-        })?;
+        registry
+            .resolve_and_register(id, mode.clone())
+            .map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!("无法注册 instrument_id {id}: {e}"))
+            })?;
     }
     Ok(registry)
 }
@@ -627,7 +629,7 @@ impl PyBacktestRunner {
         let grid_len = bars_map.values().map(|v| v.len()).max().unwrap_or(0);
         let states = parse_states(states_by_instrument_id.as_ref(), grid_len)?;
         let funding = parse_funding(funding_by_instrument_id.as_ref())?;
-        let registry = build_python_registry(bars_map.keys(), self.instrument_mode)?;
+        let registry = build_python_registry(bars_map.keys(), &self.instrument_mode)?;
 
         // 4) block_on 执行 async 回测主循环 —— detach 释放 GIL：
         // 临界区只触碰已物化的 Rust 数据（bars_map/states/funding），多线程可真并行；
@@ -699,9 +701,12 @@ fn build_rl_spec(
             "model_id / spec_version 不能为空",
         ));
     }
-    let resolved = axon_kernel::resolve_instrument_id(instrument_id, *mode).map_err(|e| {
-        pyo3::exceptions::PyValueError::new_err(format!("add_rl_strategy instrument_id 无效: {e}"))
-    })?;
+    let resolved =
+        axon_kernel::resolve_instrument_id(instrument_id, mode.clone()).map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "add_rl_strategy instrument_id 无效: {e}"
+            ))
+        })?;
 
     let mut spec = ObservationSpec::new(window_size, parse_features(features)?)
         .map_err(|e| {
@@ -885,7 +890,7 @@ impl PyKernel {
     #[new]
     // Python 构造参数是稳定 API，新增市场费用开关只能追加；允许参数数量多于 7。
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (initial_cash=100000.0, futures=false, force_liquidate=false, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, equity=false, sell_extra_fee_rate=None, buy_extra_fee_rate=None))]
+    #[pyo3(signature = (initial_cash=100000.0, futures=false, force_liquidate=false, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, equity=false, sell_extra_fee_rate=None, buy_extra_fee_rate=None, equity_currency=None, equity_lot_size=100.0, equity_t_plus_one=true))]
     fn new(
         initial_cash: f64,
         futures: bool,
@@ -897,6 +902,9 @@ impl PyKernel {
         equity: bool,
         sell_extra_fee_rate: Option<f64>,
         buy_extra_fee_rate: Option<f64>,
+        equity_currency: Option<String>,
+        equity_lot_size: f64,
+        equity_t_plus_one: bool,
     ) -> PyResult<Self> {
         let runtime = tokio::runtime::Runtime::new().map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("创建 tokio runtime 失败: {e}"))
@@ -921,6 +929,9 @@ impl PyKernel {
                 settle.as_deref(),
                 contract_size,
                 equity,
+                equity_currency.as_deref(),
+                equity_lot_size,
+                equity_t_plus_one,
             )?,
             interval,
             fee_rate,
@@ -1060,10 +1071,10 @@ impl PyKernel {
         let funding = parse_funding(funding_by_instrument_id.as_ref())?;
 
         let strategies = kernel_lock(&self.strategies, "strategies")?.clone();
-        let mut registry = build_python_registry(bars_map.keys(), self.instrument_mode)?;
+        let mut registry = build_python_registry(bars_map.keys(), &self.instrument_mode)?;
         for (instrument_id, _) in &strategies {
             registry
-                .resolve_and_register(instrument_id, self.instrument_mode)
+                .resolve_and_register(instrument_id, self.instrument_mode.clone())
                 .map_err(|e| {
                     pyo3::exceptions::PyValueError::new_err(format!(
                         "策略 instrument_id {instrument_id} 无法注册: {e}"
@@ -1072,7 +1083,7 @@ impl PyKernel {
         }
         for spec in kernel_lock(&self.rl_strategies, "rl strategies")?.iter() {
             registry
-                .resolve_and_register(&spec.instrument_id, self.instrument_mode)
+                .resolve_and_register(&spec.instrument_id, self.instrument_mode.clone())
                 .map_err(|e| {
                     pyo3::exceptions::PyValueError::new_err(format!(
                         "RL 策略 instrument_id {} 无法注册: {e}",
@@ -1113,7 +1124,7 @@ impl PyKernel {
             buy_extra_fee_rate: self.buy_extra_fee_rate,
             force_liquidate: self.force_liquidate,
             margin_specs,
-            instrument_mode: self.instrument_mode,
+            instrument_mode: self.instrument_mode.clone(),
             instruments_by_id: registry.clone(),
             interval: self.interval.clone(),
             capital_budget,
@@ -1415,6 +1426,9 @@ impl PyLiveRecovery {
                 settle.as_deref(),
                 contract_size,
                 equity,
+                None,
+                100.0,
+                true,
             )?,
             accounting: accounting_mode,
             interval,
@@ -1474,7 +1488,7 @@ impl PyLiveRecovery {
         let mut registry = axon_kernel::InstrumentRegistry::new();
         for (instrument_id, _) in &strategies {
             registry
-                .resolve_and_register(instrument_id, self.instrument_mode)
+                .resolve_and_register(instrument_id, self.instrument_mode.clone())
                 .map_err(|e| {
                     pyo3::exceptions::PyValueError::new_err(format!(
                         "策略 instrument_id {instrument_id} 无法注册: {e}"
@@ -1486,7 +1500,7 @@ impl PyLiveRecovery {
             fee_rate: self.fee_rate,
             sell_extra_fee_rate: self.sell_extra_fee_rate,
             buy_extra_fee_rate: self.buy_extra_fee_rate,
-            instrument_mode: self.instrument_mode,
+            instrument_mode: self.instrument_mode.clone(),
             instruments_by_id: registry.clone(),
             interval: self.interval.clone(),
             // 屏障期望品种留空：由 restore_frame_metadata 按 journal 条目重建
@@ -2006,9 +2020,16 @@ impl PyLiveDriver {
                 "min_notional 必须是有限非负数，收到: {min_notional}"
             )));
         }
-        let instrument_mode =
-            build_instrument_mode(futures, settle.as_deref(), contract_size, equity)?;
-        let mut registry = build_python_registry(&instrument_ids, instrument_mode)?;
+        let instrument_mode = build_instrument_mode(
+            futures,
+            settle.as_deref(),
+            contract_size,
+            equity,
+            None,
+            100.0,
+            true,
+        )?;
+        let mut registry = build_python_registry(&instrument_ids, &instrument_mode)?;
         if let Some(raws) = &raw_symbols {
             if raws.len() != instrument_ids.len() {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -2042,7 +2063,7 @@ impl PyLiveDriver {
         let kernel_config = KernelConfig {
             initial_cash,
             fee_rate,
-            instrument_mode,
+            instrument_mode: instrument_mode.clone(),
             instruments_by_id: registry.clone(),
             interval: interval.clone(),
             ..KernelConfig::default()
@@ -2408,9 +2429,16 @@ impl PyPaperDriver {
                 )));
             }
         };
-        let instrument_mode =
-            build_instrument_mode(futures, settle.as_deref(), contract_size, equity)?;
-        let mut registry = build_python_registry(&instrument_ids, instrument_mode)?;
+        let instrument_mode = build_instrument_mode(
+            futures,
+            settle.as_deref(),
+            contract_size,
+            equity,
+            None,
+            100.0,
+            true,
+        )?;
+        let mut registry = build_python_registry(&instrument_ids, &instrument_mode)?;
         if let Some(raws) = &raw_symbols {
             if raws.len() != instrument_ids.len() {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -2433,7 +2461,7 @@ impl PyPaperDriver {
         let config = KernelConfig {
             initial_cash,
             fee_rate,
-            instrument_mode,
+            instrument_mode: instrument_mode.clone(),
             instruments_by_id: registry.clone(),
             interval: interval.clone(),
             ..KernelConfig::default()
@@ -2945,12 +2973,15 @@ fn risk_config_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<RiskConfig> {
     Ok(cfg)
 }
 
-/// futures / settle / contract_size / equity → 品种撮合口径
+/// futures / settle / contract_size / equity(+规格) → 品种撮合口径
 fn build_instrument_mode(
     futures: bool,
     settle: Option<&str>,
     contract_size: f64,
     equity: bool,
+    equity_currency: Option<&str>,
+    equity_lot_size: f64,
+    equity_t_plus_one: bool,
 ) -> PyResult<InstrumentMode> {
     if equity {
         if futures {
@@ -2958,7 +2989,11 @@ fn build_instrument_mode(
                 "equity 与 futures 不能同时为 true：股票与永续合约是不同品种口径",
             ));
         }
-        return Ok(InstrumentMode::Equity);
+        return Ok(InstrumentMode::Equity {
+            currency: Symbol::from(equity_currency.unwrap_or("CNY")),
+            lot_size: equity_lot_size,
+            t_plus_one: equity_t_plus_one,
+        });
     }
     if !futures {
         return Ok(InstrumentMode::Spot);

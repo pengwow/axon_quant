@@ -217,7 +217,7 @@ impl LiveDriver {
             .map(|(instrument_id, instrument, raw)| {
                 (instrument_id.clone(), instrument.clone(), raw.0.clone())
             });
-        let pump = KernelPump::with_instrument_mode(fanout_rx, config.instrument_mode)
+        let pump = KernelPump::with_instrument_mode(fanout_rx, config.instrument_mode.clone())
             .with_instrument_routes(pump_routes);
         Ok(Self {
             config,
@@ -391,7 +391,7 @@ impl LiveDriver {
         };
         let sink = LiveSink::new(Box::new(gateway), shadow_cash)
             .with_accounting_mode(self.accounting)
-            .with_instrument_mode(self.config.instrument_mode)
+            .with_instrument_mode(self.config.instrument_mode.clone())
             .with_instrument_ids(self.config.instruments_by_id.clone())
             .with_initial_positions(oms_positions)
             .map_err(|e| format!("初始化 live 持仓失败: {e}"))?
@@ -516,7 +516,7 @@ impl LiveDriver {
         // ② 重演期用假网关的 sink（避免重演的 place_order 打真实交易所）
         let sink = LiveSink::for_replay(replay_cash)
             .with_accounting_mode(accounting)
-            .with_instrument_mode(config.instrument_mode)
+            .with_instrument_mode(config.instrument_mode.clone())
             .with_instrument_ids(config.instruments_by_id.clone())
             .with_initial_positions(replay_positions)
             .map_err(|e| format!("恢复 live 持仓失败: {e}"))?;

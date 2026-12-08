@@ -25,7 +25,7 @@ use axon_core::{Event, EventQueue, SimulatedClock, Timestamp};
 ///
 /// 与 `axon-worker::backtest::InstrumentKind` 同义,但在内核侧重新定义,
 /// 避免把 `axon-worker`(依赖 `axon-strategy` / `axon-llm`)拉进内核依赖图。
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum InstrumentMode {
     /// 现货
     #[default]
@@ -37,8 +37,15 @@ pub enum InstrumentMode {
         /// 合约乘数
         contract_size: f64,
     },
-    /// A 股股票(人民币计价、100 股整手、T+1)
-    Equity,
+    /// 股票（按股数交易的证券）；规格由调用方显式传入，引擎不硬编码市场规则。
+    Equity {
+        /// 报价/结算币种（cn_a=CNY，us=USD）
+        currency: Symbol,
+        /// 买入申报整手股数（cn_a=100，us=1）
+        lot_size: f64,
+        /// 当日买入是否下一交易日才可卖（cn_a=true，us=false）
+        t_plus_one: bool,
+    },
 }
 
 impl InstrumentMode {
@@ -49,28 +56,31 @@ impl InstrumentMode {
     /// `from_symbol` 退化为默认品种,此处原样返回。
     pub fn instrument(&self, symbol: &str) -> Instrument {
         let parsed = Instrument::from_symbol(&Symbol::from(symbol));
-        match (*self, parsed) {
-            (
-                InstrumentMode::Swap {
-                    settle,
-                    contract_size,
-                },
-                Instrument::Spot(s),
-            ) => Instrument::Swap(SwapInstrument {
-                base: s.base,
-                quote: s.quote,
+        match self {
+            InstrumentMode::Swap {
                 settle,
                 contract_size,
-            }),
-            // 股票 ID 由 identity::resolve_instrument_id 显式构造（含完整
-            // venue/代码校验）；此兼容入口仅用于无 registry 的旧路径。
-            (InstrumentMode::Equity, _) => Instrument::Equity(EquityInstrument {
+            } => match parsed {
+                Instrument::Spot(s) => Instrument::Swap(SwapInstrument {
+                    base: s.base,
+                    quote: s.quote,
+                    settle: *settle,
+                    contract_size: *contract_size,
+                }),
+                other => other,
+            },
+            // 股票 ID 由 identity::resolve_instrument_id 显式构造；此入口仅用于无 registry 的旧路径。
+            InstrumentMode::Equity {
+                currency,
+                lot_size,
+                t_plus_one,
+            } => Instrument::Equity(EquityInstrument {
                 symbol: Symbol::from(symbol.replace(['/', '-', '_'], "")),
-                currency: Symbol::from("CNY"),
-                lot_size: 100.0,
-                t_plus_one: true,
+                currency: currency.clone(),
+                lot_size: *lot_size,
+                t_plus_one: *t_plus_one,
             }),
-            (_, other) => other,
+            InstrumentMode::Spot => parsed,
         }
     }
 }

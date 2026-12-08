@@ -17,54 +17,30 @@ use crate::InstrumentMode;
 /// 市场适配器显式注册，不能退化成默认空 Spot。
 const CRYPTO_QUOTES: &[&str] = &["USDT", "USDC", "USD", "BTC", "ETH"];
 
-/// A 股主板 venue（与 QuantCell market.cn_a_share 对齐）。
-const CN_EQUITY_VENUES: &[&str] = &["XSHG", "XSHE"];
-
-/// 解析沪深主板 A 股 ID → Equity 规格。
+/// 解析股票 ID → Equity 规格（市场无关）。
 ///
-/// 同时校验沪深主板代码段与 venue 一致性，防止绕过 QuantCell 直调 Rust
-/// 时把科创板/创业板/B 股当成普通主板股票。
-fn resolve_cn_equity(id: &InstrumentId, value: &str) -> Result<ResolvedInstrument, String> {
+/// 规格（currency/lot_size/t_plus_one）由调用方经 InstrumentMode::Equity 显式传入；
+/// venue/ticker 的市场边界校验由上游适配器（QuantCell market profile）负责，
+/// 这里只做最小非空检查，绝不从 raw 猜测市场或硬编码 CNY/100/T+1。
+fn resolve_equity(
+    id: &InstrumentId,
+    value: &str,
+    currency: &Symbol,
+    lot_size: f64,
+    t_plus_one: bool,
+) -> Result<ResolvedInstrument, String> {
     let venue = id.venue();
-    if !CN_EQUITY_VENUES
-        .iter()
-        .any(|candidate| venue.eq_ignore_ascii_case(candidate))
-    {
-        return Err(format!(
-            "instrument_id {value} 不是 A 股股票（仅支持 XSHG/XSHE venue 的 Equity 模式）"
-        ));
-    }
     let symbol = id.symbol();
-    if symbol.len() != 6 || !symbol.chars().all(|c| c.is_ascii_digit()) {
-        return Err(format!("A 股代码必须为 6 位数字，收到 {symbol:?}"));
-    }
-    let is_sse = ["600", "601", "603", "605"]
-        .iter()
-        .any(|prefix| symbol.starts_with(prefix));
-    let is_szse = ["000", "001", "002", "003"]
-        .iter()
-        .any(|prefix| symbol.starts_with(prefix));
-    let expected_venue = if is_sse {
-        "XSHG"
-    } else if is_szse {
-        "XSHE"
-    } else {
-        return Err(format!(
-            "A 股代码 {symbol} 不属于沪深主板普通股票（科创板/创业板/北交所/B 股等暂不支持）"
-        ));
-    };
-    if !venue.eq_ignore_ascii_case(expected_venue) {
-        return Err(format!(
-            "A 股代码 {symbol} 按代码段属于 {expected_venue}，与显式 venue {venue} 不一致"
-        ));
+    if venue.is_empty() || symbol.is_empty() {
+        return Err(format!("instrument_id {value} 缺少 venue 或 symbol"));
     }
     Ok(ResolvedInstrument {
         instrument_id: id.to_string(),
         instrument: Instrument::Equity(EquityInstrument {
             symbol: Symbol::from(symbol),
-            currency: Symbol::from("CNY"),
-            lot_size: 100.0,
-            t_plus_one: true,
+            currency: currency.clone(),
+            lot_size,
+            t_plus_one,
         }),
         raw_symbol: symbol.to_string(),
     })
@@ -91,8 +67,13 @@ pub fn resolve_instrument_id(
     mode: InstrumentMode,
 ) -> Result<ResolvedInstrument, String> {
     let id = InstrumentId::new(value).map_err(|e| format!("无效 instrument_id {value:?}: {e}"))?;
-    if matches!(mode, InstrumentMode::Equity) {
-        return resolve_cn_equity(&id, value);
+    if let InstrumentMode::Equity {
+        currency,
+        lot_size,
+        t_plus_one,
+    } = &mode
+    {
+        return resolve_equity(&id, value, currency, *lot_size, *t_plus_one);
     }
     let canonical = id.symbol();
     let (raw_symbol, is_perp) = match canonical.strip_suffix("-PERP") {
@@ -149,8 +130,8 @@ pub fn resolve_instrument_id(
             contract_size,
         }),
         // Equity 已在函数入口提前返回；此处仅为穷尽匹配占位，不会到达。
-        InstrumentMode::Equity => {
-            return Err("Equity 模式应走 A 股解析分支（内部错误）".to_string());
+        InstrumentMode::Equity { .. } => {
+            return Err("Equity 模式应在函数入口提前解析（内部错误）".to_string());
         }
     };
     Ok(ResolvedInstrument {
@@ -328,17 +309,45 @@ mod tests {
     }
 
     #[test]
-    fn equity_parser_enforces_main_board_and_venue() {
-        let resolved = resolve_instrument_id("600000.XSHG", InstrumentMode::Equity).unwrap();
+    fn equity_parser_is_market_agnostic() {
+        let cn_mode = InstrumentMode::Equity {
+            currency: Symbol::from("CNY"),
+            lot_size: 100.0,
+            t_plus_one: true,
+        };
+        let resolved = resolve_instrument_id("600000.XSHG", cn_mode.clone()).unwrap();
         assert_eq!(resolved.raw_symbol, "600000");
         assert!(matches!(resolved.instrument, Instrument::Equity(_)));
-        assert!(resolve_instrument_id("000001.XSHE", InstrumentMode::Equity).is_ok());
-        for invalid in ["688001.XSHG", "300001.XSHE", "600000.XSHE", "000001.XSHG"] {
-            assert!(
-                resolve_instrument_id(invalid, InstrumentMode::Equity).is_err(),
-                "{invalid} 必须拒绝"
-            );
+        assert!(resolve_instrument_id("000001.XSHE", cn_mode).is_ok());
+
+        // 美股：USD/1/T+0，venue 显式，ticker 非 6 位数字也接受（市场校验在上游）
+        let us_mode = InstrumentMode::Equity {
+            currency: Symbol::from("USD"),
+            lot_size: 1.0,
+            t_plus_one: false,
+        };
+        let us = resolve_instrument_id("AAPL.XNAS", us_mode.clone()).unwrap();
+        match us.instrument {
+            Instrument::Equity(e) => {
+                assert_eq!(e.currency.as_str(), "USD");
+                assert_eq!(e.lot_size, 1.0);
+                assert!(!e.t_plus_one);
+            }
+            _ => panic!("expected equity"),
         }
+        assert!(resolve_instrument_id("BRK.B.XNYS", us_mode).is_ok());
+        // 缺 venue 的裸 ticker 拒绝
+        assert!(
+            resolve_instrument_id(
+                "AAPL",
+                InstrumentMode::Equity {
+                    currency: Symbol::from("USD"),
+                    lot_size: 1.0,
+                    t_plus_one: false,
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]
