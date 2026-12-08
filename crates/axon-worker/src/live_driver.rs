@@ -1032,6 +1032,7 @@ fn with_dangling_orders(
 /// events 三个可变字段与 rest_gateway / symbols 两个共享字段，self 方法
 /// 会立刻撞借用检查（与 `backfill_gap` 同一模式）。事件在本拍尾部
 /// `poll_external` 之前消费，使直通簿记与排空对账的行序与事件到达序一致。
+#[allow(clippy::too_many_arguments)]
 fn consume_session_events(
     event_rx: Option<&mut mpsc::Receiver<ExchangeEvent>>,
     kernel: &mut Kernel,
