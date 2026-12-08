@@ -241,17 +241,13 @@ impl BacktestRunner {
         }
 
         let initial_cash = self.initial_cash;
-        let margin_specs = match registry {
-            Some(registry) => margin_specs_for_registry(&self.margin_specs, registry)?,
-            None => self.margin_specs.clone(),
-        };
+        // margin_specs 先 clone；registry 路径走 margin_specs_for_registry 校验，
+        // 非 registry 路径则等 instruments 构造完后用映射表转成 legacy_routing_id key。
+        let margin_specs_raw = self.margin_specs.clone();
         let funding_by_symbol = match registry {
             Some(registry) => funding_for_registry(funding_by_symbol, registry)?,
             None => funding_by_symbol.clone(),
         };
-        // 保证金与资金预算互斥：启用保证金时停用预算缩放，否则杠杆会被预算按比例抵消。
-        let margin_enabled = !margin_specs.is_empty();
-        let budget = if margin_enabled { None } else { capital_budget };
 
         // 1) registry 模式处理全部行情 ID，并校验策略路由；旧模式仅收集策略 ID。
         let unique_symbols: Vec<String> = match registry {
@@ -292,6 +288,26 @@ impl BacktestRunner {
                 Ok((id.clone(), instrument))
             })
             .collect::<Result<_, String>>()?;
+
+        // 2b) margin_specs key 转换——registry 路径校验完整 ID，非 registry 路径
+        // 用 instruments 映射表把 label 格式（"LTC/USDT"）转成 legacy_routing_id
+        // 格式（"LTC/USDT:SWAP(usd_margin)"），与 BacktestEngine 内部 state key 对齐。
+        let margin_specs: HashMap<String, MarginSpec> = match registry {
+            Some(registry) => margin_specs_for_registry(&margin_specs_raw, registry)?,
+            None => margin_specs_raw
+                .into_iter()
+                .map(|(raw_key, spec)| {
+                    let new_key = instruments
+                        .get(&raw_key)
+                        .map(|inst| inst.legacy_routing_id())
+                        .unwrap_or(raw_key.clone()); // 未知 key 原样保留（防御）
+                    (new_key, spec)
+                })
+                .collect(),
+        };
+        // 保证金与资金预算互斥：启用保证金时停用预算缩放，否则杠杆会被预算按比例抵消。
+        let margin_enabled = !margin_specs.is_empty();
+        let budget = if margin_enabled { None } else { capital_budget };
 
         // 3) 构造 BacktestEngine（单账户：所有 instrument 共享同一笔 initial_cash）
         let first_ts = unique_symbols
