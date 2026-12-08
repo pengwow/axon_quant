@@ -7568,7 +7568,9 @@ mod tests {
         let events = engine.check_margin();
         assert!(!events.is_empty(), "暴跌应产生强平事件");
         assert!(
-            engine.liquidated_symbols().contains("LTC/USDT"),
+            engine
+                .liquidated_symbols()
+                .contains(&inst.legacy_routing_id()),
             "强平品种必须进入 liquidated_symbols"
         );
         assert_eq!(
