@@ -151,12 +151,12 @@ fn per_leg_different_half_spread() {
 
     let mut engine = BacktestEngine::new(base_config(), q);
     // 同 label 的 spot/perp 必须用显式 ID 区分种子簿。
-    engine.with_seed_liquidity_for_id(spot_id, 0.01, 3, 0.1);
-    engine.with_seed_liquidity_for_id(perp_id, 0.5, 3, 0.1);
+    engine.with_seed_liquidity_for_id(&spot_id, 0.01, 3, 0.1);
+    engine.with_seed_liquidity_for_id(&perp_id, 0.5, 3, 0.1);
 
     // 单 leg begin_bar(走 per-leg):spot 和 perp 各清各自 book
-    engine.begin_bar_for_id(spot_id, 100.0, spot.clone());
-    engine.begin_bar_for_id(perp_id, 200.0, perp.clone());
+    engine.begin_bar_for_id(&spot_id, 100.0, spot.clone());
+    engine.begin_bar_for_id(&perp_id, 200.0, perp.clone());
     let result = engine.run();
 
     assert_eq!(
