@@ -36,7 +36,7 @@ use axon_core::portfolio::TradeRecord;
 use axon_core::queue::EventQueue;
 use axon_core::scheduler::SimulatedClock;
 use axon_core::time::Timestamp;
-use axon_core::types::{Instrument, Price, Quantity, SpotInstrument, Symbol};
+use axon_core::types::{FutureInstrument, Instrument, Price, Quantity, SpotInstrument, Symbol};
 use tracing::trace;
 
 use crate::margin::{
@@ -813,6 +813,42 @@ pub struct BacktestEngine {
     liquidated_last_bar: HashSet<String>,
     /// 是否由 Python/驱动注册了完整 ID；旧 Rust 路径保持原保证金 label。
     has_full_instrument_ids: bool,
+    /// 显式启用的到期线性期货账本；None 时所有旧市场逐字节保持原行为。
+    future_ledger: Option<crate::future::FutureLedger>,
+    /// 期货强制减仓/交割事件（与加密 liquidation_events 分开）。
+    future_risk_events: Vec<crate::future::FutureRiskEvent>,
+    /// 内部强平/交割订单号段，避免与策略和 rebalance 订单号冲突。
+    future_internal_order_id: u64,
+    /// IF 合约 → 本引擎接受过的订单号，供最后交易日逐笔撤单。
+    future_order_ids: HashMap<String, HashSet<u64>>,
+    /// IF 合约当前原始 bar 时间（不是网格起始时钟）。
+    future_bar_timestamps: HashMap<String, Timestamp>,
+    /// 已接受但可能仍在簿中的 IF 委托风险快照。订单号同时用于向撮合器
+    /// 查询真实剩余量；这里不复制订单状态，只保存方向和最坏预估价。
+    future_pending_risks: HashMap<u64, FuturePendingRisk>,
+}
+
+#[derive(Debug, Clone)]
+struct FuturePendingRisk {
+    instrument_id: String,
+    side: Side,
+    original_quantity: f64,
+    worst_price: f64,
+}
+
+/// 压力测试用的一笔 IF 委托：当前新单与在途旧单统一成同一形状。
+#[derive(Debug, Clone, Copy)]
+struct FutureRiskOrder {
+    order_id: u64,
+    side: Side,
+    quantity: f64,
+    worst_price: f64,
+}
+
+/// 内部期货减仓/交割的审计类型；把两个静态字符串收进结构体，避免长参数列表。
+struct FutureInternalClose {
+    event_type: &'static str,
+    reason: &'static str,
 }
 
 impl std::fmt::Debug for BacktestEngine {
@@ -926,7 +962,52 @@ impl BacktestEngine {
             shortfall_count: 0,
             liquidated_last_bar: HashSet::new(),
             has_full_instrument_ids: false,
+            future_ledger: None,
+            future_risk_events: Vec::new(),
+            future_internal_order_id: 1_500_000_000,
+            future_order_ids: HashMap::new(),
+            future_bar_timestamps: HashMap::new(),
+            future_pending_risks: HashMap::new(),
         }
+    }
+
+    /// 启用到期线性期货独立账本，并注册本引擎包含的完整合约 ID。
+    /// per_symbol 模式下每个 Kernel 只注册一个合约与一份初始资金。
+    pub fn enable_future_accounting(
+        &mut self,
+        config: crate::future::FutureAccountConfig,
+        accounts: impl IntoIterator<Item = (String, FutureInstrument)>,
+    ) -> Result<(), String> {
+        let mut ledger = crate::future::FutureLedger::new(config);
+        for (instrument_id, spec) in accounts {
+            ledger.register(&instrument_id, &spec, self.config.initial_cash)?;
+        }
+        self.future_ledger = Some(ledger);
+        Ok(())
+    }
+
+    /// 期货账本只读视图。
+    pub fn future_ledger(&self) -> Option<&crate::future::FutureLedger> {
+        self.future_ledger.as_ref()
+    }
+
+    /// 期货强平/交割事件。
+    pub fn future_risk_events(&self) -> &[crate::future::FutureRiskEvent] {
+        &self.future_risk_events
+    }
+
+    /// 期货期末报告（含强平/交割事件）。
+    pub fn future_report(&self) -> Option<crate::future::FutureReport> {
+        self.future_ledger.as_ref().map(|ledger| {
+            let mut report = ledger.report(self.config.initial_cash);
+            report.risk_events = self.future_risk_events.clone();
+            report
+        })
+    }
+
+    /// 当前时钟对应的中国交易日（日线时间戳为该交易日 00:00 +08）。
+    pub fn current_trade_date(&self) -> String {
+        crate::future::trade_date_from_ns(self.config.clock.now().nanos)
     }
 
     /// 标记调用方使用完整 ID。具体 ID 随订单、bar 与目标显式传入，
@@ -1157,6 +1238,7 @@ impl BacktestEngine {
         self.bt_state
             .bar_mid_by_instrument
             .insert(instrument_id.to_string(), mid_price);
+        let is_future = matches!(&instrument, Instrument::Future(_));
         if let Some(cfg) = cfg {
             // ponytail:无效参数(no-op)与有效参数走同一路径,避免 L1 内部再判一次
             if will_clear_book {
@@ -1182,6 +1264,11 @@ impl BacktestEngine {
                 self.seed_liquidity_next_id
                     .store(new_next_id, std::sync::atomic::Ordering::Relaxed);
             }
+        }
+        // IF 新 bar 复核：清簿路径下旧委托已随盘口消失（清理快照），
+        // 非清簿路径下旧委托可能因权益/持仓变化不再可安全成交。
+        if is_future {
+            self.recheck_future_pending_on_new_bar(instrument_id, will_clear_book);
         }
         // 0.6.0 新增(Phase 2):bar 末自动 rebalance
         //   - `auto_rebalance_threshold: None` → rebalance_to_target 内部用 +∞
@@ -1265,6 +1352,12 @@ impl BacktestEngine {
                 .bar_mid_by_instrument
                 .insert(instrument_id.clone(), mid_price);
             let cfg = per_leg.get(&instrument_id).copied().or(default_cfg);
+            let clears_book = cfg.is_some()
+                && mid_price > 0.0
+                && cfg.as_ref().is_some_and(|cfg| {
+                    cfg.half_spread > 0.0 && cfg.depth_levels != 0 && cfg.size_per_level > 0.0
+                });
+            let is_future = matches!(&instrument, Instrument::Future(_));
             if let Some(cfg) = cfg
                 && mid_price > 0.0
                 && cfg.half_spread > 0.0
@@ -1292,6 +1385,9 @@ impl BacktestEngine {
                 self.seed_liquidity_next_id
                     .store(new_next_id, std::sync::atomic::Ordering::Relaxed);
             }
+            if is_future {
+                self.recheck_future_pending_on_new_bar(&instrument_id, clears_book);
+            }
         }
         // 2) 跑一次 rebalance(同单 leg begin_bar)→ funding(0.8.0 PR-B 后半修)
         //    原顺序:funding → rebalance;新顺序:rebalance → funding。
@@ -1300,6 +1396,335 @@ impl BacktestEngine {
         self.run_funding_schedule_for_bar();
         // 0.7.1 新增:bar 末采样 NAV 到 `bar_nav_curve`(末 leg mid 作为 mark fallback)
         self.sample_bar_nav(last_mid);
+    }
+
+    /// 记录 IF 当前原始 bar 时间，供成交审计使用。
+    pub fn set_future_bar_timestamp(&mut self, instrument_id: &str, timestamp: Timestamp) {
+        self.future_bar_timestamps
+            .insert(instrument_id.to_string(), timestamp);
+    }
+
+    /// IF 日终结算与风险收口。必须在当帧策略调仓之后调用：
+    /// settle → 维持保证金强平 → 最后交易日撤单/交割 → 重采样 NAV。
+    pub fn process_future_day_end(
+        &mut self,
+        // 兼容单合约直接调用：提供本次处理的默认交易日/时间。Kernel 多合约
+        // 会在每条 settlement 中传各自的原始 bar 日期，避免共用首条 bar 日期。
+        default_trade_date: &str,
+        default_timestamp_ns: i64,
+        settlements: &[(String, f64, String, i64)],
+    ) -> Result<(), String> {
+        if self.future_ledger.is_none() {
+            return Ok(());
+        }
+        let mut curve_timestamp = Timestamp::from_nanos(default_timestamp_ns);
+        for (instrument_id, settle_price, trade_date, bar_timestamp_ns) in settlements {
+            let settle_price = *settle_price;
+            let trade_date = if trade_date.is_empty() {
+                default_trade_date
+            } else {
+                trade_date.as_str()
+            };
+            let timestamp_ns = if *bar_timestamp_ns == 0 {
+                default_timestamp_ns
+            } else {
+                *bar_timestamp_ns
+            };
+            if trade_date.is_empty() {
+                return Err(format!("{instrument_id} 无法从 bar 时间戳还原中国交易日"));
+            }
+            let timestamp = Timestamp::from_nanos(timestamp_ns);
+            curve_timestamp = timestamp;
+            self.future_ledger.as_mut().expect("刚检查").settle(
+                instrument_id,
+                settle_price,
+                trade_date,
+                timestamp.nanos,
+            )?;
+            self.bt_state
+                .mark_cache
+                .insert(instrument_id.clone(), Price::from_f64(settle_price));
+
+            // 一手一手复核：首次所需手数未计平仓费，费用可能使账户仍低于
+            // 维持保证金。循环在清仓时必然终止，不为达标而反向开新仓。
+            loop {
+                let reduce_qty = self
+                    .future_ledger
+                    .as_ref()
+                    .expect("刚检查")
+                    .required_liquidation_qty(instrument_id, settle_price);
+                if reduce_qty <= 1e-12 {
+                    break;
+                }
+                self.execute_future_internal_close(
+                    instrument_id,
+                    reduce_qty,
+                    settle_price,
+                    trade_date,
+                    FutureInternalClose {
+                        event_type: "liquidation",
+                        reason: "maintenance_margin_shortfall",
+                    },
+                )?;
+                self.liquidated_last_bar.insert(instrument_id.clone());
+                if self
+                    .future_ledger
+                    .as_ref()
+                    .expect("刚检查")
+                    .account(instrument_id)
+                    .is_some_and(|account| account.position().abs() <= 1e-12)
+                {
+                    break;
+                }
+            }
+
+            let is_last_day = self
+                .future_ledger
+                .as_ref()
+                .expect("刚检查")
+                .account(instrument_id)
+                .is_some_and(|account| account.last_trade_date() == trade_date);
+            if is_last_day {
+                self.cancel_future_orders(instrument_id);
+                let position = self
+                    .future_ledger
+                    .as_ref()
+                    .expect("刚检查")
+                    .account(instrument_id)
+                    .map(|account| account.position())
+                    .unwrap_or(0.0);
+                if position.abs() > 1e-12 {
+                    self.execute_future_internal_close(
+                        instrument_id,
+                        position.abs(),
+                        settle_price,
+                        trade_date,
+                        FutureInternalClose {
+                            event_type: "delivery",
+                            reason: "last_trade_date_official_settle",
+                        },
+                    )?;
+                } else {
+                    self.future_ledger.as_mut().expect("刚检查").deliver(
+                        instrument_id,
+                        settle_price,
+                        trade_date,
+                    )?;
+                    let account = self
+                        .future_ledger
+                        .as_ref()
+                        .expect("刚交割")
+                        .account(instrument_id)
+                        .expect("刚交割");
+                    // 空仓也保留独立交割流水（quantity=0、无 fill），
+                    // 否则“已到期且无持仓”在报告里无法与尚未运行到末日区分。
+                    self.future_risk_events
+                        .push(crate::future::FutureRiskEvent {
+                            instrument_id: instrument_id.to_string(),
+                            event_type: "delivery".to_string(),
+                            trade_date: trade_date.to_string(),
+                            price: settle_price,
+                            quantity: 0.0,
+                            fee: 0.0,
+                            position_after: account.position(),
+                            equity_after: account.equity(settle_price),
+                            reason: "last_trade_date_official_settle".to_string(),
+                            ruined: account.is_ruined(),
+                            fill_id: None,
+                        });
+                }
+            }
+        }
+        self.bt_state.cash = self.future_ledger_cash_total();
+        self.sample_bar_nav(0.0);
+        let timestamp = curve_timestamp;
+        let nav = self.compute_nav(timestamp, 0.0);
+        if nav > self.bt_state.nav_peak {
+            self.bt_state.nav_peak = nav;
+        }
+        if let Some(last) = self.bt_state.equity_curve.last_mut()
+            && last.0 == timestamp
+        {
+            last.1 = nav;
+        } else {
+            self.bt_state.equity_curve.push((timestamp, nav));
+        }
+        Ok(())
+    }
+
+    fn future_instrument(&self, instrument_id: &str) -> Result<Instrument, String> {
+        if let Some(instrument) = self
+            .bt_state
+            .legs
+            .get(instrument_id)
+            .map(|leg| leg.instrument.clone())
+            .or_else(|| {
+                self.bt_state
+                    .position_states
+                    .get(instrument_id)
+                    .and_then(|pos| pos.instrument.clone())
+            })
+        {
+            return Ok(instrument);
+        }
+        self.future_ledger
+            .as_ref()
+            .and_then(|ledger| ledger.account(instrument_id))
+            .map(|account| Instrument::Future(account.spec().clone()))
+            .ok_or_else(|| format!("{instrument_id} 缺少 Future Instrument 规格"))
+    }
+
+    /// 最后交易日开始时撤销上一交易日遗留的在途挂单；日终再调用一次，
+    /// 清理当日被拒/未成交后仍可能留在簿中的订单。
+    pub fn cancel_future_orders_on_last_trade_day(
+        &mut self,
+        instrument_id: &str,
+        trade_date: &str,
+    ) {
+        let is_last_day = self
+            .future_ledger
+            .as_ref()
+            .and_then(|ledger| ledger.account(instrument_id))
+            .is_some_and(|account| account.last_trade_date() == trade_date);
+        if is_last_day {
+            self.cancel_future_orders(instrument_id);
+        }
+    }
+
+    fn cancel_future_orders(&mut self, instrument_id: &str) {
+        let order_ids: Vec<u64> = self
+            .future_order_ids
+            .get(instrument_id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        let mut cancelled = 0usize;
+        for order_id in order_ids {
+            if self.config.matching_engine.cancel(order_id) {
+                cancelled += 1;
+                self.stats.orders_cancelled += 1;
+            }
+            // 确认终结才释放风险快照与在途登记；撤单失败且仍有剩余量时
+            // 保留保证金占用预估，与 A 股预留释放同一原则。
+            if self.config.matching_engine.active_order_remaining(order_id) == Some(0.0) {
+                self.release_future_pending(order_id, instrument_id);
+            }
+        }
+        tracing::info!(%instrument_id, cancelled, "最后交易日撤销未成交挂单");
+    }
+
+    fn execute_future_internal_close(
+        &mut self,
+        instrument_id: &str,
+        quantity: f64,
+        price: f64,
+        trade_date: &str,
+        close: FutureInternalClose,
+    ) -> Result<(), String> {
+        let instrument = self.future_instrument(instrument_id)?;
+        let position = self
+            .future_ledger
+            .as_ref()
+            .expect("刚检查")
+            .account(instrument_id)
+            .map(|account| account.position())
+            .ok_or_else(|| format!("{instrument_id} 期货账户不存在"))?;
+        if position.abs() <= 1e-12 {
+            return Ok(());
+        }
+        let side = if position > 0.0 {
+            Side::Sell
+        } else {
+            Side::Buy
+        };
+        let order_id = self.future_internal_order_id;
+        self.future_internal_order_id += 1;
+        let fill = crate::matching::MatchFill {
+            fill_id: order_id,
+            taker_order_id: order_id,
+            maker_order_id: order_id,
+            price: Price::from_f64(price),
+            quantity: Quantity::from_f64(quantity),
+            taker_side: side,
+            timestamp: self.config.clock.now(),
+        };
+        let fill_id = self.bt_state.fills_detail.len() as u32;
+        let before_fee = self
+            .future_ledger
+            .as_ref()
+            .expect("刚检查")
+            .account(instrument_id)
+            .map(|account| account.total_fees())
+            .unwrap_or(0.0);
+        // 内部成交绕过盘口和开仓保证金，但仍走统一持仓/成交审计。
+        // 交割单在账本内直接使用 delivery 费率，不能事后只改 risk event。
+        self.apply_internal_future_fill(
+            instrument_id,
+            &instrument,
+            side,
+            &fill,
+            close.event_type == "delivery",
+        );
+        let after_fee = self
+            .future_ledger
+            .as_ref()
+            .expect("刚检查")
+            .account(instrument_id)
+            .map(|account| account.total_fees())
+            .unwrap_or(0.0);
+        let mut event = crate::future::FutureRiskEvent {
+            instrument_id: instrument_id.to_string(),
+            event_type: close.event_type.to_string(),
+            trade_date: trade_date.to_string(),
+            price,
+            quantity,
+            fee: after_fee - before_fee,
+            position_after: 0.0,
+            equity_after: 0.0,
+            reason: close.reason.to_string(),
+            ruined: false,
+            fill_id: Some(fill_id),
+        };
+        if close.event_type == "delivery" {
+            // 成交时已直接按交割费率记账；这里只推进终态，不再回补费用，
+            // 否则 fee_accumulator / TradeRecord 与期货账本会产生差额。
+            self.future_ledger
+                .as_mut()
+                .expect("刚检查")
+                .mark_delivered(instrument_id)?;
+        }
+        let account = self
+            .future_ledger
+            .as_ref()
+            .expect("刚检查")
+            .account(instrument_id)
+            .expect("刚成交");
+        event.position_after = account.position();
+        event.equity_after = account.equity(price);
+        event.ruined = account.is_ruined();
+        self.future_risk_events.push(event);
+        self.sync_future_position_state(instrument_id, &instrument);
+        Ok(())
+    }
+
+    /// 强平/交割后把通用持仓快照同步为账本真实持仓。
+    fn sync_future_position_state(&mut self, instrument_id: &str, instrument: &Instrument) {
+        let quantity = self
+            .future_ledger
+            .as_ref()
+            .and_then(|ledger| ledger.account(instrument_id))
+            .map(|account| account.position())
+            .unwrap_or(0.0);
+        if let Some(pos) = self.bt_state.position_states.get_mut(instrument_id) {
+            pos.quantity = quantity;
+            if quantity.abs() <= 1e-12 {
+                pos.avg_cost = 0.0;
+                pos.entry_price = 0.0;
+                pos.side = None;
+            }
+            pos.instrument = Some(instrument.clone());
+        }
     }
 
     /// 0.7.1 新增:bar 末采样 NAV 推入 `bar_nav_curve`
@@ -1855,6 +2280,20 @@ impl BacktestEngine {
                             "A 股撤单未确认终结，继续保留订单的现金/可卖数量预留"
                         );
                     }
+                } else if let Some(risk) = self.future_pending_risks.get(&order_id).cloned() {
+                    // IF 委托撤单与 A 股同一原则：确认终结才释放保证金占用预估。
+                    let cancelled = self.config.matching_engine.cancel(order_id);
+                    let remaining = self.config.matching_engine.active_order_remaining(order_id);
+                    if remaining == Some(0.0) {
+                        self.release_future_pending(order_id, &risk.instrument_id);
+                    } else {
+                        tracing::warn!(
+                            order_id,
+                            cancelled,
+                            ?remaining,
+                            "IF 撤单未确认终结，继续保留保证金占用预估"
+                        );
+                    }
                 }
             }
             OrderAction::Modified { .. } => {
@@ -1886,9 +2325,19 @@ impl BacktestEngine {
         // 守门、预留和成交账务必须使用同一个路由主键。
         order.instrument_id = instrument_id.clone();
         let side = order.side;
+        let order_id = order.id;
 
         if self.reject_invalid_equity_order(&instrument_id, &order) {
             return;
+        }
+        if self.reject_invalid_future_order(&instrument_id, &order) {
+            return;
+        }
+        if self.future_ledger.is_some() {
+            self.future_order_ids
+                .entry(instrument_id.clone())
+                .or_default()
+                .insert(order.id);
         }
         let buy_unit_cost =
             if matches!(instrument, Instrument::Equity(_)) && matches!(side, Side::Buy) {
@@ -1937,6 +2386,16 @@ impl BacktestEngine {
             // 无 fill 且未挂簿 ⇒ rejected
             (true, false) => {
                 self.stats.orders_rejected += 1;
+            }
+        }
+        // IF 委托终结（完全成交、被撮合器拒绝）后立即释放风险快照，
+        // 避免被当成仍在途的保证金占用反复扣减预算。
+        if self.future_ledger.is_some() {
+            let finished = self.config.matching_engine.active_order_remaining(order_id)
+                == Some(0.0)
+                || (!added_to_book && result.fills.is_empty());
+            if finished {
+                self.release_future_pending(order_id, &instrument_id);
             }
         }
     }
@@ -2024,6 +2483,315 @@ impl BacktestEngine {
             }
         }
         false
+    }
+
+    /// IF 订单唯一守门点：整手、tick、到期禁开仓、穿仓冻结、在途合计与保证金。
+    /// 市价单必须能在当前盘口找到足够深度，否则拒绝；不留 bar 价兜底。
+    fn reject_invalid_future_order(&mut self, instrument_id: &str, order: &Order) -> bool {
+        if self.future_ledger.is_none() {
+            return false;
+        }
+        if !matches!(order.instrument, Instrument::Future(_)) {
+            self.stats.orders_rejected += 1;
+            tracing::error!(%instrument_id, "期货账本不能与非 Future 订单混用");
+            return true;
+        }
+        let limit_price = order.order_type.limit_price().map(|price| price.as_f64());
+        if let Some(ledger) = &self.future_ledger
+            && let Err(error) =
+                ledger.validate_order(instrument_id, order.quantity.as_f64(), limit_price)
+        {
+            self.stats.orders_rejected += 1;
+            tracing::warn!(%instrument_id, %error, "IF 订单数量/价格非法");
+            return true;
+        }
+        if self
+            .future_order_ids
+            .get(instrument_id)
+            .is_some_and(|ids| ids.contains(&order.id))
+        {
+            return false;
+        }
+        let Some(trade_date) = self.future_trade_date(instrument_id) else {
+            return true;
+        };
+        let Some(worst_price) = self.future_worst_fill_price(
+            instrument_id,
+            order.side,
+            order.quantity.as_f64(),
+            limit_price,
+        ) else {
+            self.stats.orders_rejected += 1;
+            tracing::warn!(%instrument_id, order_id = order.id, "无法确认 IF 市价单最坏成交价，拒绝放行");
+            return true;
+        };
+        let result = self.check_future_order_against_pending(
+            instrument_id,
+            order.side,
+            order.quantity.as_f64(),
+            worst_price,
+            &trade_date,
+        );
+        match result {
+            Ok(()) => {
+                self.future_pending_risks.insert(
+                    order.id,
+                    FuturePendingRisk {
+                        instrument_id: instrument_id.to_string(),
+                        side: order.side,
+                        original_quantity: order.quantity.as_f64(),
+                        worst_price,
+                    },
+                );
+                false
+            }
+            Err(error) => {
+                self.stats.orders_rejected += 1;
+                tracing::warn!(%instrument_id, %error, "IF 订单被期货守门拒绝");
+                true
+            }
+        }
+    }
+
+    fn future_trade_date(&self, instrument_id: &str) -> Option<String> {
+        self.future_ledger.as_ref()?;
+        Some(
+            self.future_bar_timestamps
+                .get(instrument_id)
+                .map(|timestamp| crate::future::trade_date_from_ns(timestamp.nanos))
+                .unwrap_or_else(|| self.current_trade_date()),
+        )
+    }
+
+    /// 估算委托的最坏风险成交价；保证金与费用都随名义价值上升，取最高价。
+    ///
+    /// - 买限价：成交价不可能高于限价，按限价预留；
+    /// - 卖限价：可能被更高的买价击中，按 max(限价, 盘口最优买价) 预留，
+    ///   跨日价格变化由新 bar 复核和日终强平兜底；
+    /// - 市价单：按盘口逐档吃到委托量，取被吃到的最高档价；深度不足时
+    ///   返回 None，调用方拒绝，禁止用 bar 价假装预算足够。
+    fn future_worst_fill_price(
+        &self,
+        instrument_id: &str,
+        side: Side,
+        quantity: f64,
+        limit_price: Option<f64>,
+    ) -> Option<f64> {
+        let (mut bids, mut asks) = self
+            .config
+            .matching_engine
+            .depth_for_id(instrument_id, 10_000);
+        // depth_for_id 的排序约定不统一，这里自行排序：买吃卖盘（升序，
+        // 最优在前），卖吃买盘（降序，最优在前）。
+        asks.sort_by_key(|level| level.price);
+        bids.sort_by_key(|level| std::cmp::Reverse(level.price));
+        let levels = if side == Side::Buy { &asks } else { &bids };
+        let mut risk_price = 0.0f64;
+        let mut remaining = quantity;
+        for level in levels {
+            let level_quantity = level.quantity.as_f64();
+            if level_quantity <= 0.0 {
+                continue;
+            }
+            let filled = remaining.min(level_quantity);
+            if filled > 0.0 {
+                // 买卖两侧都取被吃到的最高价：保证金和费用随名义价值增加。
+                risk_price = risk_price.max(level.price.as_f64());
+                remaining -= filled;
+            }
+            if remaining <= 1e-9 {
+                break;
+            }
+        }
+        if let Some(price) = limit_price {
+            // 限价单是保底风险价；市价部分吃到的更高价也要计入。
+            return Some(risk_price.max(price));
+        }
+        (remaining <= 1e-9 && risk_price > 0.0).then_some(risk_price)
+    }
+
+    /// 把当前委托与同合约在途委托合并，检查所有可能的成交顺序。
+    ///
+    /// 净持仓的极值只可能出现在“所有买单先成交”或“所有卖单先成交”两个
+    /// 端点，因此分别跑这两个顺序即可，不需要枚举全部排列。撮合器明确返回
+    /// 剩余 0 的委托已终结；无法查询时按原始数量保守保留。
+    fn check_future_order_against_pending(
+        &self,
+        instrument_id: &str,
+        side: Side,
+        quantity: f64,
+        worst_price: f64,
+        trade_date: &str,
+    ) -> Result<(), String> {
+        let mut orders = self.active_future_risk_orders(instrument_id);
+        orders.push(FutureRiskOrder {
+            order_id: u64::MAX,
+            side,
+            quantity,
+            worst_price,
+        });
+        self.check_future_risk_sequence(instrument_id, trade_date, &orders, Side::Buy)?;
+        self.check_future_risk_sequence(instrument_id, trade_date, &orders, Side::Sell)
+    }
+
+    fn active_future_risk_orders(&self, instrument_id: &str) -> Vec<FutureRiskOrder> {
+        self.future_pending_risks
+            .iter()
+            .filter(|(_, risk)| risk.instrument_id == instrument_id)
+            .filter_map(|(order_id, risk)| {
+                let quantity = self
+                    .config
+                    .matching_engine
+                    .active_order_remaining(*order_id)
+                    .unwrap_or(risk.original_quantity);
+                (quantity > 1e-9).then_some(FutureRiskOrder {
+                    order_id: *order_id,
+                    side: risk.side,
+                    quantity,
+                    worst_price: risk.worst_price,
+                })
+            })
+            .collect()
+    }
+
+    fn check_future_risk_sequence(
+        &self,
+        instrument_id: &str,
+        trade_date: &str,
+        orders: &[FutureRiskOrder],
+        first_side: Side,
+    ) -> Result<(), String> {
+        let ledger = self.future_ledger.as_ref().expect("刚检查 IF 账本");
+        let account = ledger
+            .account(instrument_id)
+            .ok_or_else(|| format!("{instrument_id} 未注册期货账本"))?;
+        let mark = self
+            .bt_state
+            .bar_mid_by_instrument
+            .get(instrument_id)
+            .copied()
+            .unwrap_or_else(|| orders[0].worst_price);
+        let multiplier = account.spec().multiplier;
+        let mut sequence = orders.to_vec();
+        sequence.sort_by_key(|order| {
+            let side_rank = if order.side == first_side { 0 } else { 1 };
+            (side_rank, order.order_id)
+        });
+        let mut position = account.position();
+        // 先统一折算到最新 bar 价，再逐笔移动到最坏成交价。这样平仓的
+        // 已实现盈亏和新开仓的浮盈只计一次，保证金始终针对虚拟净持仓。
+        let mut equity_at_mark = account.equity(mark);
+        for order in sequence {
+            let signed = if order.side == Side::Buy {
+                order.quantity
+            } else {
+                -order.quantity
+            };
+            let equity_at_fill =
+                equity_at_mark + position * (order.worst_price - mark) * multiplier;
+            let fee = ledger.check_order_at_position(
+                instrument_id,
+                order.side,
+                order.worst_price,
+                order.quantity,
+                position,
+                equity_at_fill,
+                trade_date,
+            )?;
+            let closes = position != 0.0 && position.signum() != signed.signum();
+            let opens = !closes || signed.abs() > position.abs();
+            equity_at_mark += signed * (mark - order.worst_price) * multiplier - fee;
+            position += signed;
+            if opens {
+                // 成交价检查之外，再检查回到最新 bar 价后的初始保证金。
+                let margin_at_mark =
+                    position.abs() * mark * multiplier * ledger.config().margin_rate;
+                if margin_at_mark > equity_at_mark + 1e-6 {
+                    return Err(format!(
+                        "{instrument_id} 按最新 bar 价计算的保证金不足：{margin_at_mark:.2} > 压力后权益 {equity_at_mark:.2}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 在途 IF 快照是否已终结。撮合器确认剩余 0 即终结；清簿后查不到的
+    /// 订单随盘口一起消失；非清簿场景查不到按未知处理，不能当成终结。
+    fn future_pending_dead(&self, order_id: u64, book_cleared: bool) -> bool {
+        match self.config.matching_engine.active_order_remaining(order_id) {
+            Some(remaining) => remaining <= 1e-9,
+            None => book_cleared,
+        }
+    }
+
+    /// 释放单张 IF 委托的风险快照与在途登记。
+    fn release_future_pending(&mut self, order_id: u64, instrument_id: &str) {
+        self.future_pending_risks.remove(&order_id);
+        if let Some(ids) = self.future_order_ids.get_mut(instrument_id) {
+            ids.remove(&order_id);
+        }
+    }
+
+    /// 新 bar 开始时复核该合约仍在簿的 IF 委托：持仓/权益已变化时，撤掉
+    /// 单独成交也会超保证金的旧单，并清理已终结订单的风险快照。
+    ///
+    /// ponytail:逐单独立复核——多张旧单组合超限但各自合法时，由新单
+    /// 提交时的合并检查兜底；升级路径是这里也跑合并序列。
+    fn recheck_future_pending_on_new_bar(&mut self, instrument_id: &str, book_cleared: bool) {
+        if self.future_ledger.is_none() {
+            return;
+        }
+        let dead: Vec<u64> = self
+            .future_pending_risks
+            .keys()
+            .copied()
+            .filter(|id| self.future_pending_dead(*id, book_cleared))
+            .collect();
+        for order_id in dead {
+            self.release_future_pending(order_id, instrument_id);
+        }
+        let Some(trade_date) = self.future_trade_date(instrument_id) else {
+            return;
+        };
+        let failing: Vec<u64> = self
+            .active_future_risk_orders(instrument_id)
+            .into_iter()
+            .filter(|order| {
+                self.check_future_risk_sequence(
+                    instrument_id,
+                    &trade_date,
+                    std::slice::from_ref(order),
+                    order.side,
+                )
+                .is_err()
+            })
+            .map(|order| order.order_id)
+            .collect();
+        for order_id in failing {
+            let cancelled = self.config.matching_engine.cancel(order_id);
+            if cancelled {
+                self.stats.orders_cancelled += 1;
+            }
+            // 撤单未确认终结（自定义撮合器忽略 cancel）时保留快照继续占用
+            // 预算，不能凭空释放保证金占用。
+            if self.config.matching_engine.active_order_remaining(order_id) == Some(0.0) {
+                self.release_future_pending(order_id, instrument_id);
+                tracing::info!(
+                    %instrument_id,
+                    order_id,
+                    cancelled,
+                    "新 bar 复核撤销单独成交即超保证金的旧挂单"
+                );
+            } else {
+                tracing::warn!(
+                    %instrument_id,
+                    order_id,
+                    cancelled,
+                    "新 bar 复核撤单未确认终结，保留保证金占用预估"
+                );
+            }
+        }
     }
 
     /// 只释放撮合器明确确认已无剩余量的 A 股订单预留。
@@ -2264,6 +3032,28 @@ impl BacktestEngine {
         side: Side,
         fill: &crate::matching::MatchFill,
     ) {
+        self.apply_fill_with_future_delivery(instrument_id, instrument, side, fill, false);
+    }
+
+    fn apply_internal_future_fill(
+        &mut self,
+        instrument_id: &str,
+        instrument: &Instrument,
+        side: Side,
+        fill: &crate::matching::MatchFill,
+        delivery: bool,
+    ) {
+        self.apply_fill_with_future_delivery(instrument_id, instrument, side, fill, delivery);
+    }
+
+    fn apply_fill_with_future_delivery(
+        &mut self,
+        instrument_id: &str,
+        instrument: &Instrument,
+        side: Side,
+        fill: &crate::matching::MatchFill,
+        future_delivery: bool,
+    ) {
         let rate = self.config.fee_config.taker_rate;
         let sell_extra = self.config.fee_config.sell_extra_rate.unwrap_or(0.0);
         let buy_extra = self.config.fee_config.buy_extra_rate.unwrap_or(0.0);
@@ -2271,7 +3061,14 @@ impl BacktestEngine {
             Side::Sell => rate + sell_extra,
             Side::Buy => rate + buy_extra,
         };
-        self.apply_fill_with_fee_for_id(instrument_id, instrument, side, fill, effective_rate);
+        self.apply_fill_with_fee_for_id(
+            instrument_id,
+            instrument,
+            side,
+            fill,
+            effective_rate,
+            future_delivery,
+        );
 
         // 股票限价单可能作为 maker 被后续 taker 击中。撮合器只返回 taker
         // 视角的 fill，但 maker 的现金/持仓同样必须变化；seed 流动性不在
@@ -2296,6 +3093,7 @@ impl BacktestEngine {
                 maker_side,
                 fill,
                 maker_rate,
+                false,
             );
             // 同一笔撮合现在对应策略两个订单的两条账务记录，成交计数与
             // fills_detail 保持一致；seed 对手盘不会走到这里。
@@ -2345,9 +3143,40 @@ impl BacktestEngine {
         side: Side,
         fill: &crate::matching::MatchFill,
         fee_rate: f64,
+        future_delivery: bool,
     ) {
         let fill_price = fill.price.as_f64();
         let fill_qty = fill.quantity.as_f64();
+        let timestamp = self.config.clock.now();
+        // IF 的订单日期与成交批次必须使用当前合约原始 bar 时间；网格时钟
+        // 在 1d 路径会回退一天，导致最后交易日禁开仓与平今费率判错。
+        let future_trade_date = self
+            .future_bar_timestamps
+            .get(instrument_id)
+            .map(|bar_timestamp| crate::future::trade_date_from_ns(bar_timestamp.nanos));
+        // IF 先在独立 FIFO 账本完成现金结算，再复用下方统一成交审计和
+        // 六状态持仓机。旧市场不触碰这个分支。
+        let future_outcome = if let Some(future_ledger) = self.future_ledger.as_mut() {
+            let trade_date = future_trade_date
+                .unwrap_or_else(|| crate::future::trade_date_from_ns(timestamp.nanos));
+            let outcome = future_ledger
+                .apply_fill_with_fee_mode(
+                    instrument_id,
+                    side,
+                    fill_price,
+                    fill_qty,
+                    &trade_date,
+                    future_delivery,
+                )
+                .unwrap_or_else(|error| {
+                    // 订单入口已校验；到这里失败说明账本状态或上游数据破坏了不变量。
+                    // 不能把期货成交静默改成现货现金流，因此直接中止本轮记账。
+                    panic!("期货成交记账失败 {instrument_id}: {error}")
+                });
+            Some(outcome)
+        } else {
+            None
+        };
         // A 股 T+1：买入成交计入当日锁定，下一交易日 begin_bar 才释放。
         // 卖出已在 handle_submit 按可卖数量拦截，这里只记买入。
         if matches!(instrument, Instrument::Equity(e) if e.t_plus_one) && matches!(side, Side::Buy)
@@ -2361,19 +3190,34 @@ impl BacktestEngine {
         // 成交/持仓/NAV 的审计时间统一用模拟时钟（= 当前 bar 的事件时间）。
         // fill.timestamp 是订单 created_at(Timestamp::now() 墙上时钟)，
         // 回测中所有订单几乎同一瞬间创建，直接使用会让成交记录全部记成回测运行时刻。
-        let timestamp = self.config.clock.now();
+        let timestamp = if self.future_ledger.is_some() {
+            self.future_bar_timestamps
+                .get(instrument_id)
+                .copied()
+                .unwrap_or_else(|| self.config.clock.now())
+        } else {
+            self.config.clock.now()
+        };
 
         // ── 1. 现金 + 手续费 ────────────────────────────
         let notional = fill_price * fill_qty;
-        // A 股费用按分（0.01 CNY）逐笔四舍五入；其他市场保留原 f64 连续计费，
-        // 避免改变加密 parity。引擎账本仍是 f64，这里只收口最小货币单位。
-        let fee = if matches!(instrument, Instrument::Equity(_)) {
+        // IF 已在独立账本按今昨仓分别计费，不能再按旧 fee_rate 收一次。
+        let fee = if let Some(outcome) = &future_outcome {
+            outcome.fee
+        } else if matches!(instrument, Instrument::Equity(_)) {
             (notional * fee_rate * 100.0).round() / 100.0
         } else {
             notional * fee_rate
         };
         self.bt_state.fee_accumulator += fee;
-        if self.is_margined_for_id(instrument_id, instrument) {
+        if future_outcome.is_some() {
+            // 通用指标的 record_trade 只在平仓归因时调用；期货开仓费必须在
+            // 这里单独计入，否则 total_fees 会漏掉所有开仓手续费。
+            self.bt_state.trading_metrics.record_fee((fee * 1e6) as i64);
+            // 现金已由 FutureLedger 按结算基准差额和今昨费用更新；
+            // 旧现货名义本金与 Swap Δrealized_pnl 都不能再动 cash。
+            self.bt_state.cash = self.future_ledger_cash_total();
+        } else if self.is_margined_for_id(instrument_id, instrument) {
             // 保证金模式不搬名义：持仓的合约价值由保证金/权益口径承担，不占自由余额。
             // 开仓/加仓这里只扣手续费；平仓的已实现盈亏在下方 6 状态机算完后
             // 统一按 Δrealized_pnl 记回 cash（开仓时为 0，不影响）。
@@ -2464,6 +3308,8 @@ impl BacktestEngine {
         pos.instrument = Some(instrument.clone());
         let p = pos.quantity;
         let n = signed_qty;
+        // 期货费用已在每笔 fill 后计入指标；平仓归因只记 PnL，不能重复计费。
+        let attribution_fee = if future_outcome.is_some() { 0.0 } else { fee };
 
         match (p, n) {
             // (1) 全新开仓
@@ -2494,11 +3340,14 @@ impl BacktestEngine {
                 // 读后清空：这批开仓 fill 归属本笔平仓 trade
                 let entry_fill_ids = std::mem::take(&mut pos.open_fill_ids);
                 let close_qty = p.abs();
-                let this_pnl = (fill_price - pos.avg_cost) * close_qty * p.signum();
+                let this_pnl = future_outcome
+                    .as_ref()
+                    .map(|outcome| outcome.realized_trade_pnl)
+                    .unwrap_or_else(|| (fill_price - pos.avg_cost) * close_qty * p.signum());
                 pos.realized_pnl += this_pnl;
                 self.bt_state
                     .trading_metrics
-                    .record_trade((this_pnl * 1e6) as i64, (fee * 1e6) as i64);
+                    .record_trade((this_pnl * 1e6) as i64, (attribution_fee * 1e6) as i64);
                 // 开仓均价/时间必须在清仓前读取(avg_cost 会被置 0)
                 let entry_price = (pos.avg_cost * 1e6) as i64;
                 let entry_time_ns = pos.entry_time_ns;
@@ -2553,11 +3402,14 @@ impl BacktestEngine {
             // 终态 `pos.quantity = p + n`,方向同 n,幅值 = |p| - |n|。
             (p, n) if p.signum() != n.signum() && n.abs() < p.abs() => {
                 let close_qty = n.abs();
-                let this_pnl = (fill_price - pos.avg_cost) * close_qty * p.signum();
+                let this_pnl = future_outcome
+                    .as_ref()
+                    .map(|outcome| outcome.realized_trade_pnl)
+                    .unwrap_or_else(|| (fill_price - pos.avg_cost) * close_qty * p.signum());
                 pos.realized_pnl += this_pnl;
                 self.bt_state
                     .trading_metrics
-                    .record_trade((this_pnl * 1e6) as i64, (fee * 1e6) as i64);
+                    .record_trade((this_pnl * 1e6) as i64, (attribution_fee * 1e6) as i64);
                 // FLAT_TO_FLAT:不 push TradeRecord,只累积
                 pos.pending_close_fills.push(fill_id);
                 pos.cumulative_close_qty += close_qty;
@@ -2572,11 +3424,14 @@ impl BacktestEngine {
                 // 旧仓的开仓 fill 归属本笔旧 trade；本次 fill 同时充当新仓开仓 fill
                 let old_fill_ids = std::mem::take(&mut pos.open_fill_ids);
                 let close_qty = p.abs();
-                let this_pnl = (fill_price - pos.avg_cost) * close_qty * p.signum();
+                let this_pnl = future_outcome
+                    .as_ref()
+                    .map(|outcome| outcome.realized_trade_pnl)
+                    .unwrap_or_else(|| (fill_price - pos.avg_cost) * close_qty * p.signum());
                 pos.realized_pnl += this_pnl;
                 self.bt_state
                     .trading_metrics
-                    .record_trade((this_pnl * 1e6) as i64, (fee * 1e6) as i64);
+                    .record_trade((this_pnl * 1e6) as i64, (attribution_fee * 1e6) as i64);
                 // 反手:平掉旧仓的开仓均价/时间取自旧持仓(反手后会被新仓覆盖)
                 let entry_price = (pos.avg_cost * 1e6) as i64;
                 let entry_time_ns = pos.entry_time_ns;
@@ -2628,7 +3483,7 @@ impl BacktestEngine {
             _ => {}
         }
 
-        if self.is_margined_for_id(instrument_id, instrument) {
+        if future_outcome.is_none() && self.is_margined_for_id(instrument_id, instrument) {
             let realized_after = self
                 .bt_state
                 .position_states
@@ -2744,6 +3599,29 @@ impl BacktestEngine {
     /// - 既无 mark 也无 fallback 的 instrument 用其 `avg_cost` 占位(避免
     ///   没 mark 时 NAV 看起来是 0,误导回测)
     pub fn compute_nav(&self, _timestamp: Timestamp, fallback_mark: f64) -> f64 {
+        if let Some(ledger) = &self.future_ledger {
+            // 同批只允许期货；各合约用自己的 mark，缺失时才回退到本次成交价。
+            return ledger
+                .accounts()
+                .iter()
+                .map(|(instrument_id, account)| {
+                    let mark = self
+                        .bt_state
+                        .mark_cache
+                        .get(instrument_id)
+                        .map(|value| value.as_f64())
+                        .or_else(|| {
+                            self.bt_state
+                                .bar_mid_by_instrument
+                                .get(instrument_id)
+                                .copied()
+                        })
+                        .filter(|value| *value > 0.0)
+                        .unwrap_or(fallback_mark);
+                    account.equity(mark)
+                })
+                .sum();
+        }
         // 分段估值：
         // - 保证金品种只计浮盈亏（名义由保证金账本承担，不再占 cash）
         // - 其余品种保持旧式 `qty × mark` 市值估值
@@ -2777,6 +3655,19 @@ impl BacktestEngine {
         self.bt_state.cash + isolated_total + margined_value + legacy_value
     }
 
+    fn future_ledger_cash_total(&self) -> f64 {
+        self.future_ledger
+            .as_ref()
+            .map(|ledger| {
+                ledger
+                    .accounts()
+                    .values()
+                    .map(|account| account.cash())
+                    .sum()
+            })
+            .unwrap_or(self.bt_state.cash)
+    }
+
     /// 当前 NAV(供内核在 bar 边界填 `HostCtx.equity`)
     ///
     /// 只读查询:不写 `equity_curve` / `nav_peak` / `bar_nav_curve`,不改变任何
@@ -2803,6 +3694,13 @@ impl BacktestEngine {
     /// 这里同样加回 `Σ isolated`:否则逐仓划转会让 balance 凭空少一截,
     /// `nav - balance` 的恒等式立刻被破坏。空账本时结果与旧公式逐位一致。
     fn compute_balance(&self) -> f64 {
+        if let Some(ledger) = &self.future_ledger {
+            return ledger
+                .accounts()
+                .values()
+                .map(|account| account.cash())
+                .sum();
+        }
         // balance = NAV − 浮盈亏（两种账务模式等价）：
         // 保证金模式下 NAV 只含浮盈亏，减掉后回到"已实现口径"；
         // 非保证金模式下 NAV = cash + Σ qty×mark，减掉浮盈亏即 Σ qty×avg_cost。
@@ -3083,7 +3981,7 @@ impl BacktestEngine {
             self.stats.orders_accepted += 1;
             self.stats.fills += 1;
             self.stats.total_pnl += fill_pnl_delta(fill);
-            self.apply_fill_with_fee_for_id(instrument_id, instrument, side, fill, fee_rate);
+            self.apply_fill_with_fee_for_id(instrument_id, instrument, side, fill, fee_rate, false);
             filled += 1;
         }
         filled
@@ -3530,6 +4428,15 @@ impl BacktestEngine {
             if self.reject_invalid_equity_order(&account_id, &order) {
                 continue;
             }
+            if self.reject_invalid_future_order(&account_id, &order) {
+                continue;
+            }
+            if self.future_ledger.is_some() {
+                self.future_order_ids
+                    .entry(account_id.clone())
+                    .or_default()
+                    .insert(order.id);
+            }
             let buy_unit_cost =
                 if matches!(instrument, Instrument::Equity(_)) && matches!(side, Side::Buy) {
                     let fee_rate = self.config.fee_config.taker_rate
@@ -3819,6 +4726,9 @@ fn instrument_key(inst: &Instrument) -> String {
         Instrument::Swap(s) => format!("{}/{}", s.base.as_str(), s.quote.as_str()),
         // 股票以证券代码为资产键，CNY 为结算币种
         Instrument::Equity(e) => format!("{}/{}", e.symbol.as_str(), e.currency.as_str()),
+        Instrument::Future(future) => {
+            format!("{}/{}", future.symbol.as_str(), future.currency.as_str())
+        }
     }
 }
 
@@ -3864,6 +4774,7 @@ fn instrument_order_key(inst: &Instrument) -> (String, u8) {
         Instrument::Spot(_) => 0,
         Instrument::Swap(_) => 1,
         Instrument::Equity(_) => 2,
+        Instrument::Future(_) => 3,
     };
     (instrument_key(inst), variant_rank)
 }
@@ -3898,7 +4809,7 @@ mod tests {
     use axon_core::market::Side;
     use axon_core::order::{OrderType, TimeInForce};
     use axon_core::time::Timestamp;
-    use axon_core::types::{EquityInstrument, Price, Quantity, Symbol};
+    use axon_core::types::{EquityInstrument, FutureInstrument, Price, Quantity, Symbol};
 
     use crate::matching::{L1MatchingEngine, OrderBookLevel, SubmitResult};
 
@@ -5323,6 +6234,7 @@ mod tests {
             Instrument::Spot(s) => (s.base.clone(), s.quote.clone()),
             Instrument::Swap(s) => (s.base.clone(), s.quote.clone()),
             Instrument::Equity(e) => (e.symbol.clone(), e.currency.clone()),
+            Instrument::Future(future) => (future.symbol.clone(), future.currency.clone()),
         };
         q.push(b.order(
             Timestamp::from_nanos(0),
@@ -5357,6 +6269,9 @@ mod tests {
             }
             Instrument::Equity(_) => {
                 panic!("push_perp_buy 需要 swap instrument,收到 equity")
+            }
+            Instrument::Future(_) => {
+                panic!("push_perp_buy 需要 swap instrument,收到 future")
             }
         };
         q.push(b.order(
@@ -8396,5 +9311,473 @@ mod tests {
             .expect("应有 bar NAV 曲线")
             .1;
         assert!((last_curve_nav - result.final_nav).abs() < 1e-8);
+    }
+
+    // ─── CFFEX IF：订单日期、末日撤单与强平收敛 ─────────────────────
+
+    const IF_ID: &str = "IF2512.CFFEX";
+    const IF_LAST_DAY: &str = "2025-12-19";
+    const IF_PREV_DAY_NS: i64 = 1_765_814_400_000_000_000; // 2025-12-16 00:00 +08:00
+
+    fn if_instrument(last_trade_date: &str) -> FutureInstrument {
+        FutureInstrument {
+            symbol: Symbol::from("IF2512"),
+            currency: Symbol::from("CNY"),
+            multiplier: 300.0,
+            lot_size: 1.0,
+            price_tick: 0.2,
+            last_trade_date: last_trade_date.to_string(),
+        }
+    }
+
+    fn if_engine(initial_cash: f64, last_trade_date: &str) -> BacktestEngine {
+        if_engine_with_account_config(
+            initial_cash,
+            last_trade_date,
+            crate::future::FutureAccountConfig::default(),
+        )
+    }
+
+    fn if_engine_with_account_config(
+        initial_cash: f64,
+        last_trade_date: &str,
+        account_config: crate::future::FutureAccountConfig,
+    ) -> BacktestEngine {
+        let mut config = simple_config();
+        config.initial_cash = initial_cash;
+        let mut engine = BacktestEngine::new(config, EventQueue::new());
+        let future = if_instrument(last_trade_date);
+        let instrument = Instrument::Future(future.clone());
+        engine
+            .enable_future_accounting(account_config, [(IF_ID.to_string(), future)])
+            .expect("注册 IF 账本");
+        engine
+            .with_seed_liquidity_for_id(IF_ID, 0.0, 1, 100.0)
+            .begin_bar_for_id(IF_ID, 4000.0, instrument);
+        // 与 Kernel 每帧写入的原始 bar 时间一致，避免使用早一天的网格时钟。
+        engine.set_future_bar_timestamp(IF_ID, Timestamp::from_nanos(IF_PREV_DAY_NS));
+        engine
+    }
+
+    fn submit_if_limit(engine: &mut BacktestEngine, id: u64, side: Side, price: f64, qty: f64) {
+        let mut order = Order::future(
+            id,
+            if_instrument(IF_LAST_DAY),
+            side,
+            OrderType::Limit {
+                price: Price::from_f64(price),
+            },
+            Quantity::from_f64(qty),
+            TimeInForce::GTC,
+        );
+        order.instrument_id = IF_ID.to_string();
+        engine.handle_submit(order);
+    }
+
+    #[test]
+    fn if_last_day_rejects_open_and_cancels_previous_day_order() {
+        let mut engine = if_engine(2_000_000.0, IF_LAST_DAY);
+        // 上一交易日的远离盘口买单留在簿中。
+        submit_if_limit(&mut engine, 71, Side::Buy, 3500.0, 1.0);
+        assert_eq!(engine.stats.orders_accepted, 1);
+        assert_eq!(
+            engine.config.matching_engine.active_order_remaining(71),
+            Some(1.0)
+        );
+
+        engine.cancel_future_orders_on_last_trade_day(IF_ID, IF_LAST_DAY);
+        assert_eq!(
+            engine.config.matching_engine.active_order_remaining(71),
+            Some(0.0),
+            "最后交易日开盘前必须撤销昨遗挂单"
+        );
+        assert!(
+            engine.future_pending_risks.is_empty(),
+            "确认终结的挂单必须释放保证金占用快照"
+        );
+
+        let last_day_ns = IF_PREV_DAY_NS + 86_400_000_000_000_000;
+        engine.set_future_bar_timestamp(IF_ID, Timestamp::from_nanos(last_day_ns));
+        submit_if_limit(&mut engine, 72, Side::Buy, 4000.0, 1.0);
+        assert_eq!(engine.stats.orders_rejected, 1, "末日开仓必须被拒绝");
+        assert_eq!(
+            engine.config.matching_engine.active_order_remaining(72),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn if_liquidation_rechecks_maintenance_after_close_fee() {
+        let account_config = crate::future::FutureAccountConfig {
+            // 开仓保证金较低，两手可以建立；维持线较高以触发本次强平。
+            margin_rate: 0.05,
+            maintenance_margin_rate: 0.10,
+            // 每平一手约收 40,080 元：第一手后权益从 150,000 降到
+            // 109,920，使剩余一手再次低于 120,000 元维持保证金。
+            close_fee_rate: 0.0334,
+            close_today_fee_rate: 0.0334,
+            ..crate::future::FutureAccountConfig::default()
+        };
+        let mut engine = if_engine_with_account_config(150_000.0, "2025-12-31", account_config);
+        engine
+            .future_ledger
+            .as_mut()
+            .expect("IF 账本")
+            .apply_fill(IF_ID, Side::Buy, 4000.0, 2.0, "2025-12-16")
+            .expect("开仓");
+        engine
+            .process_future_day_end(
+                "2025-12-16",
+                IF_PREV_DAY_NS,
+                &[(
+                    IF_ID.to_string(),
+                    4000.0,
+                    "2025-12-16".to_string(),
+                    IF_PREV_DAY_NS,
+                )],
+            )
+            .expect("强平");
+        let liquidations = engine
+            .future_risk_events()
+            .iter()
+            .filter(|event| event.event_type == "liquidation")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            liquidations.len(),
+            2,
+            "平仓费导致第二次跌破维持线时必须继续减仓"
+        );
+        assert!(liquidations.iter().all(|event| event.quantity == 1.0));
+        let account = engine
+            .future_ledger()
+            .expect("IF 账本")
+            .account(IF_ID)
+            .expect("IF 账户");
+        assert_eq!(account.position(), 0.0);
+        assert!((account.cash() - 69_840.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn if_multi_contract_uses_each_original_bar_date() {
+        const IF2_ID: &str = "IF2603.CFFEX";
+        let mut config = simple_config();
+        config.initial_cash = 1_000_000.0;
+        let mut engine = BacktestEngine::new(config, EventQueue::new());
+        let first = if_instrument(IF_LAST_DAY);
+        let mut second = if_instrument("2026-03-20");
+        second.symbol = Symbol::from("IF2603");
+        engine
+            .enable_future_accounting(
+                crate::future::FutureAccountConfig::default(),
+                [
+                    (IF_ID.to_string(), first.clone()),
+                    (IF2_ID.to_string(), second.clone()),
+                ],
+            )
+            .expect("注册两个独立 IF 账户");
+        engine.begin_bar_for_id(IF_ID, 4000.0, Instrument::Future(first));
+        engine.begin_bar_for_id(IF2_ID, 4000.0, Instrument::Future(second));
+        for id in [IF_ID, IF2_ID] {
+            engine
+                .future_ledger
+                .as_mut()
+                .expect("IF 账本")
+                .apply_fill(id, Side::Buy, 4000.0, 1.0, "2025-12-16")
+                .expect("独立开仓");
+        }
+        let second_day_ns = IF_PREV_DAY_NS + 86_400_000_000_000_000;
+        engine
+            .process_future_day_end(
+                "1999-01-01",
+                0,
+                &[
+                    (
+                        IF_ID.to_string(),
+                        4010.0,
+                        "2025-12-16".to_string(),
+                        IF_PREV_DAY_NS,
+                    ),
+                    (
+                        IF2_ID.to_string(),
+                        4020.0,
+                        "2025-12-17".to_string(),
+                        second_day_ns,
+                    ),
+                ],
+            )
+            .expect("按各自日期结算");
+        let settlements = &engine.future_report().expect("期货报告").settlements;
+        assert_eq!(settlements.len(), 2);
+        let first_event = settlements
+            .iter()
+            .find(|event| event.instrument_id == IF_ID)
+            .unwrap();
+        let second_event = settlements
+            .iter()
+            .find(|event| event.instrument_id == IF2_ID)
+            .unwrap();
+        assert_eq!(first_event.trade_date, "2025-12-16");
+        assert_eq!(second_event.trade_date, "2025-12-17");
+        assert!((first_event.cash_delta - 3_000.0).abs() < 1e-6);
+        assert!((second_event.cash_delta - 6_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn if_empty_position_delivery_has_one_auditable_event() {
+        let mut engine = if_engine(2_000_000.0, IF_LAST_DAY);
+        let last_day_ns = IF_PREV_DAY_NS + 3 * 86_400_000_000_000_000;
+        engine
+            .process_future_day_end(
+                IF_LAST_DAY,
+                last_day_ns,
+                &[(
+                    IF_ID.to_string(),
+                    4012.4,
+                    IF_LAST_DAY.to_string(),
+                    last_day_ns,
+                )],
+            )
+            .expect("空仓交割");
+        let events = engine
+            .future_risk_events()
+            .iter()
+            .filter(|event| event.event_type == "delivery")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].quantity, 0.0);
+        assert_eq!(events[0].fill_id, None);
+        assert!(
+            engine
+                .future_ledger()
+                .expect("IF 账本")
+                .account(IF_ID)
+                .expect("账户")
+                .is_delivered()
+        );
+
+        // 交割完成后同一合约的任何新委托都必须拒绝，不能重新开仓。
+        submit_if_limit(&mut engine, 73, Side::Buy, 4000.0, 1.0);
+        assert_eq!(engine.stats.orders_rejected, 1);
+    }
+
+    #[test]
+    fn if_market_buy_rejected_when_slippage_exceeds_margin_budget() {
+        // Review I-R1-1 复现：120,000 权益、保证金率 0.1、bar 4000，预算
+        // 恰好一手。种子盘口 half_spread=0.01 → 最优卖价 4000.01，按实际
+        // 成交价需要 120,000.30 保证金；守门必须按盘口价拒单，不能按
+        // bar 价放行后在日终形成超保证金持仓。
+        let mut config = simple_config();
+        config.initial_cash = 120_000.0;
+        let mut engine = BacktestEngine::new(config, EventQueue::new());
+        let future = if_instrument("2025-12-31");
+        let instrument = Instrument::Future(future.clone());
+        engine
+            .enable_future_accounting(
+                crate::future::FutureAccountConfig::default(),
+                [(IF_ID.to_string(), future)],
+            )
+            .expect("注册 IF 账本");
+        engine
+            .with_seed_liquidity_for_id(IF_ID, 0.01, 1, 100.0)
+            .begin_bar_for_id(IF_ID, 4000.0, instrument);
+        engine.set_future_bar_timestamp(IF_ID, Timestamp::from_nanos(IF_PREV_DAY_NS));
+
+        let mut order = Order::future(
+            81,
+            if_instrument("2025-12-31"),
+            Side::Buy,
+            OrderType::Market,
+            Quantity::from_f64(1.0),
+            TimeInForce::GTC,
+        );
+        order.instrument_id = IF_ID.to_string();
+        engine.handle_submit(order);
+
+        assert_eq!(
+            engine.stats.orders_rejected, 1,
+            "按盘口最坏成交价超预算的市价买单必须被拒"
+        );
+        assert_eq!(engine.stats.fills, 0);
+        let account = engine
+            .future_ledger()
+            .expect("IF 账本")
+            .account(IF_ID)
+            .expect("IF 账户");
+        assert_eq!(account.position(), 0.0);
+        assert!((account.cash() - 120_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn if_pending_buy_orders_cannot_stack_beyond_margin() {
+        // Review I-R1-1：多笔在途买单各自单独通过检查、合计超保证金。
+        // 200,000 权益只够一手；第二张必须被拒且不进入撮合簿。
+        let mut engine = if_engine(200_000.0, "2025-12-31");
+        submit_if_limit(&mut engine, 91, Side::Buy, 4000.0, 1.0);
+        assert_eq!(engine.stats.orders_accepted, 1);
+        assert_eq!(
+            engine.config.matching_engine.active_order_remaining(91),
+            Some(1.0)
+        );
+
+        submit_if_limit(&mut engine, 92, Side::Buy, 4000.0, 1.0);
+        assert_eq!(
+            engine.stats.orders_rejected, 1,
+            "两手合计 240,000 保证金 > 200,000 权益"
+        );
+        assert_eq!(
+            engine.config.matching_engine.active_order_remaining(92),
+            Some(0.0)
+        );
+        assert_eq!(
+            engine.config.matching_engine.active_order_remaining(91),
+            Some(1.0),
+            "第一张合法挂单不受影响"
+        );
+    }
+
+    #[test]
+    fn if_pure_close_and_reverse_only_charge_net_margin() {
+        // 纯平仓释放保证金，不承担新占用；反手只对超过旧仓的净新仓收
+        // 保证金。两者都不能被“剩余保证金 + 费用”门槛锁死。
+        let mut engine = if_engine(200_000.0, "2025-12-31");
+        engine
+            .future_ledger
+            .as_mut()
+            .expect("IF 账本")
+            .apply_fill(IF_ID, Side::Buy, 4000.0, 1.0, "2025-12-16")
+            .expect("开仓");
+        submit_if_limit(&mut engine, 91, Side::Sell, 3900.0, 1.0);
+        assert_eq!(
+            engine.stats.orders_rejected, 0,
+            "纯平仓不能被保证金门槛拦截"
+        );
+        assert_eq!(engine.stats.orders_accepted, 1);
+
+        // 反手：卖出 2 手把 +1 变成 -1，只对净 1 手空仓收保证金
+        // （3900 × 300 × 0.1 = 117,000 ≤ 压力后权益 170,000）。
+        let mut engine = if_engine(200_000.0, "2025-12-31");
+        engine
+            .future_ledger
+            .as_mut()
+            .expect("IF 账本")
+            .apply_fill(IF_ID, Side::Buy, 4000.0, 1.0, "2025-12-16")
+            .expect("开仓");
+        submit_if_limit(&mut engine, 92, Side::Sell, 3900.0, 2.0);
+        assert_eq!(engine.stats.orders_rejected, 0);
+        assert_eq!(engine.stats.orders_accepted, 1);
+    }
+
+    #[test]
+    fn if_new_bar_cancels_resting_order_after_equity_drop() {
+        // 跨日权益下降后，昨遗买单单独成交也会超保证金，新 bar 复核必须撤单。
+        let mut engine = if_engine(400_000.0, "2025-12-31");
+        submit_if_limit(&mut engine, 91, Side::Buy, 4000.0, 1.0);
+        assert_eq!(engine.stats.orders_accepted, 1);
+
+        // 直接开仓并结算亏损：现金 400,000 → 100,000（权益仍为正，不穿仓）。
+        engine
+            .future_ledger
+            .as_mut()
+            .expect("IF 账本")
+            .apply_fill(IF_ID, Side::Buy, 4000.0, 1.0, "2025-12-16")
+            .expect("开仓");
+        engine
+            .process_future_day_end(
+                "2025-12-16",
+                IF_PREV_DAY_NS,
+                &[(
+                    IF_ID.to_string(),
+                    3000.0,
+                    "2025-12-16".to_string(),
+                    IF_PREV_DAY_NS,
+                )],
+            )
+            .expect("结算亏损");
+        engine
+            .future_ledger
+            .as_mut()
+            .expect("IF 账本")
+            .apply_fill(IF_ID, Side::Sell, 3000.0, 1.0, "2025-12-16")
+            .expect("按结算基准平仓");
+
+        let instrument = Instrument::Future(if_instrument("2025-12-31"));
+        engine.begin_bar_for_id(IF_ID, 3000.0, instrument);
+        assert_eq!(
+            engine.config.matching_engine.active_order_remaining(91),
+            Some(0.0),
+            "权益下降后旧买单必须在新 bar 复核中撤销"
+        );
+        assert_eq!(engine.stats.orders_cancelled, 1);
+        assert!(
+            engine.future_pending_risks.is_empty(),
+            "撤销后风险快照必须释放"
+        );
+    }
+
+    #[test]
+    fn if_recheck_failed_cancel_keeps_risk_snapshot() {
+        // A-R2-2：忽略 cancel 的自定义撮合器上，复核撤单失败时必须保留
+        // 保证金占用快照，不能凭空释放预算。
+        let mut config = simple_config();
+        config.initial_cash = 400_000.0;
+        config.matching_engine = Box::new(OpaqueStateMatcher::new(false, false));
+        let mut engine = BacktestEngine::new(config, EventQueue::new());
+        let future = if_instrument("2025-12-31");
+        let instrument = Instrument::Future(future.clone());
+        engine
+            .enable_future_accounting(
+                crate::future::FutureAccountConfig::default(),
+                [(IF_ID.to_string(), future)],
+            )
+            .expect("注册 IF 账本");
+        engine.begin_bar_for_id(IF_ID, 4000.0, instrument);
+        engine.set_future_bar_timestamp(IF_ID, Timestamp::from_nanos(IF_PREV_DAY_NS));
+
+        submit_if_limit(&mut engine, 95, Side::Buy, 4000.0, 1.0);
+        assert_eq!(engine.stats.orders_accepted, 1);
+        assert_eq!(
+            engine.config.matching_engine.active_order_remaining(95),
+            Some(1.0)
+        );
+
+        // 权益恶化到 100,000：旧买单（需 120,000 保证金）复核判失败。
+        engine
+            .future_ledger
+            .as_mut()
+            .expect("IF 账本")
+            .apply_fill(IF_ID, Side::Buy, 4000.0, 1.0, "2025-12-16")
+            .expect("开仓");
+        engine
+            .process_future_day_end(
+                "2025-12-16",
+                IF_PREV_DAY_NS,
+                &[(
+                    IF_ID.to_string(),
+                    3000.0,
+                    "2025-12-16".to_string(),
+                    IF_PREV_DAY_NS,
+                )],
+            )
+            .expect("结算亏损");
+        engine
+            .future_ledger
+            .as_mut()
+            .expect("IF 账本")
+            .apply_fill(IF_ID, Side::Sell, 3000.0, 1.0, "2025-12-16")
+            .expect("按结算基准平仓");
+
+        let instrument = Instrument::Future(if_instrument("2025-12-31"));
+        engine.begin_bar_for_id(IF_ID, 3000.0, instrument);
+        // 撮合器忽略 cancel：撤单失败、订单仍在簿，快照必须保留继续占预算。
+        assert_eq!(
+            engine.config.matching_engine.active_order_remaining(95),
+            Some(1.0),
+            "cancel 被忽略时订单不能凭空消失"
+        );
+        assert!(
+            engine.future_pending_risks.contains_key(&95),
+            "撤单未确认终结时保证金占用预估必须保留"
+        );
+        assert_eq!(engine.stats.orders_cancelled, 0);
     }
 }

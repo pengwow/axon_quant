@@ -28,7 +28,7 @@ use axon_core::OrderAction;
 use axon_core::market::bar::Bar;
 use axon_core::portfolio::{FillRecord, TradeRecord};
 use axon_core::time::Timestamp;
-use axon_core::types::{Instrument, Price, Quantity, SwapSettle, Symbol};
+use axon_core::types::{FutureInstrument, Instrument, Price, Quantity, SwapSettle, Symbol};
 use axon_exchange::ability::session::ExchangeSession;
 use axon_exchange::python::config::PyExchangeConfig;
 use axon_exchange::session::binance::BinanceSession;
@@ -149,6 +149,8 @@ pub struct PyBacktestResult {
     pub quality_duplicates_missed: u64,
     /// 引擎直接产出的统一 ID 持仓快照；旧结果为空时使用结构化持仓。
     positions_by_instrument_id: HashMap<String, f64>,
+    /// 到期期货扩展账务；旧市场为 None。
+    futures_report: Option<axon_backtest::future::FutureReport>,
 }
 
 impl From<&BacktestResult> for PyBacktestResult {
@@ -205,6 +207,7 @@ impl From<&BacktestResult> for PyBacktestResult {
             quality_invalid_qty_dropped: 0,
             quality_duplicates_missed: 0,
             positions_by_instrument_id: r.positions_by_instrument_id.clone(),
+            futures_report: None,
         }
     }
 }
@@ -222,6 +225,7 @@ impl PyBacktestResult {
         r: &KernelResult,
         n_strategies: u32,
         _registry: &axon_kernel::InstrumentRegistry,
+        futures_report: Option<axon_backtest::future::FutureReport>,
     ) -> Self {
         let run = &r.run;
         Self {
@@ -278,6 +282,7 @@ impl PyBacktestResult {
             quality_invalid_qty_dropped: r.quality.invalid_qty_dropped,
             quality_duplicates_missed: r.quality.duplicates_missed,
             positions_by_instrument_id: run.positions_by_instrument_id.clone(),
+            futures_report,
         }
     }
 
@@ -325,6 +330,20 @@ impl PyBacktestResult {
             list.append(item)?;
         }
         Ok(list)
+    }
+
+    /// 到期期货扩展报告；旧市场返回 None。
+    #[getter]
+    fn futures(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.futures_report
+            .as_ref()
+            .map(|report| {
+                let value = serde_json::to_value(report).map_err(|e| {
+                    pyo3::exceptions::PyRuntimeError::new_err(format!("序列化期货报告失败: {e}"))
+                })?;
+                json_value_to_python(py, &value)
+            })
+            .transpose()
     }
 
     /// 终态持仓快照：`dict[instrument_id, float]`。
@@ -415,9 +434,33 @@ fn build_python_registry(
     instrument_ids: impl IntoIterator<Item = impl AsRef<str>>,
     mode: &InstrumentMode,
 ) -> PyResult<axon_kernel::InstrumentRegistry> {
+    build_python_registry_with_futures(instrument_ids, mode, None)
+}
+
+/// 构造显式注册表；Future 必须按完整 ID 提供各自的官方合约规格。
+fn build_python_registry_with_futures(
+    instrument_ids: impl IntoIterator<Item = impl AsRef<str>>,
+    mode: &InstrumentMode,
+    future_specs: Option<&BTreeMap<String, FutureInstrument>>,
+) -> PyResult<axon_kernel::InstrumentRegistry> {
     let mut registry = axon_kernel::InstrumentRegistry::new();
     for id in instrument_ids {
         let id = id.as_ref();
+        if let Some(spec) = future_specs.and_then(|specs| specs.get(id)) {
+            registry
+                .register_instrument(id, Instrument::Future(spec.clone()), spec.symbol.as_str())
+                .map_err(|e| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "无法注册 instrument_id {id}: {e}"
+                    ))
+                })?;
+            continue;
+        }
+        if future_specs.is_some() && id.ends_with(".CFFEX") {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{id} 缺少 future_specs；禁止根据合约年月猜测乘数或最后交易日"
+            )));
+        }
         registry
             .resolve_and_register(id, mode.clone())
             .map_err(|e| {
@@ -425,6 +468,138 @@ fn build_python_registry(
             })?;
     }
     Ok(registry)
+}
+
+/// 把 serde JSON 递归转成 Python 基础对象，避免为报告引入 pythonize 依赖。
+fn json_value_to_python(py: Python<'_>, value: &serde_json::Value) -> PyResult<Py<PyAny>> {
+    match value {
+        serde_json::Value::Null => Ok(py.None()),
+        serde_json::Value::Bool(value) => {
+            Ok(value.into_pyobject(py)?.to_owned().unbind().into_any())
+        }
+        serde_json::Value::Number(value) => {
+            if let Some(value) = value.as_f64() {
+                Ok(value.into_pyobject(py)?.unbind().into_any())
+            } else {
+                Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "期货报告数字无法转换: {value}"
+                )))
+            }
+        }
+        serde_json::Value::String(value) => Ok(value.into_pyobject(py)?.unbind().into_any()),
+        serde_json::Value::Array(values) => {
+            let list = PyList::empty(py);
+            for item in values {
+                list.append(json_value_to_python(py, item)?)?;
+            }
+            Ok(list.unbind().into_any())
+        }
+        serde_json::Value::Object(values) => {
+            let dict = PyDict::new(py);
+            for (key, item) in values {
+                dict.set_item(key, json_value_to_python(py, item)?)?;
+            }
+            Ok(dict.unbind().into_any())
+        }
+    }
+}
+
+/// 解析 IF 固定保证金/费率；缺省字段只用于显式传入部分配置时的兼容默认值，
+/// QuantCell API 会要求完整字段并展示这些是固定假设。
+fn parse_future_account_config(
+    value: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Option<axon_backtest::future::FutureAccountConfig>> {
+    let Some(d) = value else {
+        return Ok(None);
+    };
+    let default = axon_backtest::future::FutureAccountConfig::default();
+    let get = |name: &str, fallback: f64| -> PyResult<f64> {
+        d.get_item(name)?
+            .map(|value| value.extract::<f64>())
+            .transpose()
+            .map(|value| value.unwrap_or(fallback))
+    };
+    Ok(Some(axon_backtest::future::FutureAccountConfig {
+        margin_rate: get("margin_rate", default.margin_rate)?,
+        maintenance_margin_rate: get("maintenance_margin_rate", default.maintenance_margin_rate)?,
+        open_fee_rate: get("open_fee_rate", default.open_fee_rate)?,
+        close_fee_rate: get("close_fee_rate", default.close_fee_rate)?,
+        close_today_fee_rate: get("close_today_fee_rate", default.close_today_fee_rate)?,
+        delivery_fee_rate: get("delivery_fee_rate", default.delivery_fee_rate)?,
+    }))
+}
+
+/// 从原始 Python bar 提取官方 settle；不允许缺省或用 close 填充。
+/// 返回 `完整 ID -> timestamp_ns -> settle`，由 Kernel 在对应帧末消费。
+fn parse_future_bars(
+    bars_by_instrument_id: &Bound<'_, PyDict>,
+) -> PyResult<BTreeMap<String, BTreeMap<i64, f64>>> {
+    let mut result = BTreeMap::new();
+    for (key, value) in bars_by_instrument_id.iter() {
+        let instrument_id: String = key.extract()?;
+        let items: Vec<Bound<'_, PyAny>> = value.extract()?;
+        let mut settlements = BTreeMap::new();
+        for item in items.iter().filter(|item| !item.is_none()) {
+            let bar = item.cast::<PyDict>()?;
+            let timestamp_ns: i64 = bar
+                .get_item("timestamp")?
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "{instrument_id} 的 IF bar 缺少 timestamp"
+                    ))
+                })?
+                .extract()?;
+            let settle: f64 = bar
+                .get_item("settle")?
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "{instrument_id} {timestamp_ns} 缺少官方 settle，禁止用 close 替代"
+                    ))
+                })?
+                .extract()?;
+            if !settle.is_finite() || settle <= 0.0 {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "{instrument_id} {timestamp_ns} 的 settle 非法: {settle}"
+                )));
+            }
+            settlements.insert(timestamp_ns, settle);
+        }
+        result.insert(instrument_id, settlements);
+    }
+    Ok(result)
+}
+
+/// Python `future_specs`：完整 ID → 官方合约规格。
+fn parse_future_specs(
+    specs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<BTreeMap<String, FutureInstrument>> {
+    let Some(specs) = specs else {
+        return Ok(BTreeMap::new());
+    };
+    let mut result = BTreeMap::new();
+    for (key, value) in specs.iter() {
+        let instrument_id: String = key.extract()?;
+        let dict = value.cast::<PyDict>()?;
+        let get = |name: &str| -> PyResult<Py<PyAny>> {
+            dict.get_item(name)?
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "future_specs[{instrument_id}] 缺少 {name}"
+                    ))
+                })
+                .map(|value| value.unbind())
+        };
+        let spec = FutureInstrument {
+            symbol: Symbol::from(get("symbol")?.extract::<String>(dict.py())?),
+            currency: Symbol::from(get("currency")?.extract::<String>(dict.py())?),
+            multiplier: get("multiplier")?.extract::<f64>(dict.py())?,
+            lot_size: get("lot_size")?.extract::<f64>(dict.py())?,
+            price_tick: get("price_tick")?.extract::<f64>(dict.py())?,
+            last_trade_date: get("last_trade_date")?.extract::<String>(dict.py())?,
+        };
+        result.insert(instrument_id, spec);
+    }
+    Ok(result)
 }
 
 /// Instrument → Python tuple（与 axon-backtest 的 `instrument_to_tuple` 对齐）
@@ -456,6 +631,23 @@ fn instrument_to_tuple<'py>(py: Python<'py>, inst: &Instrument) -> PyResult<Boun
                 ],
             )
         }
+        // 到期期货：`("futures", symbol, currency, multiplier, lot_size, price_tick, last_trade_date)`
+        Instrument::Future(future) => PyTuple::new(
+            py,
+            [
+                "futures".into_pyobject(py)?.into_any(),
+                future.symbol.as_str().into_pyobject(py)?.into_any(),
+                future.currency.as_str().into_pyobject(py)?.into_any(),
+                future.multiplier.into_pyobject(py)?.into_any(),
+                future.lot_size.into_pyobject(py)?.into_any(),
+                future.price_tick.into_pyobject(py)?.into_any(),
+                future
+                    .last_trade_date
+                    .as_str()
+                    .into_pyobject(py)?
+                    .into_any(),
+            ],
+        ),
         // 股票：`("equity", symbol, currency, lot_size, t_plus_one)`
         Instrument::Equity(e) => PyTuple::new(
             py,
@@ -874,6 +1066,8 @@ pub struct PyKernel {
     sell_extra_fee_rate: Option<f64>,
     /// 买入附加费率（A 股过户费买入侧）；None = 无附加
     buy_extra_fee_rate: Option<f64>,
+    /// 完整 ID → 到期期货规格；仅显式传入时启用 Future 路径。
+    future_specs: BTreeMap<String, FutureInstrument>,
     margin_specs: Mutex<HashMap<String, MarginSpec>>,
     /// 已注册策略及其交易 symbol（symbol 用于构造 Host 的品种过滤）
     strategies: Mutex<Vec<(String, Arc<dyn Strategy>)>>,
@@ -890,7 +1084,7 @@ impl PyKernel {
     #[new]
     // Python 构造参数是稳定 API，新增市场费用开关只能追加；允许参数数量多于 7。
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (initial_cash=100000.0, futures=false, force_liquidate=false, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, equity=false, sell_extra_fee_rate=None, buy_extra_fee_rate=None, equity_currency=None, equity_lot_size=100.0, equity_t_plus_one=true))]
+    #[pyo3(signature = (initial_cash=100000.0, futures=false, force_liquidate=false, settle=None, contract_size=1.0, interval="1m".to_string(), fee_rate=None, equity=false, sell_extra_fee_rate=None, buy_extra_fee_rate=None, equity_currency=None, equity_lot_size=100.0, equity_t_plus_one=true, future_specs=None))]
     fn new(
         initial_cash: f64,
         futures: bool,
@@ -905,7 +1099,14 @@ impl PyKernel {
         equity_currency: Option<String>,
         equity_lot_size: f64,
         equity_t_plus_one: bool,
+        future_specs: Option<Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
+        let future_specs = parse_future_specs(future_specs.as_ref())?;
+        if !future_specs.is_empty() && (futures || equity) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "future_specs 不能与 futures/equity 模式同时使用",
+            ));
+        }
         let runtime = tokio::runtime::Runtime::new().map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("创建 tokio runtime 失败: {e}"))
         })?;
@@ -937,6 +1138,7 @@ impl PyKernel {
             fee_rate,
             sell_extra_fee_rate,
             buy_extra_fee_rate,
+            future_specs,
             margin_specs: Mutex::new(HashMap::new()),
             strategies: Mutex::new(Vec::new()),
             rl_strategies: Mutex::new(Vec::new()),
@@ -1048,7 +1250,7 @@ impl PyKernel {
     ///   输入（含当帧逐 bar state）落 journal，供 `LiveRecovery.resume` 崩溃恢复
     ///   重演 / 契约测试构造 fixture。对照重演：`LiveRecovery` 构造参数必须与
     ///   本侧内核参数一致（initial_cash / interval / fee_rate / 品种口径）。
-    #[pyo3(signature = (bars_by_instrument_id, states_by_instrument_id=None, funding_by_instrument_id=None, capital_budget=None, journal_path=None, on_progress=None))]
+    #[pyo3(signature = (bars_by_instrument_id, states_by_instrument_id=None, funding_by_instrument_id=None, capital_budget=None, journal_path=None, on_progress=None, future_account=None))]
     #[allow(clippy::too_many_arguments)] // pyo3 强制参数扁平，无法包结构体
     fn run(
         &self,
@@ -1059,6 +1261,7 @@ impl PyKernel {
         capital_budget: Option<f64>,
         journal_path: Option<String>,
         on_progress: Option<Bound<'_, PyAny>>,
+        future_account: Option<Bound<'_, PyDict>>,
     ) -> PyResult<PyBacktestResult> {
         let bars_map = parse_bars(bars_by_instrument_id)?;
         if bars_map.is_empty() {
@@ -1071,8 +1274,26 @@ impl PyKernel {
         let funding = parse_funding(funding_by_instrument_id.as_ref())?;
 
         let strategies = kernel_lock(&self.strategies, "strategies")?.clone();
-        let mut registry = build_python_registry(bars_map.keys(), &self.instrument_mode)?;
+        let mut registry = build_python_registry_with_futures(
+            bars_map.keys(),
+            &self.instrument_mode,
+            Some(&self.future_specs),
+        )?;
         for (instrument_id, _) in &strategies {
+            if let Some(spec) = self.future_specs.get(instrument_id) {
+                registry
+                    .register_instrument(
+                        instrument_id,
+                        Instrument::Future(spec.clone()),
+                        spec.symbol.as_str(),
+                    )
+                    .map_err(|e| {
+                        pyo3::exceptions::PyValueError::new_err(format!(
+                            "策略 instrument_id {instrument_id} 无法注册: {e}"
+                        ))
+                    })?;
+                continue;
+            }
             registry
                 .resolve_and_register(instrument_id, self.instrument_mode.clone())
                 .map_err(|e| {
@@ -1116,6 +1337,12 @@ impl PyKernel {
         let margin_specs = crate::backtest::margin_specs_for_registry(&margin_specs, &registry)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let manifest = kernel_lock(&self.manifest, "manifest")?.clone();
+        let future_account_config = parse_future_account_config(future_account.as_ref())?;
+        let future_bars = if future_account_config.is_some() {
+            Some(parse_future_bars(bars_by_instrument_id)?)
+        } else {
+            None
+        };
 
         let config = KernelConfig {
             initial_cash: self.initial_cash,
@@ -1130,11 +1357,15 @@ impl PyKernel {
             capital_budget,
             funding_by_instrument_id: funding,
             expected_instruments,
+            future_account_config,
             // rebalance_threshold / seed 走默认值（0.001 / 0.0005 / 5 / 100.0），
             // 与 `BacktestRunner` 的模块常量逐位一致（parity 前提）
             ..KernelConfig::default()
         };
         let mut kernel = Kernel::new(config, Box::new(BacktestSink::new()));
+        if let Some(future_bars) = future_bars {
+            kernel.set_future_bars(future_bars);
+        }
         kernel.set_manifest(manifest);
         if let Some(path) = journal_path {
             kernel.attach_journal(Path::new(&path)).map_err(|e| {
@@ -1215,10 +1446,12 @@ impl PyKernel {
         // pyo3 在绑定层串行化（BorrowMut 互斥），多线程底层 Kernel 需各自实例。
         // 闭包 move kernel/frames：两者此后不再被本方法使用（fatal 收口与
         // last_result 写入只依赖 result/strategies/rl_count）。
-        let result = py.detach(move || -> PyResult<_> {
-            kernel.run_history(frames).map_err(|e| {
+        let (result, future_report) = py.detach(move || -> PyResult<_> {
+            let result = kernel.run_history(frames).map_err(|e| {
                 pyo3::exceptions::PyRuntimeError::new_err(format!("Kernel 回测失败: {e}"))
-            })
+            })?;
+            let future_report = kernel.future_report();
+            Ok((result, future_report))
         })?;
 
         // 策略致命错误收口：BarContextSim 在逐 bar 阶段把契约性失败（如
@@ -1235,8 +1468,12 @@ impl PyKernel {
             )));
         }
 
-        let py_result =
-            PyBacktestResult::from_kernel(&result, (strategies.len() + rl_count) as u32, &registry);
+        let py_result = PyBacktestResult::from_kernel(
+            &result,
+            (strategies.len() + rl_count) as u32,
+            &registry,
+            future_report,
+        );
         *kernel_lock(&self.last_result, "result")? = Some(py_result.clone());
         Ok(py_result)
     }
@@ -3311,7 +3548,7 @@ mod tests {
                 duplicates_missed: 1,
             },
         };
-        let py = PyBacktestResult::from_kernel(&result, 2, &Default::default());
+        let py = PyBacktestResult::from_kernel(&result, 2, &Default::default(), None);
         assert_eq!(py.quality_ohlc_rejected, 7);
         assert_eq!(py.quality_invalid_qty_dropped, 2);
         assert_eq!(py.quality_duplicates_missed, 1);

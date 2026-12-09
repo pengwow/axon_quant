@@ -36,6 +36,8 @@ pub enum Instrument {
     Swap(SwapInstrument),
     /// 股票（A 股等按股数交易的证券；无 base/quote 加密币对语义）
     Equity(EquityInstrument),
+    /// 到期交割的线性期货（首轮 CFFEX IF；与加密永续的资金费/逐仓语义隔离）
+    Future(FutureInstrument),
 }
 
 // T2.4 新增:serde 反序列化时 `#[serde(default)]` 字段需要 Default 实现。
@@ -100,6 +102,37 @@ pub struct EquityInstrument {
     pub t_plus_one: bool,
 }
 
+/// 到期期货合约规格。数量单位为“手”，`multiplier` 是每点每手的结算币种金额。
+/// `last_trade_date` 使用交易日 `YYYY-MM-DD`，由 QuantCell 官方参数校验后传入。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FutureInstrument {
+    /// 合约代码（如 IF2512）
+    pub symbol: Symbol,
+    /// 结算币种（如 CNY）
+    pub currency: Symbol,
+    /// 每点每手的结算金额（IF=300 CNY）
+    pub multiplier: f64,
+    /// 最小下单数量对应的手数（IF=1）
+    pub lot_size: f64,
+    /// 最小价格变动单位（IF=0.2）
+    pub price_tick: f64,
+    /// 官方最后交易日，YYYY-MM-DD；不得由年月推导
+    pub last_trade_date: String,
+}
+
+impl Eq for FutureInstrument {}
+
+impl Hash for FutureInstrument {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.symbol.hash(state);
+        self.currency.hash(state);
+        self.multiplier.to_bits().hash(state);
+        self.lot_size.to_bits().hash(state);
+        self.price_tick.to_bits().hash(state);
+        self.last_trade_date.hash(state);
+    }
+}
+
 impl Eq for EquityInstrument {}
 
 impl Hash for EquityInstrument {
@@ -141,6 +174,10 @@ impl Hash for Instrument {
                 2u8.hash(state);
                 e.hash(state);
             }
+            Instrument::Future(f) => {
+                3u8.hash(state);
+                f.hash(state);
+            }
         }
     }
 }
@@ -155,6 +192,7 @@ impl Instrument {
             Instrument::Spot(s) => &s.base,
             Instrument::Swap(s) => &s.base,
             Instrument::Equity(e) => &e.symbol,
+            Instrument::Future(f) => &f.symbol,
         }
     }
 
@@ -164,6 +202,7 @@ impl Instrument {
             Instrument::Spot(s) => &s.quote,
             Instrument::Swap(s) => &s.quote,
             Instrument::Equity(e) => &e.currency,
+            Instrument::Future(f) => &f.currency,
         }
     }
 
@@ -173,6 +212,7 @@ impl Instrument {
             Instrument::Spot(_) => "spot",
             Instrument::Swap(_) => "swap",
             Instrument::Equity(_) => "equity",
+            Instrument::Future(_) => "futures",
         }
     }
 
@@ -219,6 +259,9 @@ impl Instrument {
             Instrument::Equity(e) => {
                 format!("{}/{}:EQUITY", e.symbol.as_str(), e.currency.as_str())
             }
+            Instrument::Future(f) => {
+                format!("{}/{}:FUTURE", f.symbol.as_str(), f.currency.as_str())
+            }
         }
     }
 
@@ -264,6 +307,7 @@ impl std::fmt::Display for Instrument {
             Instrument::Spot(_) => write!(f, "{}", self.label()),
             Instrument::Swap(_) => write!(f, "{}:SWAP", self.label()),
             Instrument::Equity(e) => write!(f, "{}:EQUITY", e.symbol),
+            Instrument::Future(future) => write!(f, "{}:FUTURE", future.symbol),
         }
     }
 }

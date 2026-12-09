@@ -239,15 +239,7 @@ impl ExecutionSink for BacktestSink {
                     return Ok(Vec::new());
                 }
                 let quantity = target_ratio * core.equity() / price;
-                // A 股目标仓位向下取整到 100 股整手（不足一手则空仓）；
-                // 显式 Submit 订单的非整手数量由引擎 handle_submit 拒绝。
-                let quantity = match &instrument {
-                    axon_core::Instrument::Equity(e) => {
-                        let lot = e.lot_size.max(1.0);
-                        (quantity / lot).floor() * lot
-                    }
-                    _ => quantity,
-                };
+                let quantity = round_target_quantity(&instrument, quantity);
                 core.set_effective_target_for_id(&instrument_id, &instrument, quantity);
                 Ok(Vec::new())
             }
@@ -285,6 +277,14 @@ impl ExecutionSink for BacktestSink {
                         order_id,
                         e.symbol.clone(),
                         e.currency.clone(),
+                        spec.side,
+                        order_type,
+                        spec.quantity,
+                        tif,
+                    ),
+                    axon_core::Instrument::Future(future) => Order::future(
+                        order_id,
+                        future.clone(),
                         spec.side,
                         order_type,
                         spec.quantity,
@@ -486,6 +486,28 @@ impl ExecutionSink for PaperSink {
     }
 }
 
+/// 目标数量取整。入参已经是 `target_ratio × equity / price`：
+/// A 股向下取整到整手；IF 再除以合约乘数得到手数并向零取整。
+/// 乘数只在这里参与“权益比例 → 手数”，调用方不得提前换算。
+fn round_target_quantity(instrument: &Instrument, quantity: f64) -> f64 {
+    match instrument {
+        Instrument::Equity(e) => {
+            let lot = e.lot_size.max(1.0);
+            (quantity / lot).floor() * lot
+        }
+        Instrument::Future(future) => {
+            let hands = quantity / future.multiplier;
+            let rounded = if hands >= 0.0 {
+                hands.floor()
+            } else {
+                hands.ceil()
+            };
+            rounded * future.lot_size
+        }
+        _ => quantity,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use axon_core::market::Side;
@@ -529,6 +551,34 @@ mod tests {
             "0.5 × 10000 / 100 = 50，实际 {target}"
         );
         assert_eq!(core.get_position(&btc()), 0.0, "登记目标不应立即成交");
+    }
+
+    #[test]
+    fn future_target_uses_dynamic_equity_and_single_multiplier_conversion() {
+        let future = axon_core::types::FutureInstrument {
+            symbol: Symbol::from("IF2512"),
+            currency: Symbol::from("CNY"),
+            multiplier: 300.0,
+            lot_size: 1.0,
+            price_tick: 0.2,
+            last_trade_date: "2025-12-19".to_string(),
+        };
+        let instrument = Instrument::Future(future);
+        // ratio=0.5、price=4000：名义预算分别为 50.5 万和 151.5 万。
+        // 101 万 / (4000×300) = 0.42 手 → 0；303 万 → 1.26 手 → 1。
+        let qty_at_1_010_000 = round_target_quantity(&instrument, 0.5 * 1_010_000.0 / 4000.0);
+        let qty_at_3_030_000 = round_target_quantity(&instrument, 0.5 * 3_030_000.0 / 4000.0);
+        assert_eq!(qty_at_1_010_000, 0.0);
+        assert_eq!(qty_at_3_030_000, 1.0);
+        // 负目标同样向零取整，不能 ceil 成更远的空头。
+        assert_eq!(
+            round_target_quantity(&instrument, -0.5 * 1_010_000.0 / 4000.0),
+            -0.0
+        );
+        assert_eq!(
+            round_target_quantity(&instrument, -0.5 * 3_030_000.0 / 4000.0),
+            -1.0
+        );
     }
 
     #[test]

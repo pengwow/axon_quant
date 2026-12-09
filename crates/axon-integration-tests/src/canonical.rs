@@ -398,6 +398,7 @@ pub fn canonical_config() -> KernelConfig {
         buy_extra_fee_rate: None,
         force_liquidate: false,
         margin_specs: HashMap::new(),
+        future_account_config: None,
         instrument_mode: axon_kernel::InstrumentMode::Spot,
         instruments_by_id: axon_kernel::InstrumentRegistry::new(),
         interval: "1m".to_string(),

@@ -1316,6 +1316,7 @@ dependencies = [
  "arrow",
  "async-trait",
  "axon-core",
+ "chrono",
  "criterion",
  "csv",
  "futures",

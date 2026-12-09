@@ -104,6 +104,15 @@ pub fn instrument_to_dict<'py>(py: Python<'py>, inst: &Instrument) -> PyResult<B
             d.set_item("lot_size", e.lot_size)?;
             d.set_item("t_plus_one", e.t_plus_one)?;
         }
+        Instrument::Future(future) => {
+            d.set_item("kind", "futures")?;
+            d.set_item("symbol", future.symbol.as_str())?;
+            d.set_item("currency", future.currency.as_str())?;
+            d.set_item("multiplier", future.multiplier)?;
+            d.set_item("lot_size", future.lot_size)?;
+            d.set_item("price_tick", future.price_tick)?;
+            d.set_item("last_trade_date", future.last_trade_date.as_str())?;
+        }
     }
     Ok(d)
 }
@@ -463,6 +472,15 @@ fn instrument_to_query_string(inst: &Instrument) -> String {
             e.currency.as_str(),
             e.lot_size,
             e.t_plus_one
+        ),
+        Instrument::Future(future) => format!(
+            "futures|{}|{}|{}|{}|{}|{}",
+            future.symbol.as_str(),
+            future.currency.as_str(),
+            future.multiplier,
+            future.lot_size,
+            future.price_tick,
+            future.last_trade_date
         ),
     }
 }

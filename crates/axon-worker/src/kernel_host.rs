@@ -206,10 +206,18 @@ impl StrategyHost for BarContextSim {
         // 量化到引擎的 ×1e6 后 ≤1 微单位，parity 测试用微单位容差覆盖。
         // **不要**改成 `initial_cash`：权益随回测漂移后会产生系统性偏差，宿主
         // 与 sink 的换算就不再互逆，parity 立刻失败。
+        // IF 的 QuantCell 适配器直接传权益比例，乘数与动态权益由 sink 唯一
+        // 换算点处理；若在这里再按“绝对手数”反推比例，会重复乘 300。
+        // 旧市场的 target_position 仍是绝对数量，保持原 parity 逆运算。
+        let target_ratio = if matches!(self.instrument, Instrument::Future(_)) {
+            quantity
+        } else {
+            quantity * price / ctx.equity
+        };
         vec![OrderIntent::SetTarget {
             instrument_id,
             instrument: self.instrument.clone(),
-            target_ratio: quantity * price / ctx.equity,
+            target_ratio,
         }]
     }
 }

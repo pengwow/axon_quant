@@ -1421,6 +1421,22 @@ fn instrument_to_tuple<'py>(py: Python<'py>, inst: &Instrument) -> PyResult<Boun
                     .into_any(),
             ],
         ),
+        Instrument::Future(future) => PyTuple::new(
+            py,
+            [
+                "futures".into_pyobject(py)?.into_any(),
+                future.symbol.as_str().into_pyobject(py)?.into_any(),
+                future.currency.as_str().into_pyobject(py)?.into_any(),
+                future.multiplier.into_pyobject(py)?.into_any(),
+                future.lot_size.into_pyobject(py)?.into_any(),
+                future.price_tick.into_pyobject(py)?.into_any(),
+                future
+                    .last_trade_date
+                    .as_str()
+                    .into_pyobject(py)?
+                    .into_any(),
+            ],
+        ),
     }
 }
 
