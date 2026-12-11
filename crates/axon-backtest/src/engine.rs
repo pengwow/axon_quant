@@ -18,7 +18,7 @@
 //!   价格调整由 `ImpactedMatchingEngine` 在更高层包装完成
 //! - 单一回测任务单线程执行（事件驱动串行），不引入额外锁
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -290,6 +290,10 @@ pub struct RunResult {
     pub orders_accepted: u64,
     /// 拒绝的订单数（被撮合引擎拒绝 / 验证失败 / FOK 未满足）
     pub orders_rejected: u64,
+    /// 按稳定原因码聚合的拒单数；所有原因之和等于 `orders_rejected`。
+    /// 未细分的撮合器/事件拒单归入 `other`。空映射不进入黄金快照。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub orders_rejected_by_reason: BTreeMap<String, u64>,
     /// 成交（fill）总数（每个 MatchFill 计数一次）
     pub fills: u64,
     /// 取消的订单数
@@ -438,6 +442,7 @@ impl Default for RunResult {
             events_processed: 0,
             orders_accepted: 0,
             orders_rejected: 0,
+            orders_rejected_by_reason: BTreeMap::new(),
             fills: 0,
             orders_cancelled: 0,
             orders_modified: 0,
@@ -493,6 +498,8 @@ pub struct RunStats {
     pub orders_accepted: u64,
     /// 拒绝的订单数
     pub orders_rejected: u64,
+    /// 按稳定原因码聚合的拒单数。
+    pub orders_rejected_by_reason: BTreeMap<String, u64>,
     /// 成交数
     pub fills: u64,
     /// 取消订单数
@@ -969,6 +976,16 @@ impl BacktestEngine {
             future_bar_timestamps: HashMap::new(),
             future_pending_risks: HashMap::new(),
         }
+    }
+
+    /// 所有拒单都经过这里，保证总数与原因映射不会各记一套。
+    fn record_order_rejected(&mut self, reason: &str) {
+        self.stats.orders_rejected += 1;
+        *self
+            .stats
+            .orders_rejected_by_reason
+            .entry(reason.to_string())
+            .or_insert(0) += 1;
     }
 
     /// 启用到期线性期货独立账本，并注册本引擎包含的完整合约 ID。
@@ -2199,7 +2216,7 @@ impl BacktestEngine {
                     original_qty,
                 );
                 if constrained <= 0.0 {
-                    self.stats.orders_rejected += 1;
+                    self.record_order_rejected("other");
                     continue;
                 }
                 if constrained < original_qty {
@@ -2300,7 +2317,7 @@ impl BacktestEngine {
                 self.stats.orders_modified += 1;
             }
             OrderAction::Rejected { .. } => {
-                self.stats.orders_rejected += 1;
+                self.record_order_rejected("other");
             }
             // 非穷尽枚举：未来新增变体不影响向后兼容
             _ => {
@@ -2385,7 +2402,7 @@ impl BacktestEngine {
             }
             // 无 fill 且未挂簿 ⇒ rejected
             (true, false) => {
-                self.stats.orders_rejected += 1;
+                self.record_order_rejected("other");
             }
         }
         // IF 委托终结（完全成交、被撮合器拒绝）后立即释放风险快照，
@@ -2424,7 +2441,7 @@ impl BacktestEngine {
                 lot_size = lot,
                 "A 股订单数量不是整手，拒绝提交"
             );
-            self.stats.orders_rejected += 1;
+            self.record_order_rejected("other");
             return true;
         }
         if matches!(order.side, Side::Sell) {
@@ -2452,7 +2469,7 @@ impl BacktestEngine {
                     sellable,
                     "A 股卖出超过 T+1 可卖数量或已被在途卖单预留，拒绝提交"
                 );
-                self.stats.orders_rejected += 1;
+                self.record_order_rejected("other");
                 return true;
             }
         } else {
@@ -2466,7 +2483,7 @@ impl BacktestEngine {
                     quantity,
                     "无法验证 A 股买入盘口/委托成本，拒绝提交（不按零成本放行）"
                 );
-                self.stats.orders_rejected += 1;
+                self.record_order_rejected("other");
                 return true;
             };
             let available_cash = self.available_equity_cash();
@@ -2478,7 +2495,7 @@ impl BacktestEngine {
                     available_cash,
                     "A 股买入所需资金（含费用与在途买单预留）超过可用现金，拒绝提交"
                 );
-                self.stats.orders_rejected += 1;
+                self.record_order_rejected("other");
                 return true;
             }
         }
@@ -2492,16 +2509,19 @@ impl BacktestEngine {
             return false;
         }
         if !matches!(order.instrument, Instrument::Future(_)) {
-            self.stats.orders_rejected += 1;
+            self.record_order_rejected("other");
             tracing::error!(%instrument_id, "期货账本不能与非 Future 订单混用");
             return true;
         }
         let limit_price = order.order_type.limit_price().map(|price| price.as_f64());
         if let Some(ledger) = &self.future_ledger
-            && let Err(error) =
-                ledger.validate_order(instrument_id, order.quantity.as_f64(), limit_price)
+            && let Err(error) = ledger.validate_order_with_reason(
+                instrument_id,
+                order.quantity.as_f64(),
+                limit_price,
+            )
         {
-            self.stats.orders_rejected += 1;
+            self.record_order_rejected(error.code());
             tracing::warn!(%instrument_id, %error, "IF 订单数量/价格非法");
             return true;
         }
@@ -2513,6 +2533,8 @@ impl BacktestEngine {
             return false;
         }
         let Some(trade_date) = self.future_trade_date(instrument_id) else {
+            self.record_order_rejected("other");
+            tracing::error!(%instrument_id, "无法确定期货订单交易日，拒绝提交");
             return true;
         };
         let Some(worst_price) = self.future_worst_fill_price(
@@ -2521,8 +2543,8 @@ impl BacktestEngine {
             order.quantity.as_f64(),
             limit_price,
         ) else {
-            self.stats.orders_rejected += 1;
-            tracing::warn!(%instrument_id, order_id = order.id, "无法确认 IF 市价单最坏成交价，拒绝放行");
+            self.record_order_rejected("insufficient_depth");
+            tracing::warn!(%instrument_id, order_id = order.id, "盘口深度不足，无法确认 IF 订单最坏成交价");
             return true;
         };
         let result = self.check_future_order_against_pending(
@@ -2546,7 +2568,7 @@ impl BacktestEngine {
                 false
             }
             Err(error) => {
-                self.stats.orders_rejected += 1;
+                self.record_order_rejected(error.code());
                 tracing::warn!(%instrument_id, %error, "IF 订单被期货守门拒绝");
                 true
             }
@@ -2622,7 +2644,7 @@ impl BacktestEngine {
         quantity: f64,
         worst_price: f64,
         trade_date: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::future::FutureOrderError> {
         let mut orders = self.active_future_risk_orders(instrument_id);
         orders.push(FutureRiskOrder {
             order_id: u64::MAX,
@@ -2660,11 +2682,13 @@ impl BacktestEngine {
         trade_date: &str,
         orders: &[FutureRiskOrder],
         first_side: Side,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::future::FutureOrderError> {
         let ledger = self.future_ledger.as_ref().expect("刚检查 IF 账本");
-        let account = ledger
-            .account(instrument_id)
-            .ok_or_else(|| format!("{instrument_id} 未注册期货账本"))?;
+        let account = ledger.account(instrument_id).ok_or_else(|| {
+            crate::future::FutureOrderError::UnknownInstrument(format!(
+                "{instrument_id} 未注册期货账本"
+            ))
+        })?;
         let mark = self
             .bt_state
             .bar_mid_by_instrument
@@ -2689,7 +2713,7 @@ impl BacktestEngine {
             };
             let equity_at_fill =
                 equity_at_mark + position * (order.worst_price - mark) * multiplier;
-            let fee = ledger.check_order_at_position(
+            let fee = ledger.check_order_at_position_with_reason(
                 instrument_id,
                 order.side,
                 order.worst_price,
@@ -2707,8 +2731,10 @@ impl BacktestEngine {
                 let margin_at_mark =
                     position.abs() * mark * multiplier * ledger.config().margin_rate;
                 if margin_at_mark > equity_at_mark + 1e-6 {
-                    return Err(format!(
-                        "{instrument_id} 按最新 bar 价计算的保证金不足：{margin_at_mark:.2} > 压力后权益 {equity_at_mark:.2}"
+                    return Err(crate::future::FutureOrderError::InsufficientMargin(
+                        format!(
+                            "{instrument_id} 按最新 bar 价计算的保证金不足：{margin_at_mark:.2} > 压力后权益 {equity_at_mark:.2}"
+                        ),
                     ));
                 }
             }
@@ -4643,6 +4669,7 @@ impl BacktestEngine {
             events_processed: self.stats.events_processed,
             orders_accepted: self.stats.orders_accepted,
             orders_rejected: self.stats.orders_rejected,
+            orders_rejected_by_reason: self.stats.orders_rejected_by_reason.clone(),
             fills: self.stats.fills,
             orders_cancelled: self.stats.orders_cancelled,
             orders_modified: self.stats.orders_modified,
@@ -9318,6 +9345,7 @@ mod tests {
     const IF_ID: &str = "IF2512.CFFEX";
     const IF_LAST_DAY: &str = "2025-12-19";
     const IF_PREV_DAY_NS: i64 = 1_765_814_400_000_000_000; // 2025-12-16 00:00 +08:00
+    const IF_DAY_NS: i64 = 86_400_000_000_000; // 一天的纳秒数
 
     fn if_instrument(last_trade_date: &str) -> FutureInstrument {
         FutureInstrument {
@@ -9396,10 +9424,17 @@ mod tests {
             "确认终结的挂单必须释放保证金占用快照"
         );
 
-        let last_day_ns = IF_PREV_DAY_NS + 86_400_000_000_000_000;
+        let last_day_ns = IF_PREV_DAY_NS + 3 * IF_DAY_NS;
         engine.set_future_bar_timestamp(IF_ID, Timestamp::from_nanos(last_day_ns));
         submit_if_limit(&mut engine, 72, Side::Buy, 4000.0, 1.0);
         assert_eq!(engine.stats.orders_rejected, 1, "末日开仓必须被拒绝");
+        assert_eq!(
+            engine
+                .stats
+                .orders_rejected_by_reason
+                .get("last_trade_open"),
+            Some(&1)
+        );
         assert_eq!(
             engine.config.matching_engine.active_order_remaining(72),
             Some(0.0)
@@ -9485,7 +9520,7 @@ mod tests {
                 .apply_fill(id, Side::Buy, 4000.0, 1.0, "2025-12-16")
                 .expect("独立开仓");
         }
-        let second_day_ns = IF_PREV_DAY_NS + 86_400_000_000_000_000;
+        let second_day_ns = IF_PREV_DAY_NS + IF_DAY_NS;
         engine
             .process_future_day_end(
                 "1999-01-01",
@@ -9525,7 +9560,7 @@ mod tests {
     #[test]
     fn if_empty_position_delivery_has_one_auditable_event() {
         let mut engine = if_engine(2_000_000.0, IF_LAST_DAY);
-        let last_day_ns = IF_PREV_DAY_NS + 3 * 86_400_000_000_000_000;
+        let last_day_ns = IF_PREV_DAY_NS + 3 * IF_DAY_NS;
         engine
             .process_future_day_end(
                 IF_LAST_DAY,
@@ -9558,6 +9593,56 @@ mod tests {
         // 交割完成后同一合约的任何新委托都必须拒绝，不能重新开仓。
         submit_if_limit(&mut engine, 73, Side::Buy, 4000.0, 1.0);
         assert_eq!(engine.stats.orders_rejected, 1);
+    }
+
+    #[test]
+    fn if_rejection_reason_codes_are_stable_and_sum_to_total() {
+        let mut engine = if_engine(2_000_000.0, "2025-12-31");
+
+        submit_if_limit(&mut engine, 101, Side::Buy, 4000.0, 1.5);
+        assert_eq!(
+            engine
+                .stats
+                .orders_rejected_by_reason
+                .get("invalid_quantity"),
+            Some(&1)
+        );
+
+        submit_if_limit(&mut engine, 102, Side::Buy, 4000.1, 1.0);
+        assert_eq!(
+            engine
+                .stats
+                .orders_rejected_by_reason
+                .get("invalid_price_tick"),
+            Some(&1)
+        );
+
+        let mut order = Order::future(
+            103,
+            if_instrument("2025-12-31"),
+            Side::Buy,
+            OrderType::Market,
+            Quantity::from_f64(101.0),
+            TimeInForce::IOC,
+        );
+        order.instrument_id = IF_ID.to_string();
+        engine.handle_submit(order);
+        assert_eq!(
+            engine
+                .stats
+                .orders_rejected_by_reason
+                .get("insufficient_depth"),
+            Some(&1)
+        );
+
+        let reason_total: u64 = engine.stats.orders_rejected_by_reason.values().sum();
+        assert_eq!(reason_total, engine.stats.orders_rejected);
+        let result = engine.run();
+        assert_eq!(
+            result.orders_rejected_by_reason,
+            engine.stats.orders_rejected_by_reason
+        );
+        assert_eq!(result.orders_rejected, 3);
     }
 
     #[test]
@@ -9597,6 +9682,13 @@ mod tests {
             engine.stats.orders_rejected, 1,
             "按盘口最坏成交价超预算的市价买单必须被拒"
         );
+        assert_eq!(
+            engine
+                .stats
+                .orders_rejected_by_reason
+                .get("insufficient_margin"),
+            Some(&1)
+        );
         assert_eq!(engine.stats.fills, 0);
         let account = engine
             .future_ledger()
@@ -9623,6 +9715,13 @@ mod tests {
         assert_eq!(
             engine.stats.orders_rejected, 1,
             "两手合计 240,000 保证金 > 200,000 权益"
+        );
+        assert_eq!(
+            engine
+                .stats
+                .orders_rejected_by_reason
+                .get("insufficient_margin"),
+            Some(&1)
         );
         assert_eq!(
             engine.config.matching_engine.active_order_remaining(92),

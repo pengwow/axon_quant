@@ -71,6 +71,8 @@ pub struct PyBacktestResult {
     #[pyo3(get)]
     pub orders_rejected: u64,
     #[pyo3(get)]
+    pub orders_rejected_by_reason: BTreeMap<String, u64>,
+    #[pyo3(get)]
     pub orders_cancelled: u64,
     #[pyo3(get)]
     pub orders_modified: u64,
@@ -159,6 +161,7 @@ impl From<&BacktestResult> for PyBacktestResult {
             events_processed: r.events_processed,
             orders_accepted: r.orders_accepted,
             orders_rejected: r.orders_rejected,
+            orders_rejected_by_reason: r.orders_rejected_by_reason.clone(),
             orders_cancelled: r.orders_cancelled,
             orders_modified: r.orders_modified,
             fills: r.fills,
@@ -232,6 +235,7 @@ impl PyBacktestResult {
             events_processed: run.events_processed,
             orders_accepted: run.orders_accepted,
             orders_rejected: run.orders_rejected,
+            orders_rejected_by_reason: run.orders_rejected_by_reason.clone(),
             orders_cancelled: run.orders_cancelled,
             orders_modified: run.orders_modified,
             fills: run.fills,

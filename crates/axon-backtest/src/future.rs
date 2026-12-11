@@ -12,6 +12,57 @@ use axon_core::market::Side;
 use axon_core::types::FutureInstrument;
 use serde::{Deserialize, Serialize};
 
+/// 期货订单守门拒绝原因。`code()` 是跨 Rust/Python 的稳定统计键，
+/// 展示文案只进入日志，不能用于上游聚合。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FutureOrderError {
+    /// 合约未注册独立账本。
+    UnknownInstrument(String),
+    /// 数量不是正数或整数手。
+    InvalidQuantity(String),
+    /// 限价不是合法的最小变动价位整数倍。
+    InvalidPriceTick(String),
+    /// 已交割或超过最后交易日。
+    Expired(String),
+    /// 最后交易日试图开仓、加仓或反手。
+    LastTradeOpen(String),
+    /// 穿仓冻结后试图开仓。
+    Ruined(String),
+    /// 压力成交价或最新 bar 价下保证金不足。
+    InsufficientMargin(String),
+}
+
+impl FutureOrderError {
+    /// 稳定的机器可读原因码。
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::UnknownInstrument(_) => "unknown_instrument",
+            Self::InvalidQuantity(_) => "invalid_quantity",
+            Self::InvalidPriceTick(_) => "invalid_price_tick",
+            Self::Expired(_) => "expired",
+            Self::LastTradeOpen(_) => "last_trade_open",
+            Self::Ruined(_) => "ruined",
+            Self::InsufficientMargin(_) => "insufficient_margin",
+        }
+    }
+}
+
+impl std::fmt::Display for FutureOrderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownInstrument(message)
+            | Self::InvalidQuantity(message)
+            | Self::InvalidPriceTick(message)
+            | Self::Expired(message)
+            | Self::LastTradeOpen(message)
+            | Self::Ruined(message)
+            | Self::InsufficientMargin(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for FutureOrderError {}
+
 /// 固定期货费用与保证金假设。整段回测不变，不代表历史真实费率。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FutureAccountConfig {
@@ -319,24 +370,34 @@ impl FutureLedger {
         quantity: f64,
         limit_price: Option<f64>,
     ) -> Result<(), String> {
-        let account = self
-            .accounts
-            .get(instrument_id)
-            .ok_or_else(|| format!("{instrument_id} 未注册期货账本"))?;
+        self.validate_order_with_reason(instrument_id, quantity, limit_price)
+            .map_err(|error| error.to_string())
+    }
+
+    /// 引擎守门使用结构化原因码；公开校验方法继续保持 String 错误契约。
+    pub(crate) fn validate_order_with_reason(
+        &self,
+        instrument_id: &str,
+        quantity: f64,
+        limit_price: Option<f64>,
+    ) -> Result<(), FutureOrderError> {
+        let account = self.accounts.get(instrument_id).ok_or_else(|| {
+            FutureOrderError::UnknownInstrument(format!("{instrument_id} 未注册期货账本"))
+        })?;
         let lot_count = quantity / account.spec.lot_size;
         if !quantity.is_finite() || quantity <= 0.0 || (lot_count - lot_count.round()).abs() > 1e-9
         {
-            return Err(format!(
+            return Err(FutureOrderError::InvalidQuantity(format!(
                 "{instrument_id} 期货订单数量必须是整手，收到 {quantity}"
-            ));
+            )));
         }
         if let Some(price) = limit_price {
             let ticks = price / account.spec.price_tick;
             if !price.is_finite() || price <= 0.0 || (ticks - ticks.round()).abs() > 1e-9 {
-                return Err(format!(
+                return Err(FutureOrderError::InvalidPriceTick(format!(
                     "{instrument_id} 委托价 {price} 不符合最小变动价位 {}",
                     account.spec.price_tick
-                ));
+                )));
             }
         }
         Ok(())
@@ -359,12 +420,37 @@ impl FutureLedger {
         equity: f64,
         trade_date: &str,
     ) -> Result<f64, String> {
-        let account = self
-            .accounts
-            .get(instrument_id)
-            .ok_or_else(|| format!("{instrument_id} 未注册期货账本"))?;
+        self.check_order_at_position_with_reason(
+            instrument_id,
+            side,
+            price,
+            quantity,
+            position,
+            equity,
+            trade_date,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    /// 引擎压力序列需要按原因码聚合，因此保留类型化内部入口。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_order_at_position_with_reason(
+        &self,
+        instrument_id: &str,
+        side: Side,
+        price: f64,
+        quantity: f64,
+        position: f64,
+        equity: f64,
+        trade_date: &str,
+    ) -> Result<f64, FutureOrderError> {
+        let account = self.accounts.get(instrument_id).ok_or_else(|| {
+            FutureOrderError::UnknownInstrument(format!("{instrument_id} 未注册期货账本"))
+        })?;
         if account.delivered || trade_date > account.spec.last_trade_date.as_str() {
-            return Err(format!("{instrument_id} 已到期交割，不再接受交易"));
+            return Err(FutureOrderError::Expired(format!(
+                "{instrument_id} 已到期交割，不再接受交易"
+            )));
         }
         let signed = if side == Side::Buy {
             quantity
@@ -374,12 +460,14 @@ impl FutureLedger {
         let closing = position != 0.0 && position.signum() != signed.signum();
         let opens = !closing || signed.abs() > position.abs();
         if trade_date == account.spec.last_trade_date.as_str() && opens {
-            return Err(format!(
+            return Err(FutureOrderError::LastTradeOpen(format!(
                 "{instrument_id} 最后交易日只允许平仓，禁止新开仓/反手"
-            ));
+            )));
         }
         if account.ruined && opens {
-            return Err(format!("{instrument_id} 已穿仓冻结，只允许减仓"));
+            return Err(FutureOrderError::Ruined(format!(
+                "{instrument_id} 已穿仓冻结，只允许减仓"
+            )));
         }
         let rate = if closing {
             self.config
@@ -400,9 +488,9 @@ impl FutureLedger {
         let projected_margin =
             new_position.abs() * price * account.spec.multiplier * self.config.margin_rate;
         if projected_margin + estimated_fee > equity + 1e-6 {
-            return Err(format!(
+            return Err(FutureOrderError::InsufficientMargin(format!(
                 "{instrument_id} 可用保证金不足：预计保证金 {projected_margin:.2} + 费用 {estimated_fee:.2} > 压力后权益 {equity:.2}"
-            ));
+            )));
         }
         Ok(estimated_fee)
     }
@@ -430,7 +518,8 @@ impl FutureLedger {
         trade_date: &str,
         delivery: bool,
     ) -> Result<FutureFillOutcome, String> {
-        self.validate_order(instrument_id, quantity, None)?;
+        self.validate_order(instrument_id, quantity, None)
+            .map_err(|error| error.to_string())?;
         if !price.is_finite() || price <= 0.0 {
             return Err(format!("{instrument_id} 成交价非法: {price}"));
         }

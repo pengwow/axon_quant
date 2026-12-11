@@ -62,6 +62,8 @@
 //! - 字段类型不匹配 / 枚举值非法 → `PyValueError`
 //! - 未知 `event.type` → `PyValueError`(列支持清单便于排查)
 
+use std::collections::BTreeMap;
+
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
@@ -931,6 +933,12 @@ impl PyRunResult {
         self.inner.orders_rejected
     }
 
+    /// 按稳定原因码聚合的拒单数。
+    #[getter]
+    fn orders_rejected_by_reason(&self) -> BTreeMap<String, u64> {
+        self.inner.orders_rejected_by_reason.clone()
+    }
+
     /// 成交总数
     #[getter]
     fn fills(&self) -> u64 {
@@ -1249,6 +1257,10 @@ impl PyRunResult {
         d.set_item("events_processed", self.inner.events_processed)?;
         d.set_item("orders_accepted", self.inner.orders_accepted)?;
         d.set_item("orders_rejected", self.inner.orders_rejected)?;
+        d.set_item(
+            "orders_rejected_by_reason",
+            &self.inner.orders_rejected_by_reason,
+        )?;
         d.set_item("fills", self.inner.fills)?;
         d.set_item("orders_cancelled", self.inner.orders_cancelled)?;
         d.set_item("orders_modified", self.inner.orders_modified)?;
@@ -1320,6 +1332,12 @@ impl PyRunStats {
     #[getter]
     fn orders_rejected(&self) -> u64 {
         self.inner.orders_rejected
+    }
+
+    /// 按稳定原因码聚合的拒单数。
+    #[getter]
+    fn orders_rejected_by_reason(&self) -> BTreeMap<String, u64> {
+        self.inner.orders_rejected_by_reason.clone()
     }
 
     #[getter]
