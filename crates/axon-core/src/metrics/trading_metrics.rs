@@ -106,6 +106,14 @@ impl TradingMetrics {
         self.trade_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// 只累加手续费，不增加交易笔数或改变胜率。
+    ///
+    /// 期货开仓费发生在开仓 fill，而 `record_trade` 仍只在平仓归因时调用；
+    /// 这类市场在每笔 fill 后单独记账，避免漏计开仓费或虚增平仓笔数。
+    pub fn record_fee(&self, fees: i64) {
+        self.total_fees.fetch_add(fees, Ordering::Relaxed);
+    }
+
     /// 记录单步 log return(× 1e9 定点)
     pub fn record_log_return(&self, lr: i64) {
         self.log_return_sum.fetch_add(lr, Ordering::Relaxed);

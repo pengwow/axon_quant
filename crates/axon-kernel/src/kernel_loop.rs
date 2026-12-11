@@ -107,6 +107,8 @@ pub struct Kernel {
     ledger_fill_cursor: usize,
     /// 内核显式订单号 → 品种/方向，供 Order/Fill 事件精确路由。
     order_metadata: HashMap<u64, (String, Instrument, axon_core::Side)>,
+    /// IF：完整 ID → bar 时间戳 → 官方 settle。仅日终结算消费。
+    future_bars: BTreeMap<String, BTreeMap<i64, f64>>,
 }
 
 impl Kernel {
@@ -139,6 +141,7 @@ impl Kernel {
             last_report_at: None,
             ledger_fill_cursor: 0,
             order_metadata: HashMap::new(),
+            future_bars: BTreeMap::new(),
         }
     }
 
@@ -384,8 +387,32 @@ impl Kernel {
         Ok(())
     }
 
+    /// 注入 IF 官方 settle 序列；必须在 `run_history` 前设置。
+    pub fn set_future_bars(&mut self, bars: BTreeMap<String, BTreeMap<i64, f64>>) {
+        self.future_bars = bars;
+    }
+
+    /// 期货账户、逐日结算与强平/交割报告。
+    pub fn future_report(&self) -> Option<axon_backtest::future::FutureReport> {
+        self.core.future_report()
+    }
+
     /// 历史回测入口：灌帧 + 跑完 + 收尾
     pub fn run_history(&mut self, frames: Vec<GridFrame>) -> Result<KernelResult, KernelError> {
+        if self.config.future_account_config.is_some() {
+            if self.config.instruments_by_id.is_empty() {
+                return Err(KernelError::Pump(
+                    "IF 回测缺少逐 ID Future 合约规格".to_string(),
+                ));
+            }
+            for (id, instrument) in self.config.instruments_by_id.all() {
+                if !matches!(instrument, Instrument::Future(_)) {
+                    return Err(KernelError::Pump(format!(
+                        "IF 独立账本不能与非 Future 合约 {id} 混跑"
+                    )));
+                }
+            }
+        }
         self.load_frames(frames)?;
         self.run()
     }
@@ -752,6 +779,17 @@ impl Kernel {
                     if let Some(states) = self.frame_states.remove(&frame.ts.nanos) {
                         frame.states = states;
                     }
+                    if self.core.has_future_accounting() {
+                        // 必须在策略目标与订单守门之前写入真实 bar 时间：
+                        // 日线网格时钟早一天，会错误放行最后交易日开仓并混淆今昨仓。
+                        for (id, _, bar) in &frame.bars {
+                            self.core.set_future_bar_timestamp(id, bar.timestamp.nanos);
+                            let trade_date =
+                                axon_backtest::future::trade_date_from_ns(bar.timestamp.nanos);
+                            self.core
+                                .cancel_future_orders_on_last_trade_day(id, &trade_date);
+                        }
+                    }
                     let positions_override = self.sink.strategy_positions();
                     let prices_override = self.sink.strategy_last_prices();
                     let out = self.lifecycle.on_bar_closed(
@@ -764,6 +802,43 @@ impl Kernel {
                         positions_override.as_ref(),
                         prices_override.as_ref(),
                     )?;
+                    if self.core.has_future_accounting() {
+                        // 引擎时钟使用网格起始时间，而 Python 原始 bar 时间戳是
+                        // 日线收盘时间；按 frame.ts 对应的原始 bar 索引取值。
+                        // 首轮 per_symbol 单合约直接取该品种当前帧的 settle。
+                        let mut settlements: Vec<(String, f64, String, i64)> = Vec::new();
+                        for (id, _, bar) in &frame.bars {
+                            // 缺 settle 必须终止，不能 filter_map 后把该账户静默跳过。
+                            let settle = self
+                                .future_bars
+                                .get(id)
+                                .and_then(|table| table.get(&bar.timestamp.nanos))
+                                .ok_or_else(|| {
+                                    KernelError::Pump(format!(
+                                        "{id} 缺少 {} 官方 settle，禁止按 close 结算",
+                                        bar.timestamp.nanos
+                                    ))
+                                })?;
+                            settlements.push((
+                                id.clone(),
+                                *settle,
+                                axon_backtest::future::trade_date_from_ns(bar.timestamp.nanos),
+                                bar.timestamp.nanos,
+                            ));
+                        }
+                        // 默认值仅供旧的单合约直接调用；实际交易日和时间已在
+                        // 每条 settlement 中按该 ID 的原始 bar 提供。
+                        let trade_date = String::new();
+                        let timestamp_ns = frame.ts.nanos;
+                        self.core
+                            .process_future_day_end(&trade_date, timestamp_ns, &settlements)
+                            .map_err(|error| {
+                                KernelError::Pump(format!(
+                                    "IF 日终结算失败 @ {}: {error}",
+                                    frame.ts.nanos
+                                ))
+                            })?;
+                    }
                     self.remember_submitted_orders(&out);
                     self.queue.push_batch(out);
                 }

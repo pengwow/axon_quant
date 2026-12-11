@@ -18,7 +18,9 @@ use axon_backtest::L1MatchingEngine;
 use axon_backtest::engine::{BacktestEngine, BacktestEngineConfig, FeeConfig, RunResult};
 use axon_backtest::margin::MarginSpec;
 use axon_core::portfolio::{FillRecord, TradeRecord};
-use axon_core::types::{EquityInstrument, Instrument, SwapInstrument, SwapSettle, Symbol};
+use axon_core::types::{
+    EquityInstrument, FutureInstrument, Instrument, SwapInstrument, SwapSettle, Symbol,
+};
 use axon_core::{Event, EventQueue, SimulatedClock, Timestamp};
 
 /// 品种撮合口径(现货 / 永续 / 股票)
@@ -46,6 +48,8 @@ pub enum InstrumentMode {
         /// 当日买入是否下一交易日才可卖（cn_a=true，us=false）
         t_plus_one: bool,
     },
+    /// 到期线性期货；完整 ID 路径按合约分别提供规格，禁止用全局到期日。
+    Future(FutureInstrument),
 }
 
 impl InstrumentMode {
@@ -80,6 +84,7 @@ impl InstrumentMode {
                 lot_size: *lot_size,
                 t_plus_one: *t_plus_one,
             }),
+            InstrumentMode::Future(future) => Instrument::Future(future.clone()),
             InstrumentMode::Spot => parsed,
         }
     }
@@ -153,6 +158,8 @@ pub struct KernelConfig {
     pub funding_by_instrument_id: BTreeMap<String, BTreeMap<i64, (f64, f64)>>,
     /// 网格屏障的期望品种全集(回测可精确知道;为空时由 `load_frames` 推导)
     pub expected_instruments: HashSet<String>,
+    /// 显式启用的 CFFEX IF 固定保证金/费率；None = 旧市场路径。
+    pub future_account_config: Option<axon_backtest::future::FutureAccountConfig>,
 }
 
 impl Default for KernelConfig {
@@ -173,6 +180,7 @@ impl Default for KernelConfig {
             capital_budget: None,
             funding_by_instrument_id: BTreeMap::new(),
             expected_instruments: HashSet::new(),
+            future_account_config: None,
         }
     }
 }
@@ -252,6 +260,19 @@ impl KernelCore {
         if !config.instruments_by_id.is_empty() {
             // 只有显式完整 ID 路径改变保证金键与排序；旧 Rust/journal 路径保持 canonical parity。
             engine = engine.with_full_instrument_ids();
+        }
+        if let Some(future_config) = config.future_account_config {
+            let mut accounts = Vec::new();
+            for (id, instrument) in config.instruments_by_id.all() {
+                if let Instrument::Future(spec) = instrument {
+                    accounts.push((id.to_string(), spec.clone()));
+                }
+            }
+            if !accounts.is_empty() {
+                engine
+                    .enable_future_accounting(future_config, accounts)
+                    .expect("已校验的 Future 规格不应重复注册或非法");
+            }
         }
         // 与 `BacktestRunner::run()` 一致的撮合配置(parity 常量)
         engine.with_auto_rebalance(config.rebalance_threshold);
@@ -528,6 +549,43 @@ impl KernelCore {
     /// 保证金检查与强平(未启用保证金时引擎侧 no-op)
     pub fn check_margin(&mut self) {
         self.engine.check_margin();
+    }
+
+    /// 记录当前 IF 原始 bar 时间，避免日线网格时钟导致审计日期早一天。
+    pub fn set_future_bar_timestamp(&mut self, instrument_id: &str, timestamp_ns: i64) {
+        self.engine
+            .set_future_bar_timestamp(instrument_id, Timestamp::from_nanos(timestamp_ns));
+    }
+
+    /// 最后交易日开盘决策前撤销该合约的在途挂单。
+    pub fn cancel_future_orders_on_last_trade_day(
+        &mut self,
+        instrument_id: &str,
+        trade_date: &str,
+    ) {
+        self.engine
+            .cancel_future_orders_on_last_trade_day(instrument_id, trade_date);
+    }
+
+    /// IF 日终结算、风险减仓与到期交割。
+    pub fn process_future_day_end(
+        &mut self,
+        trade_date: &str,
+        timestamp_ns: i64,
+        settlements: &[(String, f64, String, i64)],
+    ) -> Result<(), String> {
+        self.engine
+            .process_future_day_end(trade_date, timestamp_ns, settlements)
+    }
+
+    /// 是否启用了 IF 独立账本。
+    pub fn has_future_accounting(&self) -> bool {
+        self.engine.future_ledger().is_some()
+    }
+
+    /// 导出期货账户与事件的可序列化快照。
+    pub fn future_report(&self) -> Option<axon_backtest::future::FutureReport> {
+        self.engine.future_report()
     }
 
     /// 引擎内部队列还剩多少事件

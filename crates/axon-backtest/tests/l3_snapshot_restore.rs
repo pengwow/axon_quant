@@ -104,6 +104,16 @@ fn make_limit(id: u64, instrument: &Instrument, side: Side, price: f64, qty: f64
             Quantity::from_f64(qty),
             TimeInForce::GTC,
         ),
+        Instrument::Future(future) => Order::future(
+            id,
+            future.clone(),
+            side,
+            OrderType::Limit {
+                price: Price::from_f64(price),
+            },
+            Quantity::from_f64(qty),
+            TimeInForce::GTC,
+        ),
     };
     order.with_test_timestamp(Timestamp::from_nanos(0))
 }

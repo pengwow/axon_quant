@@ -473,6 +473,14 @@ impl StreamingEngine {
                 Quantity::from_f64(qty),
                 TimeInForce::GTC,
             ),
+            Instrument::Future(future) => Order::future(
+                id,
+                future,
+                side,
+                limit,
+                Quantity::from_f64(qty),
+                TimeInForce::GTC,
+            ),
         }
     }
 }
