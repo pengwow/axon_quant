@@ -95,6 +95,14 @@ fn make_market_order(id: u64, instrument: &Instrument, side: Side, qty: f64) -> 
             Quantity::from_f64(qty),
             TimeInForce::IOC,
         ),
+        Instrument::Future(future) => Order::future(
+            id,
+            future.clone(),
+            side,
+            OrderType::Market,
+            Quantity::from_f64(qty),
+            TimeInForce::IOC,
+        ),
     }
 }
 
@@ -429,6 +437,16 @@ fn make_limit_order_pub(
             id,
             e.symbol.clone(),
             e.currency.clone(),
+            side,
+            OrderType::Limit {
+                price: Price::from_f64(price),
+            },
+            Quantity::from_f64(qty),
+            TimeInForce::GTC,
+        ),
+        Instrument::Future(future) => Order::future(
+            id,
+            future.clone(),
             side,
             OrderType::Limit {
                 price: Price::from_f64(price),

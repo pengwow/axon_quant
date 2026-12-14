@@ -10,7 +10,8 @@ use super::types::OrderType;
 use crate::market::Side;
 use crate::time::Timestamp;
 use crate::types::{
-    EquityInstrument, Instrument, Quantity, SpotInstrument, SwapInstrument, SwapSettle, Symbol,
+    EquityInstrument, FutureInstrument, Instrument, Quantity, SpotInstrument, SwapInstrument,
+    SwapSettle, Symbol,
 };
 
 /// 订单主体
@@ -144,6 +145,33 @@ impl Order {
             lot_size: 100.0,
             t_plus_one: true,
         });
+        Self {
+            id,
+            instrument_id: instrument.legacy_routing_id(),
+            instrument,
+            side,
+            order_type,
+            quantity,
+            filled_quantity: Quantity::default(),
+            time_in_force,
+            status: OrderStatus::Created,
+            created_at: Timestamp::now(),
+            updated_at: None,
+            reject_reason: None,
+            client_order_id: None,
+        }
+    }
+
+    /// 构造到期期货订单；合约乘数/最后交易日等规格随订单保存。
+    pub fn future(
+        id: OrderId,
+        future: FutureInstrument,
+        side: Side,
+        order_type: OrderType,
+        quantity: Quantity,
+        time_in_force: TimeInForce,
+    ) -> Self {
+        let instrument = Instrument::Future(future);
         Self {
             id,
             instrument_id: instrument.legacy_routing_id(),

@@ -35,7 +35,7 @@ members = [
 
 # 统一的目标目录,加速增量编译
 [workspace.package]
-version = "0.28.1"
+version = "0.29.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "Apache-2.0"

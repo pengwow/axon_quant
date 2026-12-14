@@ -201,6 +201,14 @@ pub fn dict_to_order<'py>(dict: &Bound<'py, PyDict>) -> PyResult<Order> {
             Quantity::from_f64(quantity),
             tif,
         ),
+        Instrument::Future(future) => Order::future(
+            id,
+            future,
+            side,
+            order_type,
+            Quantity::from_f64(quantity),
+            tif,
+        ),
     };
     // 完整 instrument_id 是跨 venue 的账务/路由主键；旧调用方不传时保留
     // Order 构造器生成的 legacy ID，避免改变加密市场行为。

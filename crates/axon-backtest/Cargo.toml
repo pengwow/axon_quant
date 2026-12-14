@@ -41,6 +41,8 @@ async-trait = "0.1"
 csv = "1.3"
 # 0.4.0:PaperTradingEngine partial fill 裁决用(seed 化 rng)
 rand = { workspace = true }
+# IF 交易日按 Asia/Shanghai 从日线时间戳还原；固定 +8 不依赖运行机器时区。
+chrono = { workspace = true }
 
 # Stage 2:列式存储桥(arrow 57,workspace 统一)
 # `optional = true` 让非 `python` feature 时不引入,避免对纯 Rust 用户造成编译开销

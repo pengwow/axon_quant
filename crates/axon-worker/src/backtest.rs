@@ -546,6 +546,7 @@ impl BacktestRunner {
             events_processed: run_result.events_processed,
             orders_accepted: run_result.orders_accepted,
             orders_rejected: run_result.orders_rejected,
+            orders_rejected_by_reason: run_result.orders_rejected_by_reason,
             orders_cancelled: run_result.orders_cancelled,
             orders_modified: run_result.orders_modified,
             fills: run_result.fills,
@@ -665,6 +666,9 @@ pub struct BacktestResult {
     pub orders_accepted: u64,
     /// 拒绝的订单数
     pub orders_rejected: u64,
+    /// 按稳定原因码聚合的拒单数。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub orders_rejected_by_reason: BTreeMap<String, u64>,
     /// 取消的订单数
     pub orders_cancelled: u64,
     /// 修改的订单数

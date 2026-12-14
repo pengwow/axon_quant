@@ -15,6 +15,8 @@
 #![warn(rust_2018_idioms)]
 
 pub mod engine;
+/// 到期线性期货的 FIFO、保证金与每日结算账本
+pub mod future;
 pub mod impact;
 /// 永续合约保证金核算与强平计划
 pub mod margin;

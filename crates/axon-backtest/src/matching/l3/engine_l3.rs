@@ -818,6 +818,9 @@ pub(crate) fn build_leg_order(
             quantity,
             tif,
         ),
+        Instrument::Future(future) => {
+            Order::future(id, future.clone(), side, order_type, quantity, tif)
+        }
     }
 }
 

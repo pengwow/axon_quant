@@ -556,6 +556,9 @@ fn build_order(instrument: &Instrument, side: Side, qty: f64, ref_price: Option<
             quantity,
             tif,
         ),
+        Instrument::Future(future) => {
+            Order::future(0, future.clone(), side, order_type, quantity, tif)
+        }
     }
 }
 

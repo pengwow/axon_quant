@@ -145,6 +145,7 @@ fn instrument_id(instrument: &Instrument) -> &'static str {
         Instrument::Spot(_) => SPOT_ID,
         Instrument::Swap(_) => PERP_ID,
         Instrument::Equity(_) => "600000.XSHG",
+        Instrument::Future(_) => "IF2512.CFFEX",
     }
 }
 

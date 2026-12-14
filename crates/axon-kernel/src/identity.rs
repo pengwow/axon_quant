@@ -67,13 +67,41 @@ pub fn resolve_instrument_id(
     mode: InstrumentMode,
 ) -> Result<ResolvedInstrument, String> {
     let id = InstrumentId::new(value).map_err(|e| format!("无效 instrument_id {value:?}: {e}"))?;
-    if let InstrumentMode::Equity {
-        currency,
-        lot_size,
-        t_plus_one,
-    } = &mode
-    {
-        return resolve_equity(&id, value, currency, *lot_size, *t_plus_one);
+    match &mode {
+        InstrumentMode::Equity {
+            currency,
+            lot_size,
+            t_plus_one,
+        } => return resolve_equity(&id, value, currency, *lot_size, *t_plus_one),
+        InstrumentMode::Future(spec) => {
+            let venue = id.venue();
+            let symbol = id.symbol();
+            if venue.is_empty() || symbol.is_empty() {
+                return Err(format!("instrument_id {value} 缺少 venue 或 symbol"));
+            }
+            if symbol != spec.symbol.as_str() {
+                return Err(format!(
+                    "instrument_id {value} 与显式 Future 规格 {} 不一致",
+                    spec.symbol.as_str()
+                ));
+            }
+            if !spec.multiplier.is_finite()
+                || spec.multiplier <= 0.0
+                || !spec.lot_size.is_finite()
+                || spec.lot_size <= 0.0
+                || !spec.price_tick.is_finite()
+                || spec.price_tick <= 0.0
+                || spec.last_trade_date.is_empty()
+            {
+                return Err(format!("instrument_id {value} 的 Future 规格不完整"));
+            }
+            return Ok(ResolvedInstrument {
+                instrument_id: id.to_string(),
+                instrument: Instrument::Future(spec.clone()),
+                raw_symbol: symbol.to_string(),
+            });
+        }
+        InstrumentMode::Spot | InstrumentMode::Swap { .. } => {}
     }
     let canonical = id.symbol();
     let (raw_symbol, is_perp) = match canonical.strip_suffix("-PERP") {
@@ -129,9 +157,9 @@ pub fn resolve_instrument_id(
             settle,
             contract_size,
         }),
-        // Equity 已在函数入口提前返回；此处仅为穷尽匹配占位，不会到达。
-        InstrumentMode::Equity { .. } => {
-            return Err("Equity 模式应在函数入口提前解析（内部错误）".to_string());
+        // Equity/Future 已在函数入口提前返回；此处仅为穷尽匹配占位。
+        InstrumentMode::Equity { .. } | InstrumentMode::Future(_) => {
+            return Err("Equity/Future 模式应在函数入口提前解析（内部错误）".to_string());
         }
     };
     Ok(ResolvedInstrument {
@@ -175,6 +203,29 @@ impl InstrumentRegistry {
         Ok(())
     }
 
+    /// 直接注册由市场适配器校验过的完整 ID 与合约规格。
+    pub fn register_instrument(
+        &mut self,
+        instrument_id: &str,
+        instrument: Instrument,
+        raw_symbol: impl Into<String>,
+    ) -> Result<ResolvedInstrument, String> {
+        let parsed = InstrumentId::new(instrument_id)
+            .map_err(|e| format!("无效 instrument_id {instrument_id:?}: {e}"))?;
+        if parsed.symbol() != instrument.base().as_str() {
+            return Err(format!(
+                "instrument_id {instrument_id} 的 symbol 与 Instrument 规格不一致"
+            ));
+        }
+        let resolved = ResolvedInstrument {
+            instrument_id: parsed.to_string(),
+            instrument,
+            raw_symbol: raw_symbol.into(),
+        };
+        self.register(resolved.clone())?;
+        Ok(resolved)
+    }
+
     /// 解析并注册完整 ID。
     pub fn resolve_and_register(
         &mut self,
@@ -189,6 +240,13 @@ impl InstrumentRegistry {
     /// 按完整 ID 查结构化规格。
     pub fn instrument(&self, instrument_id: &str) -> Option<&Instrument> {
         self.by_id.get(instrument_id)
+    }
+
+    /// 遍历已注册的完整 ID 与合约规格。
+    pub fn all(&self) -> impl Iterator<Item = (&str, &Instrument)> {
+        self.by_id
+            .iter()
+            .map(|(id, instrument)| (id.as_str(), instrument))
     }
 
     /// 完整 ID 对应的交易所原始代码。

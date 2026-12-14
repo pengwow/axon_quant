@@ -34,6 +34,9 @@ use axon_core::types::Instrument;
 /// 3. `Hold` → 跳过
 ///
 /// ponytail:`enum` 三态够用,无需 bitflags(actions 通常很短,< 10 个)。
+// Order 新增期货生命周期字段后体积增大；这是流式策略的既有公开枚举，
+// 为避免本功能连带修改所有 action 构造/匹配点，保留枚举内联布局。
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StrategyAction {
     /// 提交订单(走 `L1MatchingEngine::submit` 路径)
@@ -173,6 +176,14 @@ impl StreamingStrategy for SmaCrossover {
                         axon_core::market::Side::Buy,
                         limit,
                         axon_core::types::Quantity::from_f64(100.0),
+                        axon_core::order::TimeInForce::IOC,
+                    ),
+                    Instrument::Future(future) => Order::future(
+                        self.next_order_id,
+                        future.clone(),
+                        axon_core::market::Side::Buy,
+                        limit,
+                        axon_core::types::Quantity::from_f64(future.lot_size),
                         axon_core::order::TimeInForce::IOC,
                     ),
                 };

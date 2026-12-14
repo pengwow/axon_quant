@@ -681,6 +681,14 @@ impl PyDarkOrder {
                 Quantity::from_f64(self.quantity),
                 tif,
             ),
+            Instrument::Future(future) => Order::future(
+                self.order_id,
+                future.clone(),
+                side,
+                order_type,
+                Quantity::from_f64(self.quantity),
+                tif,
+            ),
         };
         RustDarkOrder::new(
             order,
@@ -1184,6 +1192,13 @@ fn instrument_fields(inst: &Instrument) -> (String, String, String, Option<Strin
             e.currency.to_string(),
             None,
             None,
+        ),
+        Instrument::Future(future) => (
+            "futures".to_string(),
+            future.symbol.to_string(),
+            future.currency.to_string(),
+            Some(future.last_trade_date.clone()),
+            Some(future.multiplier),
         ),
     }
 }
