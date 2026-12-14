@@ -6,6 +6,30 @@ All notable changes to AXON will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.29.0] - 2026-12-14
+
+### Added
+
+- **统一 InstrumentId**：新增 `Symbol.Venue` 身份类型，替换内核、策略、订单、成交与持仓中的裸 symbol；回测、paper/live driver、reconcile 与 OMS 按完整 ID 路由，修复跨 venue 同 raw 标的串用；Python 绑定、示例、测试与中英文文档同步
+- **A 股 Equity 回测**：`EquityInstrument` / `Instrument::Equity` / `Order::equity` 与身份解析；T+1 锁定与次日释放、100 股整手守门、CNY 按分逐笔计费、印花税/过户费附加费率；买入资金门禁（按盘口/限价与费用上界校验可用现金、目标调仓整手二分缩量、在途订单预留、撤单确认才释放）；用户 maker 成交双边记账；`InstrumentMode::Equity` 参数化为 `{currency, lot_size, t_plus_one}`（默认 CNY/100/T+1 保持 A 股行为，为美股等多市场铺路）
+- **到期线性期货合约与独立账本**：`FutureInstrument` 结构化规格（CNY、multiplier、lot_size、price_tick、last_trade_date）；`FutureLedger`/`FutureAccount` 支持整数手、乘数计入名义价值与费用、FIFO 今昨仓、每日无负债结算、维持保证金强平循环、最后交易日官方 settle 现金交割；成交前保证金守门 `reject_invalid_future_order` 单点收口（按盘口最坏成交价与在途委托压力序列检查，深度不足拒绝，新 bar 复核撤销超保证金旧挂单）；Kernel/绑定层支持 Future 注册与独立资金池
+- **期货拒单原因结构化计数**：`FutureOrderError` 8 类稳定原因码 + other 兜底，`RunStats`/`RunResult` 新增 `orders_rejected_by_reason`（空映射跳过序列化，不污染旧黄金快照），Python 绑定与 worker 透传
+- **策略事件回调地基**：`StrategyHost` 新增 `on_trade`/`on_quote`/`on_order`/`on_fill`（默认空实现，bar 主契约不变）；`MarketDataEvent` 增加可选 instrument，pump 从 WS symbol 可靠归因；回调意图统一走 sink 并计入 `orders_submitted`；重演期抑制行情与订单回调；新增事件 dispatch 延迟基准（bar/tick/Submit 三场景）
+- **paper 完整簿源、JSONL 录制与文件回放**：paper gateway 复用 `subscribe_book`，与 live 共用取样/TTL/录制流程；版本化 `BookRecordV1` 追加录制器；`FileBookReplay` 逐行流式读取、坏行计数、多品种、每拍 N 条；新增 testnet 簿与事件回调真网验证（ignored 用例）
+
+### Fixed
+
+- **`legacy_routing_id` 口径统一（InstrumentId 重构回归收口）**：`legacy_routing_id()` 区分 Spot/Swap/settle/Equity，同 raw 的 spot+perp 不再共用状态键；frame key、margin_specs、`margin_key_for`/`instrument_for_symbol`、live 对账 `fetch_venue_snapshot`、BacktestRunner `eng_id` 等全链路统一，修复强平事件被吃、持仓聚合为 0、resume 对账假阳性等
+- **事件上下文与簿快照（Review R1/R2）**：行情回调前刷新账户视图；PaperSink 优先使用事件 instrument，修复多品种报价串号；depth 增量不再当全量簿，live 从 axon-book 取样完整快照并做 TTL 清理；减仓/平仓跳过频率与价格带，保留熔断后的逃生通道；持仓/最新价采用执行层口径（LiveSink 从 OMS 投影净仓并消费实时 tick 价）；簿 TTL 仅在 `last_update_id` 推进时续期，停滞簿可正常清除
+- **live 回调目标**：回调 `SetTarget` 延迟至 `finish_bar` 统一调仓（`submit_from_callback`），增量 depth 不再污染最新价；bar 新目标覆盖同品种待执行的旧回调目标；初始持仓按 `instrument_mode` 解析（Swap 不再误映射为 Spot）；停滞簿过期后同序号不复活
+- **回放快照一致性**：同品种同批回放改为逐条注入立即 step，quote 不再读到末行快照；同 seq 取样复用展示时间戳，保证录制→回放快照逐字段一致；testnet 改用 REST 撤单，只认 WS 终态产生的 `on_order`
+
+### Changed
+
+- **BREAKING**：InstrumentId 重构后 `legacy_routing_id()` 返回值区分 Spot/Swap/settle（如 `BTC/USDT` vs `BTC/USDT:SWAP(usd_margin)`），显式硬编码旧格式 ID 的调用点需改为 `instrument.legacy_routing_id()` 派生
+- **BREAKING**：`InstrumentMode` 因含 `Symbol` 由 `Copy` 改 `Clone`；`consume_session_events` 新增 `instrument_mode` 参数
+- README 与内核文档改为「bar 级目标决策 + 可选只读回调」的策略范式边界说明
+
 ## [0.28.0] - 2026-12-03
 
 ### Added
