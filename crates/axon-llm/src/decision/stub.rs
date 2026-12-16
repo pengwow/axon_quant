@@ -215,7 +215,13 @@ fn mock_volatility_regime(vol_20: f64) -> serde_json::Value {
 fn mock_drawdown_risk(state: &serde_json::Value) -> serde_json::Value {
     let rsi = feature_opt(state, "rsi_14");
     let c20 = feature_opt(state, "close_vs_sma20");
-    let base = if rsi > 70.0 || rsi < 30.0 { 0.7 } else { 0.3 };
+    // 区间外（<30 或 >70）记高风险；`contains` 形式与旧的双向比较等价，
+    // 只是收口成 clippy 要求的 `manual_range_contains` 写法。
+    let base = if !(30.0..=70.0).contains(&rsi) {
+        0.7
+    } else {
+        0.3
+    };
     let base = if c20.abs() > 0.05 {
         (base + 0.15_f64).min(0.9)
     } else {
