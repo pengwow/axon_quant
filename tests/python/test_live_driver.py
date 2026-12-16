@@ -13,10 +13,26 @@ from axon_quant import exchange, worker
 BASE_URL = "https://testnet.binancefuture.com"
 WS_URL = "wss://stream.testnet.binancefuture.com"
 
+OKX_REST_URL = "https://www.okx.com"
+OKX_WS_URL = "wss://wspap.okx.com:8443/ws/v5/public?brokerId=9999"
+
 
 def _config():
     return exchange.ExchangeConfig(
         exchange.ExchangeId.Binance, "k", "s", BASE_URL, WS_URL, True
+    )
+
+
+def _okx_config():
+    """OKX Demo（模拟盘）口径：testnet=True + passphrase（OKX 私有端点必填）"""
+    return exchange.ExchangeConfig(
+        exchange.ExchangeId.Okx,
+        "k",
+        "s",
+        OKX_REST_URL,
+        OKX_WS_URL,
+        True,
+        "pass",
     )
 
 
@@ -35,6 +51,27 @@ FEATURES = [
 def test_constructor_accepts_swap_wallet():
     d = worker.LiveDriver(_config(), ["BTCUSDT-PERP.BINANCE"])
     assert type(d).__name__ == "LiveDriver"
+
+
+def test_constructor_selects_okx_session_by_exchange_id():
+    """会话按 config.exchange_id 分派：ExchangeId.Okx 必须装出 OkxSession。
+
+    instrument_id 走统一身份（`BTCUSDT-PERP.OKX`），交易所原始代码由
+    raw_symbols 显式给出（OKX 永续是 `BTC-USDT-SWAP`），与 QuantCell
+    应用层传参一致。构造期无网络副作用。
+    """
+    d = worker.LiveDriver(
+        _okx_config(),
+        ["BTCUSDT-PERP.OKX"],
+        raw_symbols=["BTC-USDT-SWAP"],
+    )
+    assert type(d).__name__ == "LiveDriver"
+    assert d.exchange_id == "okx"
+
+
+def test_constructor_selects_binance_session_by_exchange_id():
+    d = worker.LiveDriver(_config(), ["BTCUSDT-PERP.BINANCE"])
+    assert d.exchange_id == "binance"
 
 
 def test_constructor_rejects_spot():

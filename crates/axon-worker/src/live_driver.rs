@@ -91,6 +91,8 @@ pub enum ExistingPositions {
 pub struct LiveDriver {
     /// 内核配置（构造时校验必须 `InstrumentMode::Swap`）
     config: KernelConfig,
+    /// 会话所属交易所（构造期从 session 取一次；宿主据此确认装配口径）
+    exchange_id: axon_exchange::types::ExchangeId,
     /// 影子保证金：钱包口径下的记账起始现金（USDT）
     shadow_cash: Decimal,
     /// 记账口径（构造时校验必须 `AccountingMode::Wallet`）
@@ -206,7 +208,12 @@ impl LiveDriver {
         // 后台任务）：会话重连在该通道发 SessionRebuilt（对账触发器），
         // 账户域事件（Balance/Position/MarginCall）上最近值缓存。
         let (fanout_tx, fanout_rx) = mpsc::channel(FANOUT_CHANNEL_CAPACITY);
-        let event_rx = session.blocking_lock().take_event_rx();
+        // 会话身份与事件口在同一次加锁里取出：`exchange_id` 只作观测（宿主
+        // 用来确认装配到的交易所），不参与任何路由决策。
+        let (exchange_id, event_rx) = {
+            let guard = session.blocking_lock();
+            (guard.exchange(), guard.take_event_rx())
+        };
         let gateway = ExchangeGateway::shared(session.clone())?
             .with_instrument_ids(config.instruments_by_id.clone())
             .with_market_data_fanout(fanout_tx);
@@ -221,6 +228,7 @@ impl LiveDriver {
             .with_instrument_routes(pump_routes);
         Ok(Self {
             config,
+            exchange_id,
             shadow_cash,
             accounting,
             symbols,
@@ -286,6 +294,11 @@ impl LiveDriver {
     /// start 成功后的风控引擎句柄（未注入风控时为 None）
     pub fn risk_handle(&self) -> Option<&RiskHandle> {
         self.risk_handle.as_ref()
+    }
+
+    /// 本驱动装配到的交易所（构造期从会话取一次，供宿主核对口径）
+    pub fn exchange_id(&self) -> axon_exchange::types::ExchangeId {
+        self.exchange_id
     }
 
     /// 连接交易所并订阅品种（幂等安全：失败时网关放回可重试）

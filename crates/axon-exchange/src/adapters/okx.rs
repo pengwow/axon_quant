@@ -22,9 +22,12 @@ use crate::error::ExchangeError;
 use crate::sign;
 use crate::types::{
     AccountBalance, AccountInfo, DepthSnapshot, ExchangeConfig, FundingRate, LeverageBracket,
-    LongShortRatio, MarginType, OpenInterest, Order, OrderId, OrderStatus, Position, PositionMode,
-    ReconnectConfig, Symbol, Ticker, WsMessage,
+    LongShortRatio, MarginType, OpenInterest, Order, OrderId, OrderStatus, OrderUpdate, Position,
+    PositionMode, ReconnectConfig, Symbol, Ticker, UserTrade, WsMessage,
 };
+
+/// OKX 私有分页端点的单页上限（trade/fills、orders-pending、orders-history 均为 100）
+const OKX_PAGE_LIMIT: u32 = 100;
 
 type HmacSha256 = Hmac<Sha256>;
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -172,13 +175,21 @@ impl OkxAdapter {
         self.rest_post("/api/v5/trade/order", body).await
     }
 
-    /// 启动 WebSocket 连接（监督任务：包含重连与重订阅）
-    async fn start_ws(&self) -> Result<(), ExchangeError> {
-        let ws_url = if self.config.testnet {
+    /// 行情 WS 端点：`config.ws_url` 显式值优先（Demo 的 `brokerId=9999` 等
+    /// 参数只能由宿主带进来），空串才回落 testnet 派生的官方默认。
+    fn market_ws_url(&self) -> &str {
+        if !self.config.ws_url.is_empty() {
+            self.config.ws_url.as_str()
+        } else if self.config.testnet {
             "wss://wspap.okx.com:8443/ws/v5/public?brokerId=9999"
         } else {
             "wss://ws.okx.com:8443/ws/v5/public"
-        };
+        }
+    }
+
+    /// 启动 WebSocket 连接（监督任务：包含重连与重订阅）
+    async fn start_ws(&self) -> Result<(), ExchangeError> {
+        let ws_url = self.market_ws_url();
 
         let proxy_url = self.config.proxy.clone();
         let reconnect_cfg = self.config.reconnect.clone();
@@ -408,6 +419,12 @@ impl OkxAdapter {
             .header("OK-ACCESS-TIMESTAMP", &headers.ok_access_timestamp)
             .header("OK-ACCESS-SIGN", &headers.ok_access_sign)
             .header("OK-ACCESS-PASSPHRASE", &headers.ok_access_passphrase);
+        // 模拟盘（Demo）私有端点同样认这个头：缺了会被当成实盘账户 → 401/50101，
+        // 与 `auth_headers` 的 testnet 口径必须一致（含 set-leverage /
+        // set-position-mode / account/balance 等走本函数的端点）。
+        if self.config.testnet {
+            req = req.header("x-simulated-trading", "1");
+        }
         if let Some(b) = body {
             req = req
                 .header("Content-Type", "application/json")
@@ -690,6 +707,128 @@ fn order_to_okx_json(order: &Order) -> String {
     }
 
     serde_json::to_string(&map).unwrap_or_default()
+}
+
+/// OKX 成交归一编号：`okx:{instId}:{tradeId}`
+///
+/// 与 QuantCell 应用层 `okx:{instId}:{tradeId}` 同口径——成交对账两侧（引擎
+/// 钱包流水 / 宿主 Sync）必须产出完全相同的键才能做集合差集，格式只此一处。
+pub(crate) fn normalized_okx_trade_id(inst_id: &str, trade_id: &str) -> String {
+    format!("okx:{inst_id}:{trade_id}")
+}
+
+/// OKX `instType`：永续（`-SWAP` 后缀）走 SWAP 域，其余按现货
+///
+/// OKX 的私有分页端点把 `instType` 当必填项，而会话只透传 `instId`，
+/// 这里由 instId 后缀反推，避免把永续查询打到现货域返回空集合。
+fn okx_inst_type(inst_id: &str) -> &'static str {
+    if inst_id.to_ascii_uppercase().ends_with("-SWAP") {
+        "SWAP"
+    } else {
+        "SPOT"
+    }
+}
+
+/// 从 OKX JSON 字段提取 Decimal（字符串数字；缺失 / 解析失败落 0）
+fn okx_decimal_field(value: &serde_json::Value, key: &str) -> Decimal {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_default()
+}
+
+/// 时间戳字段（OKX 统一是毫秒字符串）：`uTime` 优先，回落 `cTime`，再回落当前时刻
+fn okx_timestamp_ms(value: &serde_json::Value) -> i64 {
+    ["uTime", "cTime", "ts"]
+        .iter()
+        .find_map(|key| {
+            value
+                .get(*key)
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or_else(crate::types::now_ms)
+}
+
+/// OKX 订单行（orders-pending / orders-history）→ 契约 OrderUpdate
+///
+/// 与 WS `orders` 频道同口径：`clOrdId` 不是合法 UUID 时回落 nil uuid（上层
+/// gateway 丢弃该回报）；OKX `fee` 为负数且可能以非计价币结算，订单行不记账
+/// 手续费；成交号只出现在 fills 域，订单行的 `trade_id` 恒 None。
+fn order_update_from_okx_row(row: &serde_json::Value) -> OrderUpdate {
+    let filled_qty = okx_decimal_field(row, "accFillSz");
+    let avg_price = okx_decimal_field(row, "avgPx");
+    let status = match row["state"].as_str().unwrap_or("") {
+        "live" => OrderStatus::Acknowledged,
+        "partially_filled" => OrderStatus::PartiallyFilled {
+            filled_qty,
+            avg_price,
+        },
+        "filled" => OrderStatus::Filled {
+            filled_qty,
+            avg_price,
+        },
+        // mmp_canceled：做市保护撤单，对账口径与普通撤单一致
+        "canceled" | "mmp_canceled" => OrderStatus::Cancelled { filled_qty },
+        _ => OrderStatus::Pending,
+    };
+    OrderUpdate {
+        order_id: row["ordId"].as_str().unwrap_or_default().to_string(),
+        client_order_id: OrderId(
+            uuid::Uuid::parse_str(row["clOrdId"].as_str().unwrap_or_default()).unwrap_or_default(),
+        ),
+        status,
+        filled_qty,
+        avg_price: Some(avg_price),
+        fee: Decimal::ZERO,
+        trade_id: None,
+        timestamp_ms: okx_timestamp_ms(row),
+    }
+}
+
+/// OKX 成交行（/api/v5/trade/fills）→ 契约 UserTrade
+///
+/// `fillSz` 是单笔成交量（本身就是增量，无需差分）；`quote_qty` 由 OKX 不直接
+/// 提供，按 `fillPx * fillSz` 折算（仅诊断展示，不参与账务）；OKX `fee` 是
+/// **负数**（扣款），`UserTrade.commission` 口径为正的成本，取反并保留
+/// `feeCcy` 供消费方判断币种。
+fn user_trade_from_okx_fill(row: &serde_json::Value) -> Result<UserTrade, ExchangeError> {
+    let inst_id = row["instId"].as_str().unwrap_or_default().to_string();
+    let trade_id = row["tradeId"].as_str().unwrap_or_default();
+    if inst_id.is_empty() || trade_id.is_empty() {
+        return Err(ExchangeError::ParseError(
+            "fills: 缺少 instId / tradeId（成交归一编号无法构造）".into(),
+        ));
+    }
+    let side = match row["side"].as_str().unwrap_or("") {
+        "buy" => crate::types::Side::Buy,
+        "sell" => crate::types::Side::Sell,
+        other => {
+            return Err(ExchangeError::ParseError(format!(
+                "fills: 未知 side {other:?}"
+            )));
+        }
+    };
+    let price = okx_decimal_field(row, "fillPx");
+    let qty = okx_decimal_field(row, "fillSz");
+    Ok(UserTrade {
+        trade_id: normalized_okx_trade_id(&inst_id, trade_id),
+        symbol: inst_id,
+        order_id: row["ordId"].as_str().unwrap_or_default().to_string(),
+        side,
+        price,
+        qty,
+        quote_qty: price * qty,
+        commission: -okx_decimal_field(row, "fee"),
+        commission_asset: row["feeCcy"].as_str().unwrap_or_default().to_string(),
+        realized_pnl: okx_decimal_field(row, "pnl"),
+        client_order_id: row["clOrdId"].as_str().unwrap_or_default().to_string(),
+        position_side: row["posSide"].as_str().map(str::to_string),
+        // fills 行不带订单类型，归因走 ordId / clOrdId
+        order_type: None,
+        time_ms: okx_timestamp_ms(row),
+    })
 }
 
 // Task 0.9 拆桥：原 `impl ExchangeAdapter for OkxAdapter` 固有化——OKX 会话与
@@ -1198,6 +1337,106 @@ impl OkxAdapter {
             .collect();
 
         Ok(bars)
+    }
+
+    /// 成交明细（/api/v5/trade/fills；签名端点）
+    ///
+    /// OKX 单页上限 100 笔且按时间倒序返回；`begin` / `end` 是官方时间窗过滤
+    /// （毫秒，闭区间）。`limit` 由调用方语义传入（引擎交易流水审计按
+    /// `TRADES_PAGE_LIMIT` 要 1000），这里钳到单页上限并告警，**不做跨页
+    /// 游标拼接**：OKX 的 `after` 游标与 `begin` 互斥，混用会让窗口静默偏移，
+    /// 窗口内超 100 笔时宁可少报（对账侧按告警处理）也不静默给错集合。
+    pub(crate) async fn fetch_my_trades(
+        &self,
+        symbol: &Symbol,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<UserTrade>, ExchangeError> {
+        let inst_id = symbol.to_string();
+        let page_limit = limit.clamp(1, OKX_PAGE_LIMIT);
+        if limit > OKX_PAGE_LIMIT {
+            tracing::warn!(
+                requested = limit,
+                page_limit,
+                "OKX fills 单页上限 100，超出部分不回补（窗口内成交可能被截断）"
+            );
+        }
+        let mut path = format!(
+            "/api/v5/trade/fills?instType={}&instId={inst_id}&limit={page_limit}",
+            okx_inst_type(&inst_id)
+        );
+        if let Some(begin) = start_ms {
+            path.push_str(&format!("&begin={begin}"));
+        }
+        if let Some(end) = end_ms {
+            path.push_str(&format!("&end={end}"));
+        }
+        let json = self.send_okx_signed("GET", &path, None).await?;
+        let rows = json
+            .get("data")
+            .and_then(|d| d.as_array())
+            .ok_or_else(|| ExchangeError::ParseError("fills: missing data array".into()))?;
+        rows.iter().map(user_trade_from_okx_fill).collect()
+    }
+
+    /// 未结订单（/api/v5/trade/orders-pending；签名端点）
+    ///
+    /// `instType` 是必填项：带 symbol 时按 symbol 后缀推断并同时限定 instId，
+    /// 不带 symbol 时按 SWAP 域全量（引擎实盘只跑永续）。
+    pub(crate) async fn fetch_open_orders(
+        &self,
+        symbol: Option<&str>,
+    ) -> Result<Vec<OrderUpdate>, ExchangeError> {
+        let mut path = format!(
+            "/api/v5/trade/orders-pending?instType={}",
+            symbol.map(okx_inst_type).unwrap_or("SWAP")
+        );
+        if let Some(sym) = symbol {
+            path.push_str(&format!("&instId={sym}"));
+        }
+        let json = self.send_okx_signed("GET", &path, None).await?;
+        let rows = json.get("data").and_then(|d| d.as_array()).ok_or_else(|| {
+            ExchangeError::ParseError("orders-pending: missing data array".into())
+        })?;
+        Ok(rows.iter().map(order_update_from_okx_row).collect())
+    }
+
+    /// 历史订单（/api/v5/trade/orders-history；签名端点，仅最近 7 天）
+    ///
+    /// 与 fills 同样的单页上限口径；更早的历史需要 orders-history-archive，
+    /// 属停机超 7 天的恢复场景，当前对账窗口不覆盖。
+    pub(crate) async fn fetch_order_history(
+        &self,
+        symbol: &Symbol,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<OrderUpdate>, ExchangeError> {
+        let inst_id = symbol.to_string();
+        let page_limit = limit.clamp(1, OKX_PAGE_LIMIT);
+        if limit > OKX_PAGE_LIMIT {
+            tracing::warn!(
+                requested = limit,
+                page_limit,
+                "OKX orders-history 单页上限 100，超出部分不回补"
+            );
+        }
+        let mut path = format!(
+            "/api/v5/trade/orders-history?instType={}&instId={inst_id}&limit={page_limit}",
+            okx_inst_type(&inst_id)
+        );
+        if let Some(begin) = start_ms {
+            path.push_str(&format!("&begin={begin}"));
+        }
+        if let Some(end) = end_ms {
+            path.push_str(&format!("&end={end}"));
+        }
+        let json = self.send_okx_signed("GET", &path, None).await?;
+        let rows = json.get("data").and_then(|d| d.as_array()).ok_or_else(|| {
+            ExchangeError::ParseError("orders-history: missing data array".into())
+        })?;
+        Ok(rows.iter().map(order_update_from_okx_row).collect())
     }
 }
 
@@ -1872,6 +2111,353 @@ mod tests {
                 }
                 other => panic!("expected ApiError, got {other:?}"),
             }
+        });
+    }
+
+    // ============== OKX Demo：签名头 / 执行域 REST（fills / pending / history） ==============
+
+    /// WS 端点：宿主显式 ws_url 优先（Demo 的 brokerId 等参数），空串回落默认
+    #[test]
+    fn okx_ws_url_prefers_config_and_falls_back_by_testnet() {
+        let explicit = OkxAdapter::new(wiremock_config("http://127.0.0.1:1"));
+        assert_eq!(
+            explicit.market_ws_url(),
+            "ws://invalid",
+            "config.ws_url 非空时必须原样生效"
+        );
+
+        let demo = OkxAdapter::new(ExchangeConfig {
+            ws_url: String::new(),
+            testnet: true,
+            ..wiremock_config("http://127.0.0.1:1")
+        });
+        assert_eq!(
+            demo.market_ws_url(),
+            "wss://wspap.okx.com:8443/ws/v5/public?brokerId=9999"
+        );
+
+        let mainnet = OkxAdapter::new(ExchangeConfig {
+            ws_url: String::new(),
+            testnet: false,
+            ..wiremock_config("http://127.0.0.1:1")
+        });
+        assert_eq!(
+            mainnet.market_ws_url(),
+            "wss://ws.okx.com:8443/ws/v5/public"
+        );
+    }
+
+    /// Demo（模拟盘）专属头：testnet 时所有**签名**请求都必须带，
+    /// 走 `send_okx_signed` 的端点（set-leverage / set-position-mode /
+    /// account/balance）此前只有 `auth_headers` 加头，Demo 上会 50101。
+    #[test]
+    fn okx_signed_requests_carry_simulated_trading_header() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            // Demo：带头的那条 mock 必须被命中
+            Mock::given(method("POST"))
+                .and(path("/api/v5/account/set-leverage"))
+                .and(header("x-simulated-trading", "1"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(okx_ok(serde_json::json!([
+                        { "instId": "BTC-USDT-SWAP", "lever": "10", "mgnMode": "cross" }
+                    ]))),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let demo = OkxAdapter::new(wiremock_config(&server.uri()));
+            demo.set_leverage("BTC-USDT-SWAP", 10)
+                .await
+                .expect("demo 签名请求必须命中带 x-simulated-trading 的 mock");
+        });
+    }
+
+    /// 实盘（testnet=false）不得带模拟盘头：交易所会把它当模拟账户拒绝
+    #[test]
+    fn okx_mainnet_signed_requests_omit_simulated_trading_header() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            // 带 demo 头的 mock 期望 0 次命中；不带头的放行
+            Mock::given(method("POST"))
+                .and(path("/api/v5/account/set-leverage"))
+                .and(header("x-simulated-trading", "1"))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/api/v5/account/set-leverage"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(okx_ok(serde_json::json!([
+                        { "instId": "BTC-USDT-SWAP", "lever": "10", "mgnMode": "cross" }
+                    ]))),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let cfg = ExchangeConfig {
+                testnet: false,
+                ..wiremock_config(&server.uri())
+            };
+            let adapter = OkxAdapter::new(cfg);
+            adapter
+                .set_leverage("BTC-USDT-SWAP", 10)
+                .await
+                .expect("实盘签名请求不得携带 x-simulated-trading");
+        });
+    }
+
+    /// 成交编号口径：`okx:{instId}:{tradeId}`（与 QuantCell 应用层一致），
+    /// 且 `limit` 超单页上限时钳到 100、`begin` 透传。
+    #[test]
+    fn okx_fills_normalize_trade_id_and_fee_sign() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/v5/trade/fills"))
+                .and(query_param("instType", "SWAP"))
+                .and(query_param("instId", "BTC-USDT-SWAP"))
+                .and(query_param("begin", "1700000000000"))
+                .and(query_param("limit", "100"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(okx_ok(serde_json::json!([
+                        {
+                            "instId": "BTC-USDT-SWAP",
+                            "tradeId": "12345",
+                            "ordId": "312269865356374016",
+                            "clOrdId": "0f8fad5b-d9cb-469f-a165-70867728950e",
+                            "side": "buy",
+                            "posSide": "net",
+                            "fillPx": "50000",
+                            "fillSz": "0.01",
+                            "fee": "-0.5",
+                            "feeCcy": "USDT",
+                            "pnl": "0",
+                            "ts": "1700000001000"
+                        },
+                        {
+                            "instId": "BTC-USDT-SWAP",
+                            "tradeId": "12346",
+                            "ordId": "312269865356374017",
+                            "clOrdId": "0f8fad5b-d9cb-469f-a165-70867728950f",
+                            "side": "sell",
+                            "posSide": "net",
+                            "fillPx": "50100",
+                            "fillSz": "0.02",
+                            "fee": "-0.2",
+                            "feeCcy": "USDT",
+                            "pnl": "2",
+                            "ts": "1700000002000"
+                        }
+                    ]))),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let adapter = OkxAdapter::new(wiremock_config(&server.uri()));
+            // 引擎按 TRADES_PAGE_LIMIT=1000 要流水：必须钳到 OKX 单页上限
+            let trades = adapter
+                .fetch_my_trades(
+                    &Symbol::new("BTC-USDT-SWAP"),
+                    Some(1_700_000_000_000),
+                    None,
+                    1000,
+                )
+                .await
+                .expect("fills");
+
+            assert_eq!(trades.len(), 2);
+            assert_eq!(trades[0].trade_id, "okx:BTC-USDT-SWAP:12345");
+            assert_eq!(trades[1].trade_id, "okx:BTC-USDT-SWAP:12346");
+            assert_eq!(trades[0].symbol, "BTC-USDT-SWAP");
+            assert_eq!(trades[0].order_id, "312269865356374016");
+            assert_eq!(trades[0].side, crate::types::Side::Buy);
+            assert_eq!(trades[1].side, crate::types::Side::Sell);
+            assert_eq!(trades[0].price, "50000".parse().unwrap());
+            assert_eq!(trades[0].qty, "0.01".parse().unwrap());
+            assert_eq!(trades[0].quote_qty, "500".parse().unwrap());
+            // OKX fee 是负数扣款 → commission 口径取正
+            assert_eq!(trades[0].commission, "0.5".parse().unwrap());
+            assert_eq!(trades[0].commission_asset, "USDT");
+            assert_eq!(trades[1].realized_pnl, "2".parse().unwrap());
+            assert_eq!(trades[0].time_ms, 1_700_000_001_000);
+        });
+    }
+
+    /// 未结订单：state → OrderStatus，clOrdId → client_order_id；非 UUID 回落 nil
+    #[test]
+    fn okx_open_orders_map_state_and_client_order_id() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            let cid = uuid::Uuid::new_v4().to_string();
+            Mock::given(method("GET"))
+                .and(path("/api/v5/trade/orders-pending"))
+                .and(query_param("instType", "SWAP"))
+                .and(query_param("instId", "BTC-USDT-SWAP"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(okx_ok(serde_json::json!([
+                        {
+                            "instId": "BTC-USDT-SWAP",
+                            "ordId": "111",
+                            "clOrdId": cid,
+                            "state": "partially_filled",
+                            "accFillSz": "0.01",
+                            "avgPx": "50000",
+                            "uTime": "1700000000000"
+                        },
+                        {
+                            "instId": "BTC-USDT-SWAP",
+                            "ordId": "112",
+                            "clOrdId": "not-a-uuid",
+                            "state": "live",
+                            "accFillSz": "0",
+                            "avgPx": "0",
+                            "cTime": "1700000001000"
+                        }
+                    ]))),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let adapter = OkxAdapter::new(wiremock_config(&server.uri()));
+            let orders = adapter
+                .fetch_open_orders(Some("BTC-USDT-SWAP"))
+                .await
+                .expect("orders-pending");
+
+            assert_eq!(orders.len(), 2);
+            assert_eq!(orders[0].order_id, "111");
+            assert_eq!(orders[0].client_order_id.to_string(), cid);
+            assert_eq!(
+                orders[0].status,
+                OrderStatus::PartiallyFilled {
+                    filled_qty: "0.01".parse().unwrap(),
+                    avg_price: "50000".parse().unwrap(),
+                }
+            );
+            assert_eq!(orders[0].timestamp_ms, 1_700_000_000_000);
+            assert_eq!(orders[1].status, OrderStatus::Acknowledged);
+            // 非 UUID clOrdId 回落 nil：上层 gateway 按「无法归因」丢弃
+            assert!(orders[1].client_order_id.0.is_nil());
+            assert_eq!(orders[1].timestamp_ms, 1_700_000_001_000);
+        });
+    }
+
+    /// 历史订单：begin/end 时间窗透传，状态映射覆盖 filled / canceled / pending
+    #[test]
+    fn okx_order_history_passes_window_and_maps_status() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/v5/trade/orders-history"))
+                .and(query_param("instType", "SWAP"))
+                .and(query_param("instId", "BTC-USDT-SWAP"))
+                .and(query_param("begin", "1700000000000"))
+                .and(query_param("end", "1700003600000"))
+                .and(query_param("limit", "50"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(okx_ok(serde_json::json!([
+                        {
+                            "ordId": "201",
+                            "clOrdId": uuid::Uuid::nil().to_string(),
+                            "state": "filled",
+                            "accFillSz": "0.02",
+                            "avgPx": "49999",
+                            "uTime": "1700000100000"
+                        },
+                        {
+                            "ordId": "202",
+                            "clOrdId": uuid::Uuid::nil().to_string(),
+                            "state": "canceled",
+                            "accFillSz": "0.001",
+                            "avgPx": "50001",
+                            "uTime": "1700000200000"
+                        },
+                        {
+                            "ordId": "203",
+                            "clOrdId": uuid::Uuid::nil().to_string(),
+                            "state": "mmp_canceled",
+                            "accFillSz": "0",
+                            "avgPx": "0",
+                            "uTime": "1700000300000"
+                        }
+                    ]))),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let adapter = OkxAdapter::new(wiremock_config(&server.uri()));
+            let history = adapter
+                .fetch_order_history(
+                    &Symbol::new("BTC-USDT-SWAP"),
+                    Some(1_700_000_000_000),
+                    Some(1_700_003_600_000),
+                    50,
+                )
+                .await
+                .expect("orders-history");
+
+            assert_eq!(history.len(), 3);
+            assert_eq!(
+                history[0].status,
+                OrderStatus::Filled {
+                    filled_qty: "0.02".parse().unwrap(),
+                    avg_price: "49999".parse().unwrap(),
+                }
+            );
+            assert_eq!(
+                history[1].status,
+                OrderStatus::Cancelled {
+                    filled_qty: "0.001".parse().unwrap(),
+                }
+            );
+            assert_eq!(
+                history[2].status,
+                OrderStatus::Cancelled {
+                    filled_qty: Decimal::ZERO,
+                }
+            );
+            // 订单行不携带成交号（成交号只在 fills 域）
+            assert!(history.iter().all(|o| o.trade_id.is_none()));
         });
     }
 }
