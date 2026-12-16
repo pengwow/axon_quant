@@ -32,6 +32,8 @@ use axon_core::types::{FutureInstrument, Instrument, Price, Quantity, SwapSettle
 use axon_exchange::ability::session::ExchangeSession;
 use axon_exchange::python::config::PyExchangeConfig;
 use axon_exchange::session::binance::BinanceSession;
+use axon_exchange::session::okx::OkxSession;
+use axon_exchange::types::ExchangeId;
 use axon_kernel::{
     BacktestSink, BookSnapshot, FillEventView, HostCtx, InferenceBackend, InstrumentMode, Journal,
     Kernel, KernelConfig, KernelResult, OrderEventView, ProgressCb, QuoteEvent, RLStrategyHost,
@@ -2311,24 +2313,43 @@ impl PyLiveDriver {
         };
         // kline 订阅粒度必须与内核 config.interval 一致（同一个 interval 字符串），
         // 否则 1h 策略会每分钟收到 1m bar 触发 on_bar（历史踩坑：订阅硬编码 1m）。
-        // BinanceSession::new 是 async 契约（内部纯同步、无网络副作用），而本
+        // session 构造是 async 契约（内部纯同步、无网络副作用），而本
         // 构造线程无 ambient runtime，用下面的 runtime block_on 完成装配；
         // runtime 随后就是 Self::runtime（GC 生命周期覆盖驱动器的全部 use）。
         let runtime = tokio::runtime::Runtime::new().map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("创建 tokio runtime 失败: {e}"))
         })?;
-        let session = runtime
-            .block_on(async { BinanceSession::new(config.inner).await })
-            .map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("构建 binance session 失败: {e}"))
-            })?;
-        // 粒度是会话字段（订阅前必须设置）：与内核 config.interval 保持同一字符串
-        session.set_kline_interval(&interval);
+        // 会话由 `config.exchange_id` 分派：交易所身份是配置属性，驱动层不猜品牌。
+        // Binance 行为不变（新会话 + 订阅粒度注入）；OKX 走 OkxSession（REST/WS
+        // 端点与 passphrase 由 config 决定，订阅频道固定 tickers/books5/trades）。
+        let exchange_id = config.inner.exchange_id;
+        let session: Box<dyn ExchangeSession> = match exchange_id {
+            ExchangeId::Binance => {
+                let session = runtime
+                    .block_on(async { BinanceSession::new(config.inner).await })
+                    .map_err(|e| {
+                        pyo3::exceptions::PyValueError::new_err(format!(
+                            "构建 binance session 失败: {e}"
+                        ))
+                    })?;
+                // 粒度是会话字段（订阅前必须设置）：与内核 config.interval 保持同一字符串
+                session.set_kline_interval(&interval);
+                Box::new(session)
+            }
+            ExchangeId::Okx => {
+                let session = runtime
+                    .block_on(async { OkxSession::new(config.inner).await })
+                    .map_err(|e| {
+                        pyo3::exceptions::PyValueError::new_err(format!(
+                            "构建 okx session 失败: {e}"
+                        ))
+                    })?;
+                Box::new(session)
+            }
+        };
         // LiveDriver::new 会校验 v1 边界（Spot / Cash / 空品种在此报错），不放行坏配置
         let mut live = LiveDriver::new(
-            Arc::new(tokio::sync::Mutex::new(
-                Box::new(session) as Box<dyn ExchangeSession>
-            )),
+            Arc::new(tokio::sync::Mutex::new(session)),
             kernel_config,
             accounting_mode,
             shadow_cash,
@@ -2466,6 +2487,15 @@ impl PyLiveDriver {
                 .tick()
                 .map_err(pyo3::exceptions::PyRuntimeError::new_err)
         })
+    }
+
+    /// 本驱动装配到的交易所（`"binance"` / `"okx"`）：构造期由
+    /// `ExchangeConfig.exchange_id` 分派会话后取回，供宿主核对不会装错 venue。
+    #[getter]
+    fn exchange_id(&self) -> PyResult<String> {
+        Ok(kernel_lock(&self.inner, "live driver")?
+            .exchange_id()
+            .to_string())
     }
 
     /// 本地账面快照：`{positions, cash, fill_ids}`（需已 start/resume）

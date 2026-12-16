@@ -6,6 +6,18 @@ All notable changes to AXON will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.30.0] - 2026-12-16
+
+### Added
+
+- **OKX Demo / USDT 永续引擎侧支持**：`OkxSession` 补齐执行域 `my_trades` / `open_orders` / `order_history`（v5 `trade/fills`、`trade/orders-pending`、`trade/orders-history`），成交编号归一为 `okx:{instId}:{tradeId}`，与宿主应用层成交对账同口径；成交侧 `fee`（OKX 为负数）统一转成 `UserTrade.commission` 的正向成本
+- **LiveDriver 会话分派**：Python 面 `LiveDriver` 按 `ExchangeConfig.exchange_id` 装配会话（Binance → `BinanceSession`，OKX → `OkxSession`），Binance 路径行为不变
+- **OKX 模拟盘签名头**：`send_okx_signed` 在 `testnet=true` 时补 `x-simulated-trading: 1`，Demo 上 `set-leverage` / `set-position-mode` / `account/balance` 等签名端点不再被当成实盘账户拒绝
+
+### Changed
+
+- 版本 0.29.0 → 0.30.0（minor：新增 OKX 执行域能力，无破坏性变更）
+
 ## [0.29.0] - 2026-12-14
 
 ### Added

@@ -2,9 +2,10 @@
 //! `adapters/okx.rs` 固有方法；`inner` 包装到第二批完整归位时消失）。
 //!
 //! M0 只落装配面：字段与 BinanceSession 同形（event 通道空转，用户事件流由
-//! 第二批补齐），域方法委托 OkxAdapter 既有实现；冻结期缺口
-//! （原生撤单 / my_trades / open_orders / order_history / 双余额池）返回现有
-//! 错误变体并待第二批接入。品牌词允许范围：本文件与 adapters/okx.rs。
+//! 第二批补齐），域方法委托 OkxAdapter 既有实现；执行域的成交/挂单/历史订单
+//! 已接 OKX v5 私有端点（成交编号口径 `okx:{instId}:{tradeId}`，与 QuantCell
+//! 应用层一致）；原生撤单 / 双余额池 / 改单等缺口返回现有错误变体待后续批次。
+//! 品牌词允许范围：本文件与 adapters/okx.rs。
 
 use crate::ability::account::AccountQuery;
 use crate::ability::derivatives::DerivativesData;
@@ -46,6 +47,15 @@ impl OkxSession {
             event_tx,
             event_rx: tokio::sync::Mutex::new(Some(event_rx)),
         })
+    }
+
+    /// 设置 K 线订阅粒度（内核 interval 串，如 `"1m"` / `"1h"`）
+    ///
+    /// `subscribe` 也会用它的 `interval` 参数覆盖同一字段；两者等价，
+    /// 提供本方法是为了与 `BinanceSession::set_kline_interval` 同形，
+    /// 宿主可按同一套装配代码处理两家交易所。
+    pub async fn set_kline_interval(&self, interval: &str) {
+        self.inner.lock().await.set_kline_interval(interval);
     }
 }
 
@@ -97,9 +107,13 @@ impl ExchangeSession for OkxSession {
 #[async_trait]
 impl MarketDataStream for OkxSession {
     async fn subscribe(&self, symbol: Symbol, interval: &str) -> Result<()> {
-        // 与 BinanceSession 同口径：订阅周期由冻结层构造期配置决定，桥接面不透传。
-        let _ = interval;
-        self.inner.lock().await.subscribe(&[symbol]).await
+        // 内核 interval 串直接决定 candle 频道（`1h` → `candle1H`）：不设置
+        // 就永远收不到 K 线，LiveDriver 的 bar 只有这一条来路。
+        let mut inner = self.inner.lock().await;
+        if !interval.is_empty() {
+            inner.set_kline_interval(interval);
+        }
+        inner.subscribe(&[symbol]).await
     }
 
     fn take_market_rx(&self) -> Result<mpsc::Receiver<WsMessage>> {
@@ -198,38 +212,40 @@ impl Execution for OkxSession {
         Err(capability_closed("fetch_order"))
     }
 
-    async fn open_orders(&self, _symbol: Option<&str>) -> Result<Vec<crate::types::OrderUpdate>> {
-        // 冻结层无实现（默认实现即错误）；对账面第二批补齐。
-        Err(ExchangeError::ApiError {
-            code: -1,
-            message: "okx open_orders not implemented (second batch)".into(),
-        })
+    async fn open_orders(&self, symbol: Option<&str>) -> Result<Vec<crate::types::OrderUpdate>> {
+        // 带 symbol 走单品种；不带按 SWAP 域全量（引擎实盘只跑永续）。
+        self.inner.lock().await.fetch_open_orders(symbol).await
     }
 
     async fn my_trades(
         &self,
-        _symbol: &str,
-        _start_time_ms: Option<i64>,
-        _end_time_ms: Option<i64>,
-        _limit: u32,
+        symbol: &str,
+        start_time_ms: Option<i64>,
+        end_time_ms: Option<i64>,
+        limit: u32,
     ) -> Result<Vec<UserTrade>> {
-        Err(ExchangeError::ApiError {
-            code: -1,
-            message: "okx my_trades not implemented (second batch)".into(),
-        })
+        // OKX v5 fills 原生支持 begin/end 时间窗，这里原样透传（与 BinanceSession
+        // 的「end 不支持即拒绝」不同：那是 Binance userTrades 的参数限制）。
+        // 成交编号由 adapter 归一为 `okx:{instId}:{tradeId}`，与宿主应用层同口径。
+        self.inner
+            .lock()
+            .await
+            .fetch_my_trades(&Symbol::new(symbol), start_time_ms, end_time_ms, limit)
+            .await
     }
 
     async fn order_history(
         &self,
-        _symbol: &str,
-        _start_time_ms: Option<i64>,
-        _end_time_ms: Option<i64>,
-        _limit: u32,
+        symbol: &str,
+        start_time_ms: Option<i64>,
+        end_time_ms: Option<i64>,
+        limit: u32,
     ) -> Result<Vec<crate::types::OrderUpdate>> {
-        Err(ExchangeError::ApiError {
-            code: -1,
-            message: "okx order_history not implemented (second batch)".into(),
-        })
+        self.inner
+            .lock()
+            .await
+            .fetch_order_history(&Symbol::new(symbol), start_time_ms, end_time_ms, limit)
+            .await
     }
 
     fn latest_order_status(&self, _client_order_id: &ClientOrderId) -> Option<OrderStatus> {
@@ -388,5 +404,107 @@ mod tests {
             <OkxSession as ExchangeSession>::exchange(&session),
             ExchangeId::Okx
         );
+    }
+
+    /// 指向 wiremock 的配置（Demo 口径：testnet=true，端点由 mock 承接）
+    fn mock_config(server_uri: &str) -> ExchangeConfig {
+        ExchangeConfig {
+            api_key: "test_key".into(),
+            api_secret: "test_secret".into(),
+            passphrase: Some("test_pass".into()),
+            rest_base_url: server_uri.to_string(),
+            ..base_config()
+        }
+    }
+
+    fn okx_ok(data: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "code": "0", "msg": "", "data": data })
+    }
+
+    /// `my_trades` 走 v5 fills：时间窗透传 begin/end，成交编号归一为
+    /// `okx:{instId}:{tradeId}`（与 QuantCell 应用层同口径，成交对账才能差集）
+    #[tokio::test]
+    async fn okx_session_my_trades_reads_fills_with_window() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v5/trade/fills"))
+            .and(query_param("instType", "SWAP"))
+            .and(query_param("instId", "BTC-USDT-SWAP"))
+            .and(query_param("begin", "1700000000000"))
+            .and(query_param("end", "1700003600000"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(okx_ok(serde_json::json!([
+                    {
+                        "instId": "BTC-USDT-SWAP",
+                        "tradeId": "999",
+                        "ordId": "312269865356374016",
+                        "clOrdId": "0f8fad5b-d9cb-469f-a165-70867728950e",
+                        "side": "buy",
+                        "fillPx": "50000",
+                        "fillSz": "0.01",
+                        "fee": "-0.5",
+                        "feeCcy": "USDT",
+                        "ts": "1700000100000"
+                    }
+                ]))),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let session = OkxSession::new(mock_config(&server.uri())).await.unwrap();
+        let trades = session
+            .execution()
+            .my_trades(
+                "BTC-USDT-SWAP",
+                Some(1_700_000_000_000),
+                Some(1_700_003_600_000),
+                100,
+            )
+            .await
+            .expect("my_trades");
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].trade_id, "okx:BTC-USDT-SWAP:999");
+        assert_eq!(trades[0].commission, "0.5".parse().unwrap());
+    }
+
+    /// `open_orders` 不带 symbol 时按 SWAP 域全量（引擎实盘只跑永续）
+    #[tokio::test]
+    async fn okx_session_open_orders_defaults_to_swap_domain() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v5/trade/orders-pending"))
+            .and(query_param("instType", "SWAP"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(okx_ok(serde_json::json!([
+                    {
+                        "ordId": "111",
+                        "clOrdId": uuid::Uuid::nil().to_string(),
+                        "state": "live",
+                        "accFillSz": "0",
+                        "avgPx": "0",
+                        "uTime": "1700000000000"
+                    }
+                ]))),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let session = OkxSession::new(mock_config(&server.uri())).await.unwrap();
+        let orders = session
+            .execution()
+            .open_orders(None)
+            .await
+            .expect("open_orders");
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].status, OrderStatus::Acknowledged);
+        assert_eq!(orders[0].order_id, "111");
     }
 }
