@@ -48,6 +48,15 @@ impl OkxSession {
             event_rx: tokio::sync::Mutex::new(Some(event_rx)),
         })
     }
+
+    /// 设置 K 线订阅粒度（内核 interval 串，如 `"1m"` / `"1h"`）
+    ///
+    /// `subscribe` 也会用它的 `interval` 参数覆盖同一字段；两者等价，
+    /// 提供本方法是为了与 `BinanceSession::set_kline_interval` 同形，
+    /// 宿主可按同一套装配代码处理两家交易所。
+    pub async fn set_kline_interval(&self, interval: &str) {
+        self.inner.lock().await.set_kline_interval(interval);
+    }
 }
 
 #[async_trait]
@@ -98,9 +107,13 @@ impl ExchangeSession for OkxSession {
 #[async_trait]
 impl MarketDataStream for OkxSession {
     async fn subscribe(&self, symbol: Symbol, interval: &str) -> Result<()> {
-        // 与 BinanceSession 同口径：订阅周期由冻结层构造期配置决定，桥接面不透传。
-        let _ = interval;
-        self.inner.lock().await.subscribe(&[symbol]).await
+        // 内核 interval 串直接决定 candle 频道（`1h` → `candle1H`）：不设置
+        // 就永远收不到 K 线，LiveDriver 的 bar 只有这一条来路。
+        let mut inner = self.inner.lock().await;
+        if !interval.is_empty() {
+            inner.set_kline_interval(interval);
+        }
+        inner.subscribe(&[symbol]).await
     }
 
     fn take_market_rx(&self) -> Result<mpsc::Receiver<WsMessage>> {
