@@ -302,6 +302,7 @@ mod tests {
             code_version: "0.22.0-test".to_string(),
             config_hash: "cfg-abc".to_string(),
             data_hash: "data-def".to_string(),
+            strategy_fingerprint: None,
             seed: 42,
             model_artifacts: vec![ModelArtifact {
                 model_id: "ppo_btc".to_string(),

@@ -1229,16 +1229,18 @@ impl PyKernel {
     }
 
     /// 设置重演凭证（透传 `RunManifest`，默认 code_version 取 crate 版本）
-    #[pyo3(signature = (config_hash=None, data_hash=None, seed=0))]
+    #[pyo3(signature = (config_hash=None, data_hash=None, seed=0, strategy_fingerprint=None))]
     fn set_manifest(
         &self,
         config_hash: Option<String>,
         data_hash: Option<String>,
         seed: u64,
+        strategy_fingerprint: Option<String>,
     ) -> PyResult<()> {
         let manifest = axon_kernel::persist::RunManifest {
             config_hash: config_hash.unwrap_or_default(),
             data_hash: data_hash.unwrap_or_default(),
+            strategy_fingerprint,
             seed,
             ..axon_kernel::persist::RunManifest::default()
         };

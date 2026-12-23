@@ -1650,6 +1650,7 @@ mod tests {
             code_version: "0.22.0".to_string(),
             config_hash: "cfg-abc".to_string(),
             data_hash: "data-def".to_string(),
+            strategy_fingerprint: None,
             seed: 42,
             model_artifacts: Vec::new(),
             shadow_cash: None,
@@ -2347,6 +2348,16 @@ mod tests {
             replay_with(seed_changed).is_err(),
             "seed 不一致必须拒绝重演"
         );
+
+        // 策略指纹不同：即使配置/数据/种子都相同，规则变了也不得重演
+        let mut fingerprint_changed = manifest.clone();
+        fingerprint_changed.strategy_fingerprint = Some("rule-hash-v99".to_string());
+        let err =
+            replay_with(fingerprint_changed).expect_err("strategy_fingerprint 不一致必须拒绝");
+        assert!(
+            err.to_string().contains("manifest 不一致"),
+            "错误信息应说明 manifest 不一致: {err}"
+        );
     }
 
     /// `resume_replay` 与 `replay_from` 共用 manifest 校验，崩溃恢复路径同样
@@ -2384,6 +2395,55 @@ mod tests {
         assert!(
             resume_with(seed_changed).is_err(),
             "seed 不一致必须拒绝恢复"
+        );
+
+        // 策略指纹不同：配置/数据/种子相同也不得恢复续跑
+        let mut fingerprint_changed = manifest.clone();
+        fingerprint_changed.strategy_fingerprint = Some("rule-hash-v99".to_string());
+        let err =
+            resume_with(fingerprint_changed).expect_err("strategy_fingerprint 不一致必须拒绝恢复");
+        assert!(
+            err.to_string().contains("manifest 不一致"),
+            "错误信息应说明 manifest 不一致: {err}"
+        );
+    }
+
+    /// 策略指纹随 journal 首行落盘并参与重演校验：相同指纹可重演；首跑带
+    /// 指纹而重演未提供（None）同样视为不一致，不能静默忽略规则变化。
+    #[test]
+    fn test_strategy_fingerprint_roundtrips_and_is_enforced_on_replay() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let path = dir.path().join("fingerprint.jsonl");
+        let mut manifest = run_manifest();
+        manifest.strategy_fingerprint = Some("rule-hash-v03".to_string());
+        run_with_journal(&path, &manifest);
+
+        let replay_with = |fingerprint: Option<String>| {
+            let mut kernel = Kernel::new(
+                KernelConfig {
+                    initial_cash: 10_000.0,
+                    ..KernelConfig::default()
+                },
+                Box::new(BacktestSink::new()),
+            );
+            let mut m = manifest.clone();
+            m.strategy_fingerprint = fingerprint;
+            kernel.set_manifest(m);
+            kernel.add_host(Box::new(TargetHost { ratio: 0.5 }));
+            kernel.replay_from(&path)
+        };
+
+        assert!(
+            replay_with(Some("rule-hash-v03".to_string())).is_ok(),
+            "相同策略指纹必须可重演"
+        );
+        assert!(
+            replay_with(Some("rule-hash-v04".to_string())).is_err(),
+            "不同策略指纹必须拒绝重演"
+        );
+        assert!(
+            replay_with(None).is_err(),
+            "首跑带指纹而重演未提供指纹必须拒绝重演"
         );
     }
 
