@@ -114,6 +114,21 @@ impl Default for SeedLiquidity {
     }
 }
 
+/// 策略决策的执行时机（M2-A）
+///
+/// - `SameClose`（默认）：经典行为，bar 收盘决策在当帧 `finish_bar` 按收盘价成交。
+/// - `NextOpen`：bar t 收盘产生的 `SetTarget` 只登记目标数量，在 bar t+1 的
+///   `begin_bar` 里按 t+1 开盘价成交。当前仅支持单标的 + `BacktestSink` 的
+///   `SetTarget` 意图，见 `BarLifecycle::on_bar_closed` 的前置校验。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutionTiming {
+    /// 信号与成交发生在同一根 bar 的收盘。
+    #[default]
+    SameClose,
+    /// 信号在 bar t 收盘产生，在 bar t+1 开盘成交。
+    NextOpen,
+}
+
 /// 内核配置
 ///
 /// 字段口径与 `axon-worker::BacktestRunner::run()` 的参数一一对应,
@@ -144,6 +159,8 @@ pub struct KernelConfig {
     pub instruments_by_id: crate::InstrumentRegistry,
     /// K 线周期(`"1m"` / `"15m"` / `"1h"`),用于推导收市时刻
     pub interval: String,
+    /// 执行时机：默认 `SameClose`，保持 M1 及历史回测逐位不变。
+    pub execution_timing: ExecutionTiming,
     /// 自动 rebalance 阈值(绝对数量);`BacktestRunner` 固定 0.001
     pub rebalance_threshold: f64,
     /// 撮合种子流动性
@@ -175,6 +192,7 @@ impl Default for KernelConfig {
             instrument_mode: InstrumentMode::Spot,
             instruments_by_id: crate::InstrumentRegistry::new(),
             interval: "1m".to_string(),
+            execution_timing: ExecutionTiming::SameClose,
             rebalance_threshold: 0.001,
             seed: SeedLiquidity::default(),
             capital_budget: None,
@@ -494,12 +512,12 @@ impl KernelCore {
         self.resolve_hold_for_id(&instrument.legacy_routing_id(), instrument);
     }
 
-    /// 把本轮全部生效目标写入引擎并触发一次 rebalance
+    /// 只把 `effective_targets` 写入引擎的 leg 目标，不触发 rebalance。
     ///
-    /// `set_target_position` 只登记意图,必须再调 `rebalance_to_target(None)`
-    /// 才真正撮合。bar_id guard 会让同 bar 的第二次 rebalance 变成 no-op,
-    /// 这是「目标下一根 bar 生效」时序的一部分,不要绕过。
-    pub fn apply_effective_targets(&mut self) {
+    /// NextOpen 在下一帧 `begin_bar_multi` 之前调用：随后 `begin_bar_multi`
+    /// 内的自动 rebalance 会按新 bar 开盘 seed 的盘口成交本批目标。
+    /// SameClose 通过 `apply_effective_targets` 间接使用。
+    pub fn register_effective_targets(&mut self) {
         let targets: Vec<(String, Instrument, f64)> = self
             .effective_targets
             .iter()
@@ -513,7 +531,31 @@ impl KernelCore {
             self.engine
                 .set_target_position_for_id(&instrument_id, instrument, qty);
         }
+    }
+
+    /// 把本轮全部生效目标写入引擎并触发一次 rebalance
+    ///
+    /// `set_target_position` 只登记意图,必须再调 `rebalance_to_target(None)`
+    /// 才真正撮合。bar_id guard 会让同 bar 的第二次 rebalance 变成 no-op,
+    /// 这是「目标下一根 bar 生效」时序的一部分,不要绕过。
+    pub fn apply_effective_targets(&mut self) {
+        self.register_effective_targets();
         self.engine.rebalance_to_target(None);
+    }
+
+    /// 以指定价格更新某品种的 mark 并重采样本帧 NAV（显式 ID）。
+    ///
+    /// 供 NextOpen 在开盘成交前后和收盘时调用：mark_cache 决定
+    /// `compute_nav` 的持仓估值，也供 `sink.submit` 换算目标数量使用。
+    pub fn mark_bar_price_for_id(
+        &mut self,
+        instrument_id: &str,
+        instrument: &Instrument,
+        price: f64,
+        ts: Timestamp,
+    ) {
+        self.engine
+            .mark_bar_price_for_id(instrument_id, instrument.clone(), price, ts);
     }
 
     /// 推入资金费结算事件

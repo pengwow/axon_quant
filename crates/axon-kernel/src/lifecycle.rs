@@ -23,11 +23,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use axon_core::Event;
 
 use crate::KernelError;
-use crate::core::{KernelConfig, KernelCore, symbol_key};
+use crate::core::{ExecutionTiming, KernelConfig, KernelCore, symbol_key};
 use crate::event::{BarClosedEvent, close_time};
 use crate::host::{HostCtx, OrderIntent, StrategyHost};
 use crate::pump::GridFrame;
-use crate::sink::ExecutionSink;
+use crate::sink::{BacktestSink, ExecutionSink};
 
 /// bar 生命周期状态
 #[derive(Debug, Default)]
@@ -76,20 +76,57 @@ impl BarLifecycle {
         positions_override: Option<&HashMap<String, f64>>,
         last_prices_override: Option<&HashMap<String, f64>>,
     ) -> Result<Vec<Event>, KernelError> {
+        let next_open = config.execution_timing == ExecutionTiming::NextOpen;
+        if next_open && frame.bars.len() > 1 {
+            return Err(KernelError::Pump(
+                "NextOpen 模式当前仅支持单标的帧（单 frame 内超过 1 个 bar）".to_string(),
+            ));
+        }
+        if next_open && !sink.as_any().is::<BacktestSink>() {
+            return Err(KernelError::Sink(
+                "NextOpen 模式当前仅支持 BacktestSink".to_string(),
+            ));
+        }
         self.bars_processed += 1;
         let mut produced = Vec::new();
 
         // 1) 时钟对齐到网格时间戳(bar 起始时间),并更新前向填充价格
+        //    NextOpen：开盘时先把 last_price 与 mark 设为 open，供下面的
+        //    begin_bar_multi 按 open seed 盘口并以 open 估值。
         core.set_clock(frame.ts);
         for (instrument_id, instrument, bar) in &frame.bars {
-            core.update_last_price_for_id(instrument_id, instrument, bar.close.as_f64());
+            let mark = if next_open {
+                bar.open.as_f64()
+            } else {
+                bar.close.as_f64()
+            };
+            core.update_last_price_for_id(instrument_id, instrument, mark);
+            if next_open {
+                core.mark_bar_price_for_id(instrument_id, instrument, mark, frame.ts);
+            }
         }
 
         // 2) 强平快照必须在 begin_bar_multi 的自动 rebalance 之前取
         core.snapshot_liquidated();
 
+        // NextOpen：把上一帧收盘登记的目标写进引擎 leg；随后 begin_bar_multi
+        // 内的自动 rebalance 在本帧开盘 seed 的盘口上成交。
+        if next_open {
+            core.register_effective_targets();
+        }
+
         // 3) seed 流动性 + 自动 rebalance + funding 调度 + sample_bar_nav
         core.begin_bar_multi();
+
+        // NextOpen：开盘成交已完成，把 last_price/mark 切到本帧收盘并重采样本帧
+        // NAV；之后的 Host 决策基于收盘账户视图。
+        if next_open {
+            for (instrument_id, instrument, bar) in &frame.bars {
+                let close = bar.close.as_f64();
+                core.update_last_price_for_id(instrument_id, instrument, close);
+                core.mark_bar_price_for_id(instrument_id, instrument, close, frame.ts);
+            }
+        }
 
         // HostCtx 回填:决策前让 Host 看到本 bar 的账户视图
         let close_ts = close_time(frame.ts, config.interval.as_str()).unwrap_or(frame.ts);
@@ -122,6 +159,11 @@ impl BarLifecycle {
             };
             for host in hosts.iter_mut() {
                 for intent in host.on_event(&view, ctx) {
+                    if next_open && !matches!(&intent, OrderIntent::SetTarget { .. }) {
+                        return Err(KernelError::Sink(
+                            "NextOpen 模式当前仅支持 SetTarget 意图".to_string(),
+                        ));
+                    }
                     if let OrderIntent::SetTarget { instrument_id, .. } = &intent {
                         decided.insert(instrument_id.clone());
                     }
@@ -167,7 +209,11 @@ impl BarLifecycle {
         }
 
         // 6) bar 末统一落地:set_target_position + 一次 rebalance
-        produced.extend(sink.finish_bar(core)?);
+        //    NextOpen 的本帧目标必须等到下一帧 begin_bar 才成交，这里不能
+        //    finish_bar；否则同一帧就会被按收盘盘口执行掉。
+        if !next_open {
+            produced.extend(sink.finish_bar(core)?);
+        }
 
         // 7) 资金费结算:仅本帧有真实 bar 的品种,用 grid ts 查表
         let mut funding_pushed = false;

@@ -402,6 +402,7 @@ pub fn canonical_config() -> KernelConfig {
         instrument_mode: axon_kernel::InstrumentMode::Spot,
         instruments_by_id: axon_kernel::InstrumentRegistry::new(),
         interval: "1m".to_string(),
+        execution_timing: axon_kernel::ExecutionTiming::SameClose,
         rebalance_threshold: 0.001,
         seed: SeedLiquidity {
             half_spread: SEED_HALF_SPREAD,

@@ -3561,6 +3561,28 @@ impl BacktestEngine {
         }
     }
 
+    /// 用显式 instrument_id 的价格直接更新 mark 并重采样本 bar NAV/balance。
+    ///
+    /// 与 `handle_mark` 的差别：这里按完整 ID 写 `mark_cache`（不依赖 legacy
+    /// routing id），并在同一次调用里调用 `sample_bar_nav`。NextOpen 的
+    /// 开盘盯市与收盘盯市都走这里；`ts` 必须等于引擎当前 clock（即 frame.ts），
+    /// 同时间戳的 `bar_nav_curve` / `equity_curve` 末帧会被覆盖而非追加。
+    pub fn mark_bar_price_for_id(
+        &mut self,
+        instrument_id: &str,
+        instrument: Instrument,
+        price: f64,
+        ts: Timestamp,
+    ) {
+        self.handle_mark(MarkEvent {
+            instrument_id: instrument_id.to_string(),
+            instrument,
+            mark_price: Price::from_f64(price),
+            timestamp: ts,
+        });
+        self.sample_bar_nav(price);
+    }
+
     /// 处理 Mark 事件(标记价格更新)— T3.6 新增
     ///
     /// 行为:把 `(instrument → mark_price)` 写入 `mark_cache`,供未来
