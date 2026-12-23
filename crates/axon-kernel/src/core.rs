@@ -17,11 +17,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use axon_backtest::L1MatchingEngine;
 use axon_backtest::engine::{BacktestEngine, BacktestEngineConfig, FeeConfig, RunResult};
 use axon_backtest::margin::MarginSpec;
+use axon_core::market::Side;
 use axon_core::portfolio::{FillRecord, TradeRecord};
 use axon_core::types::{
     EquityInstrument, FutureInstrument, Instrument, SwapInstrument, SwapSettle, Symbol,
 };
 use axon_core::{Event, EventQueue, SimulatedClock, Timestamp};
+
+use crate::conditional::{OcoOrderSpec, TriggerPrice, exit_price};
+use crate::pump::GridFrame;
 
 /// 品种撮合口径(现货 / 永续 / 股票)
 ///
@@ -215,6 +219,14 @@ pub(crate) fn symbol_key(instrument: &Instrument) -> String {
     )
 }
 
+/// 某品种当前挂出的一张 OCO 及其休眠/激活状态。
+#[derive(Debug, Clone)]
+struct ActiveOco {
+    spec: OcoOrderSpec,
+    /// 是否已经见过反向持仓；见过后持仓归零/反手会自动撤销。
+    armed: bool,
+}
+
 /// 内核账务核心
 ///
 /// 持有一个 `BacktestEngine`(L1 撮合 + `SimulatedClock` + `EventQueue`),
@@ -233,6 +245,8 @@ pub struct KernelCore {
     liquidated_before: HashSet<String>,
     /// 本帧的网格时间戳(bar 起始时间,不是收市时刻)
     frame_ts: Timestamp,
+    /// 每品种最多一张平仓型 OCO 条件单。
+    oco_orders: HashMap<String, ActiveOco>,
 }
 
 impl KernelCore {
@@ -307,6 +321,7 @@ impl KernelCore {
             effective_targets: BTreeMap::new(),
             liquidated_before: HashSet::new(),
             frame_ts: Timestamp::from_nanos(0),
+            oco_orders: HashMap::new(),
         }
     }
 
@@ -541,6 +556,80 @@ impl KernelCore {
     pub fn apply_effective_targets(&mut self) {
         self.register_effective_targets();
         self.engine.rebalance_to_target(None);
+    }
+
+    /// 挂出（或替换）某品种的一张平仓型 OCO 条件单。
+    pub fn submit_oco(&mut self, spec: OcoOrderSpec) -> Result<(), String> {
+        spec.validate()?;
+        let position = self.engine.get_position_for_id(&spec.instrument_id);
+        let armed = match spec.exit_side {
+            Side::Sell => position > 1e-12,
+            Side::Buy => position < -1e-12,
+        };
+        self.oco_orders
+            .insert(spec.instrument_id.clone(), ActiveOco { spec, armed });
+        Ok(())
+    }
+
+    /// 撤销某品种当前挂出的 OCO 条件单（不存在时 no-op）。
+    pub fn cancel_oco(&mut self, instrument_id: &str) {
+        self.oco_orders.remove(instrument_id);
+    }
+
+    /// 在 bar 开盘目标执行之后评估所有 OCO。
+    ///
+    /// 休眠单在首次出现反向持仓时激活；已激活单在持仓归零/反手时自动撤销；
+    /// 触发时按触发价全量平仓并清零 `effective_targets`，同时按 bar.close
+    /// 重采样本帧 NAV。
+    pub fn evaluate_oco(&mut self, frame: &GridFrame) -> Result<(), String> {
+        if self.oco_orders.is_empty() {
+            return Ok(());
+        }
+        for (instrument_id, instrument, bar) in &frame.bars {
+            let Some(active) = self.oco_orders.get(instrument_id).cloned() else {
+                continue;
+            };
+            let position = self.engine.get_position_for_id(instrument_id);
+            let opposite = match active.spec.exit_side {
+                Side::Sell => position > 1e-12,
+                Side::Buy => position < -1e-12,
+            };
+            if !opposite {
+                if active.armed {
+                    self.oco_orders.remove(instrument_id);
+                }
+                continue;
+            }
+            let uses_bps = matches!(active.spec.stop_loss, TriggerPrice::AvgEntryBps(_))
+                || matches!(active.spec.take_profit, TriggerPrice::AvgEntryBps(_));
+            let avg_entry = if uses_bps {
+                self.engine
+                    .position_avg_entry_price_for_id(instrument_id)
+                    .ok_or_else(|| format!("OCO {instrument_id}: 存在反向持仓但缺少有效开仓均价"))?
+            } else {
+                0.0
+            };
+            if let Some(price) = exit_price(&active.spec, avg_entry, bar) {
+                self.oco_orders.remove(instrument_id);
+                let closed =
+                    self.engine
+                        .close_position_at_price_for_id(instrument_id, instrument, price);
+                if closed {
+                    self.set_effective_target_for_id(instrument_id, instrument, 0.0);
+                    self.engine.mark_bar_price_for_id(
+                        instrument_id,
+                        instrument.clone(),
+                        bar.close.as_f64(),
+                        frame.ts,
+                    );
+                }
+            } else if !active.armed
+                && let Some(stored) = self.oco_orders.get_mut(instrument_id)
+            {
+                stored.armed = true;
+            }
+        }
+        Ok(())
     }
 
     /// 以指定价格更新某品种的 mark 并重采样本帧 NAV（显式 ID）。

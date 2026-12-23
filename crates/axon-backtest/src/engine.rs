@@ -163,6 +163,11 @@ const EOD_LIQUIDATE_ID_BASE: u64 = 2_000_000_000;
 /// 2_000_000_000..3_000_000_000(EOD 平仓)区间,从 3_000_000_000 开始递增。
 const REBALANCE_ID_BASE: u64 = 3_000_000_000;
 
+/// OCO/条件单合成平仓成交的内部订单 id 起点。
+///
+/// 避开策略订单（<1e9）、seed（1e9 段）、EOD（2e9 段）、rebalance（3e9 段）。
+const CONDITIONAL_ID_BASE: u64 = 4_000_000_000;
+
 // ════════════════════════════════════════════════════════════════════════════
 // Phase 4: RiskMetricsReport — 组合级风险敞口报告
 // ════════════════════════════════════════════════════════════════════════════
@@ -764,6 +769,8 @@ pub struct BacktestEngine {
     auto_rebalance_threshold: Option<f64>,
     /// 0.5.0 新增(Phase D):rebalance 单 id 计数器(`REBALANCE_ID_BASE` 起点)
     rebalance_next_id: std::sync::atomic::AtomicU64,
+    /// OCO/条件单合成平仓成交的下一个内部订单 id。
+    conditional_order_id_next: u64,
     /// 0.5.0 新增(Phase D):累计 rebalance 触发的 fill 数
     ///
     /// 每次 `rebalance_to_target()` 内部每产生一个 fill 累加 1,最终
@@ -945,6 +952,7 @@ impl BacktestEngine {
             auto_rebalance_threshold: None,
             // 0.5.0 新增(Phase D):rebalance id 起点避开策略/seed/EOD
             rebalance_next_id: std::sync::atomic::AtomicU64::new(REBALANCE_ID_BASE),
+            conditional_order_id_next: CONDITIONAL_ID_BASE,
             // 0.5.0 新增(Phase D):rebalance 触发累计起点 0
             rebalances_triggered: 0,
             // 0.6.0 新增(Phase 1):bar 计数器从 0 开始,`begin_bar` 每次 +1
@@ -3581,6 +3589,71 @@ impl BacktestEngine {
             timestamp: ts,
         });
         self.sample_bar_nav(price);
+    }
+
+    /// 某品种当前非零持仓的平均开仓成交价（无持仓/无记录返回 None）。
+    pub fn position_avg_entry_price_for_id(&self, instrument_id: &str) -> Option<f64> {
+        self.bt_state
+            .position_states
+            .get(instrument_id)
+            .filter(|position| position.quantity.abs() > 1e-12)
+            .map(|position| position.avg_cost)
+            .filter(|price| price.is_finite() && *price > 0.0)
+    }
+
+    /// 以指定价格全量平掉某品种当前持仓（OCO/条件单退出用）。
+    ///
+    /// 复用 `apply_fill_for_id` 的六状态机与费率/现金/成交审计路径，返回是否
+    /// 确实产生了平仓成交。合成成交使用独立订单 ID 段，不产生外部订单事件。
+    pub fn close_position_at_price_for_id(
+        &mut self,
+        instrument_id: &str,
+        instrument: &Instrument,
+        price: f64,
+    ) -> bool {
+        if !price.is_finite() || price <= 0.0 {
+            return false;
+        }
+        let Some(position) = self
+            .bt_state
+            .position_states
+            .get(instrument_id)
+            .map(|state| state.quantity)
+            .filter(|quantity| quantity.abs() > 1e-12)
+        else {
+            return false;
+        };
+        let side = if position > 0.0 {
+            Side::Sell
+        } else {
+            Side::Buy
+        };
+        let quantity = position.abs();
+        let order_id = self.conditional_order_id_next;
+        self.conditional_order_id_next = self.conditional_order_id_next.wrapping_add(1);
+        let fill = crate::matching::MatchFill {
+            fill_id: order_id,
+            taker_order_id: order_id,
+            maker_order_id: order_id,
+            price: Price::from_f64(price),
+            quantity: Quantity::from_f64(quantity),
+            taker_side: side,
+            timestamp: self.config.clock.now(),
+        };
+        self.stats.orders_accepted += 1;
+        self.stats.fills += 1;
+        let delta = if side == Side::Buy {
+            -fill.turnover()
+        } else {
+            fill.turnover()
+        };
+        self.stats.total_pnl += delta;
+        if self.stats.total_pnl > self.stats.pnl_peak {
+            self.stats.pnl_peak = self.stats.total_pnl;
+        }
+        self.apply_fill_for_id(instrument_id, instrument, side, &fill);
+        self.sync_isolated_margins();
+        true
     }
 
     /// 处理 Mark 事件(标记价格更新)— T3.6 新增

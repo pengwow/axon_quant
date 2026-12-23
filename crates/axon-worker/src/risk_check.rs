@@ -395,6 +395,11 @@ impl RiskCheck for EngineRiskCheck {
             // 内核订单号、没有 instrument，无法按品种计入频率窗口，故本阶段
             // 保持恒放行；交易所级撤单限频由网关侧限流负责。
             OrderIntent::Cancel(_) => Ok(()),
+            // OCO 条件单当前仅 BacktestSink 原生支持；风险检查层显式拒绝，
+            // 避免在未实现条件触发执行语义的通道上被静默放行。
+            OrderIntent::SubmitOco(_) | OrderIntent::CancelOco { .. } => {
+                Err("OCO 条件单当前仅支持回测通道".to_string())
+            }
             OrderIntent::SetTarget {
                 instrument_id,
                 instrument,

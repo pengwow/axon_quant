@@ -71,6 +71,7 @@
 #![warn(missing_docs)]
 
 pub mod aggregator;
+pub mod conditional;
 pub mod core;
 pub mod event;
 pub mod host;
@@ -86,6 +87,7 @@ pub mod rl;
 pub mod sink;
 
 pub use aggregator::BarAggregator;
+pub use conditional::{OcoOrderSpec, TriggerPrice};
 pub use core::{ExecutionTiming, InstrumentMode, KernelConfig, KernelCore, SeedLiquidity};
 pub use event::{BarClosedEvent, close_time, interval_to_nanos};
 pub use host::{

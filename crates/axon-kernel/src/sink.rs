@@ -305,6 +305,16 @@ impl ExecutionSink for BacktestSink {
                 core.drain();
                 Ok(Vec::new())
             }
+            // OCO 条件单只登记在 KernelCore，由 kernel 在每根 bar 开盘执行后
+            // 按 high/low 评估；这里不产生即时撮合。
+            OrderIntent::SubmitOco(spec) => {
+                core.submit_oco(spec).map_err(KernelError::Sink)?;
+                Ok(Vec::new())
+            }
+            OrderIntent::CancelOco { instrument_id } => {
+                core.cancel_oco(&instrument_id);
+                Ok(Vec::new())
+            }
             // M1 不做撤单（回测撮合是全同步的，没有可撤的挂单状态）。
             OrderIntent::Cancel(_) => {
                 Err(KernelError::Sink("cancel not supported in M1".to_string()))
@@ -415,6 +425,15 @@ impl ExecutionSink for PaperSink {
         core: &mut KernelCore,
         ctx: &HostCtx,
     ) -> Result<Vec<Event>, KernelError> {
+        // OCO 当前只承诺 BacktestSink；PaperSink 在产生任何副作用前明确拒绝。
+        if matches!(
+            &intent,
+            OrderIntent::SubmitOco(_) | OrderIntent::CancelOco { .. }
+        ) {
+            return Err(KernelError::Sink(
+                "OCO 条件单当前仅支持 BacktestSink".to_string(),
+            ));
+        }
         // pre-trade 风控最先执行：拒单不得产生任何副作用（报价同步也算）
         self.risk
             .check(&intent, ctx)
@@ -705,6 +724,42 @@ mod tests {
     fn test_paper_sink_poll_is_empty() {
         let mut sink = PaperSink::new();
         assert!(sink.poll().expect("poll 不应失败").is_empty());
+    }
+
+    /// OCO 条件单当前仅承诺 BacktestSink：PaperSink 必须明确报错，
+    /// 不能静默接受（否则策略以为已挂上止损，实际没有评估路径）。
+    #[test]
+    fn test_paper_sink_rejects_oco_intents_explicitly() {
+        let mut core = KernelCore::new(&KernelConfig::default());
+        let mut sink = PaperSink::new();
+        let ctx = HostCtx::default();
+        let spec = crate::conditional::OcoOrderSpec {
+            instrument_id: "BTC/USDT".to_string(),
+            instrument: btc(),
+            exit_side: Side::Sell,
+            stop_loss: crate::conditional::TriggerPrice::AvgEntryBps(500),
+            take_profit: crate::conditional::TriggerPrice::AvgEntryBps(1000),
+        };
+        let err = sink
+            .submit(OrderIntent::SubmitOco(spec), &mut core, &ctx)
+            .expect_err("PaperSink 不应接受 SubmitOco");
+        assert!(
+            matches!(err, KernelError::Sink(ref msg) if msg.contains("BacktestSink")),
+            "错误必须是明确指出仅支持 BacktestSink 的 Sink 错误，实际 {err:?}"
+        );
+        let err = sink
+            .submit(
+                OrderIntent::CancelOco {
+                    instrument_id: "BTC/USDT".to_string(),
+                },
+                &mut core,
+                &ctx,
+            )
+            .expect_err("PaperSink 不应接受 CancelOco");
+        assert!(
+            matches!(err, KernelError::Sink(ref msg) if msg.contains("BacktestSink")),
+            "错误必须是明确指出仅支持 BacktestSink 的 Sink 错误，实际 {err:?}"
+        );
     }
 
     /// I-2：多品种交错时，Tick 的 instrument 优先于 active（最近 bar 品种）

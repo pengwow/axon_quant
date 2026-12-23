@@ -118,6 +118,11 @@ impl BarLifecycle {
         // 3) seed 流动性 + 自动 rebalance + funding 调度 + sample_bar_nav
         core.begin_bar_multi();
 
+        // 3.5) OCO 条件单评估：NextOpen 下此时开盘成交（含本帧新入场）已落账，
+        // 平均开仓价可用；用本帧 high/low 判定止损/止盈，触发则以 bar.close
+        // 重新 mark。SameClose 下同样只评估已存在的持仓，不回溯本帧成交。
+        core.evaluate_oco(frame).map_err(KernelError::Sink)?;
+
         // NextOpen：开盘成交已完成，把 last_price/mark 切到本帧收盘并重采样本帧
         // NAV；之后的 Host 决策基于收盘账户视图。
         if next_open {
@@ -159,7 +164,14 @@ impl BarLifecycle {
             };
             for host in hosts.iter_mut() {
                 for intent in host.on_event(&view, ctx) {
-                    if next_open && !matches!(&intent, OrderIntent::SetTarget { .. }) {
+                    if next_open
+                        && !matches!(
+                            &intent,
+                            OrderIntent::SetTarget { .. }
+                                | OrderIntent::SubmitOco(_)
+                                | OrderIntent::CancelOco { .. }
+                        )
+                    {
                         return Err(KernelError::Sink(
                             "NextOpen 模式当前仅支持 SetTarget 意图".to_string(),
                         ));
