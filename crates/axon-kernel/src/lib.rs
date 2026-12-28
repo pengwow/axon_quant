@@ -71,6 +71,7 @@
 #![warn(missing_docs)]
 
 pub mod aggregator;
+pub mod conditional;
 pub mod core;
 pub mod event;
 pub mod host;
@@ -86,7 +87,8 @@ pub mod rl;
 pub mod sink;
 
 pub use aggregator::BarAggregator;
-pub use core::{InstrumentMode, KernelConfig, KernelCore, SeedLiquidity};
+pub use conditional::{OcoOrderSpec, TriggerPrice};
+pub use core::{ExecutionTiming, InstrumentMode, KernelConfig, KernelCore, SeedLiquidity};
 pub use event::{BarClosedEvent, close_time, interval_to_nanos};
 pub use host::{
     BookLevel, BookSnapshot, FillEventView, HostCtx, OrderEventView, OrderId, OrderIntent,
@@ -115,4 +117,10 @@ pub enum KernelError {
     /// journal 落盘 / 读回 / 重演校验失败（信息可读，含文件与行号）
     #[error("journal failed: {0}")]
     Journal(String),
+    /// 运行被取消：在已完成的 bar 边界停止，未进入 finalize / EOD 平仓。
+    #[error("run cancelled after {bars_processed} bars")]
+    Cancelled {
+        /// 取消前已完整处理的网格帧数。
+        bars_processed: u64,
+    },
 }

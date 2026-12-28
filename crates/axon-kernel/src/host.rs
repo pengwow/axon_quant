@@ -54,6 +54,16 @@ pub enum OrderIntent {
         /// 目标权益占比 `∈ [-1, 1]`
         target_ratio: f64,
     },
+    /// 挂出一张平仓型 OCO（止损/止盈二选一）条件单。
+    ///
+    /// 同一 `instrument_id` 最多保留一张，后提交的替换先提交的；仅回测
+    /// `BacktestSink` 支持（Qorcell 后续的模拟盘接入另做）。
+    SubmitOco(crate::conditional::OcoOrderSpec),
+    /// 撤销某品种当前挂出的 OCO 条件单；不存在时为 no-op。
+    CancelOco {
+        /// 统一合约身份
+        instrument_id: String,
+    },
 }
 
 /// Host 决策上下文（只读视图）

@@ -17,11 +17,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use axon_backtest::L1MatchingEngine;
 use axon_backtest::engine::{BacktestEngine, BacktestEngineConfig, FeeConfig, RunResult};
 use axon_backtest::margin::MarginSpec;
+use axon_core::market::Side;
 use axon_core::portfolio::{FillRecord, TradeRecord};
 use axon_core::types::{
     EquityInstrument, FutureInstrument, Instrument, SwapInstrument, SwapSettle, Symbol,
 };
 use axon_core::{Event, EventQueue, SimulatedClock, Timestamp};
+
+use crate::conditional::{OcoOrderSpec, TriggerPrice, exit_price};
+use crate::pump::GridFrame;
 
 /// 品种撮合口径(现货 / 永续 / 股票)
 ///
@@ -114,6 +118,21 @@ impl Default for SeedLiquidity {
     }
 }
 
+/// 策略决策的执行时机（M2-A）
+///
+/// - `SameClose`（默认）：经典行为，bar 收盘决策在当帧 `finish_bar` 按收盘价成交。
+/// - `NextOpen`：bar t 收盘产生的 `SetTarget` 只登记目标数量，在 bar t+1 的
+///   `begin_bar` 里按 t+1 开盘价成交。当前仅支持单标的 + `BacktestSink` 的
+///   `SetTarget` 意图，见 `BarLifecycle::on_bar_closed` 的前置校验。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutionTiming {
+    /// 信号与成交发生在同一根 bar 的收盘。
+    #[default]
+    SameClose,
+    /// 信号在 bar t 收盘产生，在 bar t+1 开盘成交。
+    NextOpen,
+}
+
 /// 内核配置
 ///
 /// 字段口径与 `axon-worker::BacktestRunner::run()` 的参数一一对应,
@@ -144,6 +163,8 @@ pub struct KernelConfig {
     pub instruments_by_id: crate::InstrumentRegistry,
     /// K 线周期(`"1m"` / `"15m"` / `"1h"`),用于推导收市时刻
     pub interval: String,
+    /// 执行时机：默认 `SameClose`，保持 M1 及历史回测逐位不变。
+    pub execution_timing: ExecutionTiming,
     /// 自动 rebalance 阈值(绝对数量);`BacktestRunner` 固定 0.001
     pub rebalance_threshold: f64,
     /// 撮合种子流动性
@@ -175,6 +196,7 @@ impl Default for KernelConfig {
             instrument_mode: InstrumentMode::Spot,
             instruments_by_id: crate::InstrumentRegistry::new(),
             interval: "1m".to_string(),
+            execution_timing: ExecutionTiming::SameClose,
             rebalance_threshold: 0.001,
             seed: SeedLiquidity::default(),
             capital_budget: None,
@@ -197,6 +219,14 @@ pub(crate) fn symbol_key(instrument: &Instrument) -> String {
     )
 }
 
+/// 某品种当前挂出的一张 OCO 及其休眠/激活状态。
+#[derive(Debug, Clone)]
+struct ActiveOco {
+    spec: OcoOrderSpec,
+    /// 是否已经见过反向持仓；见过后持仓归零/反手会自动撤销。
+    armed: bool,
+}
+
 /// 内核账务核心
 ///
 /// 持有一个 `BacktestEngine`(L1 撮合 + `SimulatedClock` + `EventQueue`),
@@ -215,6 +245,8 @@ pub struct KernelCore {
     liquidated_before: HashSet<String>,
     /// 本帧的网格时间戳(bar 起始时间,不是收市时刻)
     frame_ts: Timestamp,
+    /// 每品种最多一张平仓型 OCO 条件单。
+    oco_orders: HashMap<String, ActiveOco>,
 }
 
 impl KernelCore {
@@ -289,6 +321,7 @@ impl KernelCore {
             effective_targets: BTreeMap::new(),
             liquidated_before: HashSet::new(),
             frame_ts: Timestamp::from_nanos(0),
+            oco_orders: HashMap::new(),
         }
     }
 
@@ -494,12 +527,12 @@ impl KernelCore {
         self.resolve_hold_for_id(&instrument.legacy_routing_id(), instrument);
     }
 
-    /// 把本轮全部生效目标写入引擎并触发一次 rebalance
+    /// 只把 `effective_targets` 写入引擎的 leg 目标，不触发 rebalance。
     ///
-    /// `set_target_position` 只登记意图,必须再调 `rebalance_to_target(None)`
-    /// 才真正撮合。bar_id guard 会让同 bar 的第二次 rebalance 变成 no-op,
-    /// 这是「目标下一根 bar 生效」时序的一部分,不要绕过。
-    pub fn apply_effective_targets(&mut self) {
+    /// NextOpen 在下一帧 `begin_bar_multi` 之前调用：随后 `begin_bar_multi`
+    /// 内的自动 rebalance 会按新 bar 开盘 seed 的盘口成交本批目标。
+    /// SameClose 通过 `apply_effective_targets` 间接使用。
+    pub fn register_effective_targets(&mut self) {
         let targets: Vec<(String, Instrument, f64)> = self
             .effective_targets
             .iter()
@@ -513,7 +546,105 @@ impl KernelCore {
             self.engine
                 .set_target_position_for_id(&instrument_id, instrument, qty);
         }
+    }
+
+    /// 把本轮全部生效目标写入引擎并触发一次 rebalance
+    ///
+    /// `set_target_position` 只登记意图,必须再调 `rebalance_to_target(None)`
+    /// 才真正撮合。bar_id guard 会让同 bar 的第二次 rebalance 变成 no-op,
+    /// 这是「目标下一根 bar 生效」时序的一部分,不要绕过。
+    pub fn apply_effective_targets(&mut self) {
+        self.register_effective_targets();
         self.engine.rebalance_to_target(None);
+    }
+
+    /// 挂出（或替换）某品种的一张平仓型 OCO 条件单。
+    pub fn submit_oco(&mut self, spec: OcoOrderSpec) -> Result<(), String> {
+        spec.validate()?;
+        let position = self.engine.get_position_for_id(&spec.instrument_id);
+        let armed = match spec.exit_side {
+            Side::Sell => position > 1e-12,
+            Side::Buy => position < -1e-12,
+        };
+        self.oco_orders
+            .insert(spec.instrument_id.clone(), ActiveOco { spec, armed });
+        Ok(())
+    }
+
+    /// 撤销某品种当前挂出的 OCO 条件单（不存在时 no-op）。
+    pub fn cancel_oco(&mut self, instrument_id: &str) {
+        self.oco_orders.remove(instrument_id);
+    }
+
+    /// 在 bar 开盘目标执行之后评估所有 OCO。
+    ///
+    /// 休眠单在首次出现反向持仓时激活；已激活单在持仓归零/反手时自动撤销；
+    /// 触发时按触发价全量平仓并清零 `effective_targets`，同时按 bar.close
+    /// 重采样本帧 NAV。
+    pub fn evaluate_oco(&mut self, frame: &GridFrame) -> Result<(), String> {
+        if self.oco_orders.is_empty() {
+            return Ok(());
+        }
+        for (instrument_id, instrument, bar) in &frame.bars {
+            let Some(active) = self.oco_orders.get(instrument_id).cloned() else {
+                continue;
+            };
+            let position = self.engine.get_position_for_id(instrument_id);
+            let opposite = match active.spec.exit_side {
+                Side::Sell => position > 1e-12,
+                Side::Buy => position < -1e-12,
+            };
+            if !opposite {
+                if active.armed {
+                    self.oco_orders.remove(instrument_id);
+                }
+                continue;
+            }
+            let uses_bps = matches!(active.spec.stop_loss, TriggerPrice::AvgEntryBps(_))
+                || matches!(active.spec.take_profit, TriggerPrice::AvgEntryBps(_));
+            let avg_entry = if uses_bps {
+                self.engine
+                    .position_avg_entry_price_for_id(instrument_id)
+                    .ok_or_else(|| format!("OCO {instrument_id}: 存在反向持仓但缺少有效开仓均价"))?
+            } else {
+                0.0
+            };
+            if let Some(price) = exit_price(&active.spec, avg_entry, bar) {
+                self.oco_orders.remove(instrument_id);
+                let closed =
+                    self.engine
+                        .close_position_at_price_for_id(instrument_id, instrument, price);
+                if closed {
+                    self.set_effective_target_for_id(instrument_id, instrument, 0.0);
+                    self.engine.mark_bar_price_for_id(
+                        instrument_id,
+                        instrument.clone(),
+                        bar.close.as_f64(),
+                        frame.ts,
+                    );
+                }
+            } else if !active.armed
+                && let Some(stored) = self.oco_orders.get_mut(instrument_id)
+            {
+                stored.armed = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// 以指定价格更新某品种的 mark 并重采样本帧 NAV（显式 ID）。
+    ///
+    /// 供 NextOpen 在开盘成交前后和收盘时调用：mark_cache 决定
+    /// `compute_nav` 的持仓估值，也供 `sink.submit` 换算目标数量使用。
+    pub fn mark_bar_price_for_id(
+        &mut self,
+        instrument_id: &str,
+        instrument: &Instrument,
+        price: f64,
+        ts: Timestamp,
+    ) {
+        self.engine
+            .mark_bar_price_for_id(instrument_id, instrument.clone(), price, ts);
     }
 
     /// 推入资金费结算事件

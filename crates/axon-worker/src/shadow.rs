@@ -31,7 +31,7 @@
 //!
 //! **升级路径**：给 `BacktestEngine` 加事件钩子（或直接复用内核 `Journal`），
 //! 把 dispatch 的每条事件吐出来，`fills` / `trades` 两类即可升级成逐事件 diff；
-//! `run_shadow` 的签名与 [`ShadowReport`](crate::shadow::ShadowReport) 结构不用变，
+//! `run_shadow` 的签名与 [`ShadowReport` 结构](crate::shadow::ShadowReport) 不用变，
 //! 只需新增类别。
 //!
 //! # 归一化

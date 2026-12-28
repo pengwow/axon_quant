@@ -53,6 +53,7 @@ pub struct ManifestPosition {
 /// - `code_version`：内核 / 策略代码版本（`Cargo.toml` 版本号）不同 → 逻辑可能已变；
 /// - `config_hash`：配置指纹（初始资金、撮合参数、资金费表等）不同 → 账务口径不同；
 /// - `data_hash`：输入 bar 集指纹不同 → 外部输入本身就不同；
+/// - `strategy_fingerprint`：策略规则内容不同 → 决策逻辑不同；
 /// - `seed`：撮合冲击 / 部分成交裁决的随机种子不同 → 裁决路径不同；
 /// - `model_artifacts`：模型权重或归一化不同 → 决策不同。
 ///
@@ -72,6 +73,13 @@ pub struct RunManifest {
     pub config_hash: String,
     /// 数据指纹（输入 bar 集哈希）
     pub data_hash: String,
+    /// 策略规则指纹（上游如 Qorcell 的 `rule_hash`，对内核是不透明字符串）
+    ///
+    /// `serde(default)` 兼容旧 journal：缺字段读成 None，重演时与内核侧
+    /// 逐字段比对。首跑写入指纹后，重演/resume 必须提供完全相同的值；
+    /// 旧归档两侧都为 None 时行为不变。内核不解析其内容，仅原样落盘与比较。
+    #[serde(default)]
+    pub strategy_fingerprint: Option<String>,
     /// 随机种子（冲击模型 / 部分成交裁决等）
     pub seed: u64,
     /// 本次运行用到的模型产物（无模型时为空 vec）
@@ -101,6 +109,7 @@ impl Default for RunManifest {
             code_version: env!("CARGO_PKG_VERSION").to_string(),
             config_hash: String::new(),
             data_hash: String::new(),
+            strategy_fingerprint: None,
             seed: 0,
             model_artifacts: Vec::new(),
             shadow_cash: None,
@@ -127,6 +136,30 @@ mod tests {
         let raw = serde_json::to_string(&manifest).expect("序列化");
         let roundtrip: RunManifest = serde_json::from_str(&raw).expect("反序列化");
         assert_eq!(roundtrip, manifest);
+    }
+
+    /// 旧 journal（首行没有 strategy_fingerprint）必须读成 None；带指纹的
+    /// 新 manifest 往返后逐字段相等。None 与 Some 都不静默改写。
+    #[test]
+    fn manifest_strategy_fingerprint_roundtrip_and_legacy_default() {
+        let manifest = RunManifest {
+            strategy_fingerprint: Some("rule-hash-v03".to_string()),
+            ..RunManifest::default()
+        };
+        let raw = serde_json::to_string(&manifest).expect("序列化");
+        let roundtrip: RunManifest = serde_json::from_str(&raw).expect("反序列化");
+        assert_eq!(
+            roundtrip.strategy_fingerprint.as_deref(),
+            Some("rule-hash-v03")
+        );
+
+        let mut legacy = serde_json::to_value(RunManifest::default()).expect("序列化默认 manifest");
+        legacy
+            .as_object_mut()
+            .expect("manifest 是对象")
+            .remove("strategy_fingerprint");
+        let parsed: RunManifest = serde_json::from_value(legacy).expect("旧 journal 必须可读");
+        assert_eq!(parsed.strategy_fingerprint, None);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// 进度回调签名：(已处理帧数, 总帧数)
@@ -109,6 +110,8 @@ pub struct Kernel {
     order_metadata: HashMap<u64, (String, Instrument, axon_core::Side)>,
     /// IF：完整 ID → bar 时间戳 → 官方 settle。仅日终结算消费。
     future_bars: BTreeMap<String, BTreeMap<i64, f64>>,
+    /// 可选取消令牌：置 true 后在本条事件处理完的边界停止，不进入 finalize。
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Kernel {
@@ -142,7 +145,31 @@ impl Kernel {
             ledger_fill_cursor: 0,
             order_metadata: HashMap::new(),
             future_bars: BTreeMap::new(),
+            cancel: None,
         }
+    }
+
+    /// 注入取消令牌；`run_history` / `run` 在每处理完一个队列事件后检查，
+    /// 命中即返回 [`KernelError::Cancelled`]，不执行 finalize/EOD 平仓。
+    ///
+    /// 同一令牌可跨多次运行复用：取消后重新跑之前需自行 `store(false)` 并重建
+    /// 内核（本内核在取消后处于未 finalize 状态，不保证可继续增量运行）。
+    pub fn set_cancel_token(&mut self, token: Arc<AtomicBool>) {
+        self.cancel = Some(token);
+    }
+
+    #[inline]
+    fn check_cancelled(&self) -> Result<(), KernelError> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|token| token.load(Ordering::Relaxed))
+        {
+            return Err(KernelError::Cancelled {
+                bars_processed: self.lifecycle.bars_processed,
+            });
+        }
+        Ok(())
     }
 
     /// 注册一个策略 Host（多个 Host 按注册顺序依次决策）
@@ -375,13 +402,18 @@ impl Kernel {
     /// 排空主队列（`run` 的循环体，重演逐条驱动共用）
     fn drain_queue(&mut self) -> Result<(), KernelError> {
         while let Some(ev) = self.queue.next() {
+            self.check_cancelled()?;
             self.dispatch(ev)?;
             self.notify_ledger_fills()?;
             self.drain_external()?;
             // dispatch 内部 lifecycle.on_bar_closed 会递增 bars_processed，
             // 每帧触发一次进度回调（同帧数 fast path 直接跳过）
             self.maybe_report_progress();
+            // 进度回调里置 token 时也必须在 finalize 之前停下。
+            self.check_cancelled()?;
         }
+        // 取消后不补报 100%（本次运行未完成）；正常跑完才补终点进度。
+        self.check_cancelled()?;
         // drain_queue 跑完必定是 100%，最后补一枪确保回调拿到终点值（已报过则跳过）
         self.maybe_report_progress();
         Ok(())
@@ -1618,6 +1650,7 @@ mod tests {
             code_version: "0.22.0".to_string(),
             config_hash: "cfg-abc".to_string(),
             data_hash: "data-def".to_string(),
+            strategy_fingerprint: None,
             seed: 42,
             model_artifacts: Vec::new(),
             shadow_cash: None,
@@ -2315,6 +2348,16 @@ mod tests {
             replay_with(seed_changed).is_err(),
             "seed 不一致必须拒绝重演"
         );
+
+        // 策略指纹不同：即使配置/数据/种子都相同，规则变了也不得重演
+        let mut fingerprint_changed = manifest.clone();
+        fingerprint_changed.strategy_fingerprint = Some("rule-hash-v99".to_string());
+        let err =
+            replay_with(fingerprint_changed).expect_err("strategy_fingerprint 不一致必须拒绝");
+        assert!(
+            err.to_string().contains("manifest 不一致"),
+            "错误信息应说明 manifest 不一致: {err}"
+        );
     }
 
     /// `resume_replay` 与 `replay_from` 共用 manifest 校验，崩溃恢复路径同样
@@ -2352,6 +2395,55 @@ mod tests {
         assert!(
             resume_with(seed_changed).is_err(),
             "seed 不一致必须拒绝恢复"
+        );
+
+        // 策略指纹不同：配置/数据/种子相同也不得恢复续跑
+        let mut fingerprint_changed = manifest.clone();
+        fingerprint_changed.strategy_fingerprint = Some("rule-hash-v99".to_string());
+        let err =
+            resume_with(fingerprint_changed).expect_err("strategy_fingerprint 不一致必须拒绝恢复");
+        assert!(
+            err.to_string().contains("manifest 不一致"),
+            "错误信息应说明 manifest 不一致: {err}"
+        );
+    }
+
+    /// 策略指纹随 journal 首行落盘并参与重演校验：相同指纹可重演；首跑带
+    /// 指纹而重演未提供（None）同样视为不一致，不能静默忽略规则变化。
+    #[test]
+    fn test_strategy_fingerprint_roundtrips_and_is_enforced_on_replay() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let path = dir.path().join("fingerprint.jsonl");
+        let mut manifest = run_manifest();
+        manifest.strategy_fingerprint = Some("rule-hash-v03".to_string());
+        run_with_journal(&path, &manifest);
+
+        let replay_with = |fingerprint: Option<String>| {
+            let mut kernel = Kernel::new(
+                KernelConfig {
+                    initial_cash: 10_000.0,
+                    ..KernelConfig::default()
+                },
+                Box::new(BacktestSink::new()),
+            );
+            let mut m = manifest.clone();
+            m.strategy_fingerprint = fingerprint;
+            kernel.set_manifest(m);
+            kernel.add_host(Box::new(TargetHost { ratio: 0.5 }));
+            kernel.replay_from(&path)
+        };
+
+        assert!(
+            replay_with(Some("rule-hash-v03".to_string())).is_ok(),
+            "相同策略指纹必须可重演"
+        );
+        assert!(
+            replay_with(Some("rule-hash-v04".to_string())).is_err(),
+            "不同策略指纹必须拒绝重演"
+        );
+        assert!(
+            replay_with(None).is_err(),
+            "首跑带指纹而重演未提供指纹必须拒绝重演"
         );
     }
 

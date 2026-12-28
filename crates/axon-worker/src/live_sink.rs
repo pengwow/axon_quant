@@ -954,6 +954,14 @@ impl ExecutionSink for LiveSink {
         core: &mut KernelCore,
         ctx: &HostCtx,
     ) -> Result<Vec<Event>, KernelError> {
+        if matches!(
+            &intent,
+            OrderIntent::SubmitOco(_) | OrderIntent::CancelOco { .. }
+        ) {
+            return Err(KernelError::Sink(
+                "OCO 条件单当前仅支持 BacktestSink".to_string(),
+            ));
+        }
         // 先登记品种，使本次及后续 strategy_positions 能投影 OMS 持仓。
         match &intent {
             OrderIntent::Submit(spec) => {
@@ -968,7 +976,7 @@ impl ExecutionSink for LiveSink {
                 self.tracked_instruments
                     .insert(instrument_id.clone(), instrument.clone());
             }
-            OrderIntent::Cancel(_) => {}
+            OrderIntent::Cancel(_) | OrderIntent::SubmitOco(_) | OrderIntent::CancelOco { .. } => {}
         }
         // 风控内联点：所有意图（含 SetTarget）先过检查，拒单不下发网关。
         self.risk
@@ -1001,6 +1009,9 @@ impl ExecutionSink for LiveSink {
                 )
             }
             OrderIntent::Cancel(kernel_id) => self.cancel_order(kernel_id, timestamp),
+            OrderIntent::SubmitOco(_) | OrderIntent::CancelOco { .. } => Err(KernelError::Sink(
+                "OCO 条件单当前仅支持 BacktestSink".to_string(),
+            )),
         }
     }
 

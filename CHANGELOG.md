@@ -6,6 +6,17 @@ All notable changes to AXON will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.31.0] - 2026-12-23
+
+### Added
+
+- **内核执行时机（NextOpen）**：新增 `ExecutionTiming::{SameClose, NextOpen}` 与 `KernelConfig.execution_timing`（默认 `SameClose`）；`NextOpen` 下 bar t 收盘的 `SetTarget` 在 t+1 开盘按 seed 盘口成交，默认行为逐位不变
+- **可取消回测**：`Kernel::set_cancel_token(Arc<AtomicBool>)` 在已完成 bar 的边界停止运行，返回 `KernelError::Cancelled { bars_processed }`，保留已发生成交且不进入 finalize / EOD 强平
+
+### Changed
+
+- 版本 0.30.0 → 0.31.0（minor：新增内核执行时机与取消能力，无破坏性变更）
+
 ## [0.30.0] - 2026-12-16
 
 ### Added
