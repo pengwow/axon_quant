@@ -1,6 +1,6 @@
 //! 纸面驱动：统一内核 × 纯内存虚拟撮合的接线层
 //!
-//! [`LiveDriver`] 的孪生：行情侧同构（gateway 模式用 [`KernelPump`] 泵实时 WS
+//! [`LiveDriver` 驱动](crate::live_driver::LiveDriver) 的孪生：行情侧同构（gateway 模式用 [`KernelPump`] 泵实时 WS
 //! 行情），执行侧换成 `PaperSink`（虚拟撮合，不下真实单），无 journal / resume——
 //! paper 账面纯内存，重启即重置（对齐应用层 paper 语义）。
 //!
@@ -13,7 +13,7 @@
 //!   `KernelConfig::expected_instruments`——正好落在栅栏「手工灌事件的全局
 //!   兜底」的设计用途上。
 //!
-//! # 与 [`LiveDriver`] 的差异
+//! # 与 [`LiveDriver` 驱动](crate::live_driver::LiveDriver) 的差异
 //!
 //! | 环节 | LiveDriver | PaperDriver |
 //! |------|-----------|-------------|
